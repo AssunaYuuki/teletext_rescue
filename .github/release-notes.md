@@ -15,6 +15,8 @@
 - **No lines of other subpages**: a line that only one or a few subpages send (an advertisement) was put on the others
   too. In a recording with few errors a line is no longer filled in where the subpage was received without it. On
   tapes, where lines do get lost, they are filled in as before.
+- **Clean shows exactly what it saved**: when `clean.t42` was read again, lines of other subpages were put in (620 lines
+  on 113 pages of the Channel 4 recording). Nothing is filled in any more in an assembled stream without errors.
 - Saved results of earlier versions are not used: recordings are decoded again when opened.
 
 ### What is new in 1.7.1

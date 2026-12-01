@@ -1077,7 +1077,9 @@ PagesBuild export_pages(const std::vector<Packet42> &st, const ExportOpts &o, Pr
     // fill it (Channel 4 2002, 693: a line of 0003 was put on 0001 and 0002, each received nine times without it).
     // Only transmissions with rows before and after it count, and only a recording with few errors: a tape loses whole
     // pieces at once (SVT 326/2307 came as headers alone, and its rows are rightly those of 2306)
-    bool fewErrors = false;
+    // An assembled stream (clean.t42: one copy of everything, not one wrong byte) has lost nothing: what it does not
+    // have is not sent, and there is no second copy to tell it by (Clean put 620 such lines on 113 pages)
+    bool fewErrors = false, nothingLost = false;
     {
         long bytes = 0, bad = 0;
         for (auto &p : st) {
@@ -1088,6 +1090,7 @@ PagesBuild export_pages(const std::vector<Packet42> &st, const ExportOpts &o, Pr
             for (int k = 2; k < 42; k++) { bytes++; bad += !odd_parity(p[k]); }
         }
         fewErrors = bad * 100 < bytes * 3;
+        nothingLost = o.sparse && bytes && !bad;
     }
     auto mark_not_sent = [&](const std::map<std::string, std::vector<TT>> &by, std::vector<Version> &out, size_t from) {
         if (!fewErrors || by.size() < 2) return;
@@ -1103,7 +1106,9 @@ PagesBuild export_pages(const std::vector<Packet42> &st, const ExportOpts &o, Pr
         for (size_t k = from; k < out.size(); k++) {
             Version &v = out[k];
             for (int r = 1; r <= 24; r++) {
-                if (any[v.s].count(r) || !could[v.s].count(r)) continue;
+                if (any[v.s].count(r)) continue;
+                if (nothingLost) { v.notSent.insert(r); continue; }
+                if (!could[v.s].count(r)) continue;
                 int sent = 0, all = 0;
                 for (auto &g : got) { auto it = g.second.find(r); if (it != g.second.end() && it->second) { sent += it->second; all += could[g.first][r]; } }
                 if (all && pow(1 - (sent + 1.0) / (all + 2.0), could[v.s][r]) < 0.01) v.notSent.insert(r);
