@@ -6,7 +6,7 @@
 namespace {
 
 constexpr uint32_t kMagic = 0x31435254;   // "TRC1"
-constexpr uint32_t kVersion = 36;          // bump when a saved structure changes (23: layout choice and captions of
+constexpr uint32_t kVersion = 37;          // bump when a saved structure changes (23: layout choice and captions of
                                             // channel-changing NTSC captures - results saved before are decoded again;
                                             // 24: the VPS report; 25: VPS text read through lost frames, time of the broadcast;
                                             // 26: ТВ-информ files from damaged blocks, their text;
@@ -15,7 +15,8 @@ constexpr uint32_t kVersion = 36;          // bump when a saved structure change
                                             // 28: VideoCrypt data lines read and named; 29: Antiope pages;
                                             // 30: Antiope pages drawn: colours, sizes, mosaics;
                                             // 31: Silent Radio read through lost lines, sign transitions;
-                                            // 32: Silent Radio sprites in place, a window over a wider memory; 33: and a transition per text line)
+                                            // 32: Silent Radio sprites in place, a window over a wider memory; 33: and a transition per text line;
+                                            // 37: subpages of a teletext carousel sent once or twice were left out)
 
 // One archive type for both directions: R = reading.
 template <bool R> struct Ar {

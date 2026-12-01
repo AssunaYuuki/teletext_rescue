@@ -11,6 +11,8 @@ struct Version {
     std::map<int, int> c;      // ряд -> сколько копий подтвердили
     std::string s;             // код подстраницы (S4 S3 S2 S1), пусто — нет
     bool full = false;         // полная страница (собрана из всех версий)
+    bool byOrder = false;      // its subcode came once or twice and was taken by its place in the carousel (not saved)
+    std::set<int> notSent;     // rows other subpages have and this one is not sent with (not saved)
     int rot = -1;              // page of a rotation under one subcode the builder told apart (Clean keeps them apart), -1 none
 };
 

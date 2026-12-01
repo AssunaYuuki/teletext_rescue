@@ -33,7 +33,7 @@ processor.
 
 ## Installing and running
 
-**Windows 10/11:** run `TeletextRescue-Setup-v1.7.1.exe` (64-bit) or `TeletextRescue-Setup-v1.7.1-x86.exe`
+**Windows 10/11:** run `TeletextRescue-Setup-v1.7.2.exe` (64-bit) or `TeletextRescue-Setup-v1.7.2-x86.exe`
 (32-bit), or unpack the zip of the same name. Nothing else is needed.
 
 **File → Open .vbi recording…** — the recording is examined and decoded; the results are saved in one
@@ -53,6 +53,22 @@ trcli recording.vbi --export out        # write everything decoded into the fold
 trcli recording.vbi --cpu               # on the processor (--gpu: on the graphics card)
 trcli recording.vbi --again             # decode again instead of opening the saved results
 ```
+
+## What is new in 1.7.2
+
+- **Teletext subpages sent only once or twice are kept**: a page whose subpages are sent in turn (0001, 0002 ... 0019)
+  showed all of them live, but only one after "Save pages" or when the recording was opened, if the recording held
+  only a round or two of them. A subpage now counts from its first copy when its neighbours on the air have the numbers
+  next to it, or when the page itself numbers it so ("26/26" with the subcode 0026). Broken subcodes from a tape do not
+  pass these checks, so a noisy recording gets no false subpages. Channel 4, 2002: page 119 has its 19 subpages, the
+  recording about 3500 instead of 1625; three other recordings gained 500 to 1750 subpages each.
+- **Subpages whose text changes every time** (share prices) are no longer left with a header alone. A subpage whose
+  subcode did not read, between two neighbours of a sequence, gets its own number instead of going into another one.
+  A line added while the page was being recorded (a new result) is kept.
+- **No lines of other subpages**: a line that only one or a few subpages send (an advertisement) was put on the others
+  too. In a recording with few errors a line is no longer filled in where the subpage was received without it. On
+  tapes, where lines do get lost, they are filled in as before.
+- Saved results of earlier versions are not used: recordings are decoded again when opened.
 
 ## What is new in 1.7.1
 

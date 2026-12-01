@@ -646,13 +646,86 @@ PagesBuild export_pages(const std::vector<Packet42> &st, const ExportOpts &o, Pr
 
     // подстраницы
     struct TT { long i; std::shared_ptr<SegRows> rows; std::string sub; };
-    auto assign_subs = [&](const std::vector<Tx> &T) {
+    // subpages sent in turn, 0001, 0002 .. 0019, over and over: a recording of one or two rounds holds each of them
+    // once or twice, below MIN_TX, and only one of them was left (Channel 4 2002, 119: 19 subpages in 26
+    // transmissions). The order tells them from subcodes the tape broke (0B00, 2048): a subcode is taken when the
+    // transmission before or after it has the number next to it, on a page where three quarters of the steps go so
+    // (the same subcode sent again at once is no step: 171 sends each of them twice)
+    auto carousel_subs = [](const std::vector<Tx> &T) {
+        std::vector<std::pair<int, std::string>> v;
+        for (auto &t : T) {
+            if (!t.has_sub || (!v.empty() && v.back().second == t.sub)) continue;
+            const std::string &s = t.sub;
+            bool num = s.size() == 4 && s[0] == '0' && s[1] == '0' && s[2] >= '0' && s[2] <= '9' && s[3] >= '0' && s[3] <= '9';
+            v.push_back({num ? (s[2] - '0') * 10 + s[3] - '0' : -1, s});
+        }
+        std::set<std::string> out;
+        size_t next = 0, wrap = 0;
+        for (size_t k = 1; k < v.size(); k++) {
+            int a = v[k - 1].first, b = v[k].first;
+            if (a >= 0 && b == a + 1) { next++; out.insert(v[k - 1].second); out.insert(v[k].second); }
+            else if (b >= 0 && b < a && b <= 1) wrap++;
+        }
+        if (next < 3 || (next + wrap) * 4 < (v.size() - 1) * 3) { out.clear(); return out; }
+        // the last one of the round, when the recording begins with it (276: 0021, 0001, 0002 .. 0020)
+        for (size_t k = 1; k < v.size(); k++)
+            if (v[k].first >= 0 && v[k].first <= 1 && v[k - 1].first > 1 && v[k - 1].first == std::stoi(*out.rbegin()) + 1) out.insert(v[k - 1].second);
+        // and one that the page itself numbers so, where three others do it in the same row with the same total
+        // (298: "26/26" with the subcode 0026, sent once, no 25 in the recording)
+        auto numbers = [](const Tx &t, int n) {   // (row, total) of every "n/total" of the transmission
+            std::set<std::pair<int, int>> res;
+            for (auto &rb : *t.rows) {
+                if (rb.first < 0 || rb.first > 24) continue;
+                std::string x; for (u8 c : rb.second) x += (char)(c & 0x7F);
+                auto dg = [&](size_t j) { return j < x.size() && x[j] >= '0' && x[j] <= '9'; };
+                for (size_t k = 1; k + 1 < x.size(); k++) {
+                    if (x[k] != '/' || !dg(k - 1) || !dg(k + 1)) continue;
+                    size_t a = k - 1, b = k + 2;
+                    if (a > 0 && dg(a - 1)) a--;
+                    if (dg(b)) b++;
+                    if ((a > 0 && (dg(a - 1) || x[a - 1] == '/')) || dg(b) || (b < x.size() && x[b] == '/')) continue;
+                    int total = std::stoi(x.substr(k + 1, b - k - 1));
+                    if (std::stoi(x.substr(a, k - a)) == n && n >= 1 && n <= total) res.insert({rb.first, total});
+                }
+            }
+            return res;
+        };
+        std::map<std::pair<int, int>, std::set<std::string>> own;
+        for (auto &t : T) if (t.has_sub && out.count(t.sub)) for (auto &rt : numbers(t, std::stoi(t.sub))) own[rt].insert(t.sub);
+        std::set<std::string> more;
+        for (auto &t : T) {
+            if (!t.has_sub || out.count(t.sub) || t.sub.compare(0, 2, "00") || t.sub.find_first_not_of("0123456789") != std::string::npos) continue;
+            for (auto &rt : numbers(t, std::stoi(t.sub))) { auto it = own.find(rt); if (it != own.end() && it->second.size() >= 3) more.insert(t.sub); }
+        }
+        out.insert(more.begin(), more.end());
+        return out;
+    };
+    // a header whose subcode did not read, between n and n + 2 of a carousel, is n + 1 (its text went to another
+    // subpage); not when n + 1 came often enough by itself
+    auto mend_subs = [&](const std::vector<Tx> &T) {
+        std::vector<Tx> out = T;
+        std::set<std::string> carousel = carousel_subs(T);
+        if (carousel.empty()) return out;
+        Counter<std::string> main;
+        for (auto &t : T) if (t.has_sub) main.add(t.sub);
+        auto header = [](const Tx &t) { return t.rows && !t.rows->empty() && t.rows->front().first == 0; };
+        for (size_t k = 1; k + 1 < T.size(); k++) {
+            const Tx &a = T[k - 1], &b = T[k + 1];
+            if (T[k].has_sub || !header(T[k]) || !a.has_sub || !b.has_sub || !carousel.count(a.sub) || !carousel.count(b.sub)) continue;
+            int n = std::stoi(a.sub);
+            if (std::stoi(b.sub) != n + 2) continue;
+            std::string sub = fmt("%04d", n + 1);
+            if (main.get(sub) < MIN_TX) { out[k].sub = sub; out[k].has_sub = true; }
+        }
+        return out;
+    };
+    auto assign_subs = [&](const std::vector<Tx> &T, const std::set<std::string> &carousel) {
         std::vector<TT> out;
         Counter<std::string> main;
         for (auto &t : T) if (t.has_sub) main.add(t.sub);
         if (main.empty()) { for (auto &t : T) out.push_back({t.i, t.rows, "0000"}); return out; }
         std::set<std::string> kn;
-        for (auto &kv : main.v) if (kv.second >= MIN_TX) kn.insert(kv.first);
+        for (auto &kv : main.v) if (kv.second >= MIN_TX || carousel.count(kv.first)) kn.insert(kv.first);
         if (kn.empty()) kn.insert(main.top().first);
         if (kn.size() == 1) {
             std::string only = *kn.begin();
@@ -675,12 +748,13 @@ PagesBuild export_pages(const std::vector<Packet42> &st, const ExportOpts &o, Pr
             }
             auto mc = hits.most_common();
             if (!mc.empty() && (mc.size() == 1 || mc[1].second * 3 <= mc[0].second)) out.push_back({t.i, t.rows, mc[0].first});
-            else if (!lastsub.empty()) out.push_back({t.i, t.rows, lastsub});
+            else if (!lastsub.empty() && !(carousel.count(lastsub) && main.get(lastsub) < MIN_TX)) out.push_back({t.i, t.rows, lastsub});   // one or two copies would not outvote it
         }
         return out;
     };
 
-    auto build = [&](const std::vector<TT> &T) {
+    // minRow: copies a row must have to be taken (1 for a subpage of a carousel sent once or twice)
+    auto build = [&](const std::vector<TT> &T, int minRow) {
         struct Cl { const R40 *rep; std::vector<const R40 *> mem; };
         std::map<int, std::vector<Cl>> reps;
         std::vector<std::vector<std::pair<int, int>>> lab;
@@ -695,16 +769,16 @@ PagesBuild export_pages(const std::vector<Packet42> &st, const ExportOpts &o, Pr
             lab.push_back(L);
         }
         // pages a station rotates under one subcode («Самбия» 676 01/16 .. 16/16, all 0000): every transmission
-        // differs from the one before, so no snapshot below lasts MIN_ROW transmissions and all but one or two are
+        // differs from the one before, so no snapshot below lasts minRow transmissions and all but one or two are
         // lost. The transmissions are grouped by their own rows instead: rows that differ between transmissions
-        // (each variant sent at least MIN_ROW times) say which page of the rotation a transmission is
+        // (each variant sent at least minRow times) say which page of the rotation a transmission is
         {
             auto sigRow = [](int r) { return r >= 1 && r <= 23; };
             std::set<int> varying;
             for (auto &kv : reps) {
                 if (!sigRow(kv.first)) continue;
                 int big = 0;
-                for (auto &cl : kv.second) if ((int)cl.mem.size() >= MIN_ROW && informative(*cl.rep)) big++;
+                for (auto &cl : kv.second) if ((int)cl.mem.size() >= minRow && informative(*cl.rep)) big++;
                 if (big >= 2) varying.insert(kv.first);
             }
             // the page's own counter "NN/MM" (676: "06/16"): rows of two pages of a rotation can be the same but
@@ -788,7 +862,7 @@ PagesBuild export_pages(const std::vector<Packet42> &st, const ExportOpts &o, Pr
                 for (auto &rc : lab[k]) {
                     auto &cl = reps[rc.first][rc.second];
                     if (!informative(*cl.rep)) continue;
-                    if (whole && ctrs.size() < 2 ? varyAll.count(rc.first) : varying.count(rc.first) && (int)cl.mem.size() >= MIN_ROW)
+                    if (whole && ctrs.size() < 2 ? varyAll.count(rc.first) : varying.count(rc.first) && (int)cl.mem.size() >= minRow)
                         sig[rc.first] = rc.second;
                 }
                 if (sig.empty() && ctr[k] < 0) continue;
@@ -810,14 +884,14 @@ PagesBuild export_pages(const std::vector<Packet42> &st, const ExportOpts &o, Pr
                 } else gs.push_back({sig, {k}, ctr[k]});
             }
             std::vector<const G *> real;
-            for (auto &g : gs) if ((int)g.mem.size() >= MIN_ROW) real.push_back(&g);
+            for (auto &g : gs) if ((int)g.mem.size() >= minRow) real.push_back(&g);
             // a page of a long rotation sent once in the recording (205: 52 pages) is taken when its own counter
             // says which page it is and no other group has that number (the fullest such transmission)
             {
                 std::set<int> have; for (auto *g : real) if (g->ctr >= 0) have.insert(g->ctr);
                 std::map<int, const G *> once;
                 for (auto &g : gs)
-                    if ((int)g.mem.size() < MIN_ROW && g.ctr >= 0 && !have.count(g.ctr)) {
+                    if ((int)g.mem.size() < minRow && g.ctr >= 0 && !have.count(g.ctr)) {
                         auto it = once.find(g.ctr);
                         if (it == once.end() || T[g.mem[0]].rows->size() > T[it->second->mem[0]].rows->size()) once[g.ctr] = &g;
                     }
@@ -827,7 +901,7 @@ PagesBuild export_pages(const std::vector<Packet42> &st, const ExportOpts &o, Pr
                 if (whole)
                     for (auto &g : gs) {
                         if (ctrs.size() >= 2 && g.ctr >= 0) continue;   // numbered pages: by their number above
-                        if ((int)g.mem.size() >= MIN_ROW) continue;
+                        if ((int)g.mem.size() >= minRow) continue;
                         int fresh = 0;
                         for (auto &kv : g.sig) {
                             const R40 &mine = *reps[kv.first][kv.second].rep;
@@ -906,7 +980,7 @@ PagesBuild export_pages(const std::vector<Packet42> &st, const ExportOpts &o, Pr
                         for (auto &c : rk.second) if (c.second > bn) { bn = c.second; bc = c.first; }
                         // a row of this page only, or one every page shares (sent often enough as a whole)
                         // (a page sent a few times keeps all its rows: НТВ 1994 sends each page of a rotation once or twice)
-                        if (bn < MIN_ROW && (int)reps[rk.first][bc].mem.size() < MIN_ROW && (int)g->mem.size() > 2 * MIN_ROW) continue;
+                        if (bn < minRow && (int)reps[rk.first][bc].mem.size() < minRow && (int)g->mem.size() > 2 * minRow) continue;
                         // voted from this page's own copies: rows of two pages of a rotation that differ in a
                         // few characters (the counter) fall in one cluster
                         R40 r = vote(own[rk.first][bc]);
@@ -928,7 +1002,7 @@ PagesBuild export_pages(const std::vector<Packet42> &st, const ExportOpts &o, Pr
             for (auto &rc : lab[k]) {
                 int r = rc.first, ci = rc.second;
                 if (r == 0) continue;
-                if (st_get(state, r) != ci && (int)reps[r][ci].mem.size() >= MIN_ROW) {
+                if (st_get(state, r) != ci && (int)reps[r][ci].mem.size() >= minRow) {
                     if (st_get(state, r) >= 0) changed = true;
                     st_set(state, r, ci);
                     if (!snaps.empty() && !changed) st_set(snaps.back().st, r, ci);
@@ -940,7 +1014,7 @@ PagesBuild export_pages(const std::vector<Packet42> &st, const ExportOpts &o, Pr
         for (int k = (int)snaps.size() - 2; k >= 0; k--)
             for (auto &rc : snaps[k + 1].st) if (st_get(snaps[k].st, rc.first) < 0) snaps[k].st.push_back(rc);
         std::vector<Snap> good;
-        for (auto &s : snaps) if (s.n >= MIN_ROW) good.push_back(s);
+        for (auto &s : snaps) if (s.n >= minRow) good.push_back(s);
         if (good.empty() && !snaps.empty()) {
             size_t b = 0; for (size_t k = 1; k < snaps.size(); k++) if (snaps[k].n > snaps[b].n) b = k;
             good.push_back(snaps[b]);
@@ -968,17 +1042,95 @@ PagesBuild export_pages(const std::vector<Packet42> &st, const ExportOpts &o, Pr
         }
         return out;
     };
+    // a row that came in one transmission only (597/0002: a result added while the page was being recorded): taken
+    // when it has no wrong byte and stands between rows of its transmission that are the subpage's own - the rows of
+    // another page (a lost header) only come after them
+    auto add_late_rows = [](const std::vector<TT> &T, Version &v) {
+        auto same = [&](const std::pair<int, R40> &rb) {
+            auto it = v.rows.find(rb.first);
+            if (it == v.rows.end()) return -1;
+            int d = 0; for (int k = 0; k < 40; k++) d += (rb.second[k] & 0x7F) != (it->second[k] & 0x7F);
+            return d <= 4 ? 1 : 0;
+        };
+        std::map<int, Row> add;
+        for (auto &t : T) {
+            if (t.rows->empty() || t.rows->front().first != 0) continue;
+            int agree = 0; bool other = false;
+            for (auto &rb : *t.rows) if (rb.first > 0) { int s = same(rb); agree += s == 1; other |= s == 0; }
+            if (agree < 5 || other) continue;
+            for (size_t k = 1; k + 1 < t.rows->size(); k++) {
+                auto &rb = (*t.rows)[k];
+                if (rb.first < 1 || rb.first > 23 || v.rows.count(rb.first) || !informative(rb.second)) continue;
+                bool good = true; for (u8 c : rb.second) good &= odd_parity(c) != 0;
+                bool before = false, after = false;
+                for (size_t j = 0; j < k; j++) before |= (*t.rows)[j].first > 0 && same((*t.rows)[j]) == 1;
+                for (size_t j = k + 1; j < t.rows->size(); j++) after |= same((*t.rows)[j]) == 1;
+                if (!good || !before || !after) continue;
+                Row r; for (int c = 0; c < 40; c++) r[c] = rb.second[c] & 0x7F;
+                add[rb.first] = r;   // the latest
+            }
+        }
+        for (auto &kv : add) { v.rows[kv.first] = kv.second; v.c[kv.first] = 1; }
+    };
+    // rows that other subpages have and this one never came with: how often a row comes where it is sent says how
+    // likely it is to be lost in all transmissions of this one. Under 1% it is not sent here, and merge_pages must not
+    // fill it (Channel 4 2002, 693: a line of 0003 was put on 0001 and 0002, each received nine times without it).
+    // Only transmissions with rows before and after it count, and only a recording with few errors: a tape loses whole
+    // pieces at once (SVT 326/2307 came as headers alone, and its rows are rightly those of 2306)
+    bool fewErrors = false;
+    {
+        long bytes = 0, bad = 0;
+        for (auto &p : st) {
+            int a = H(p[0]), b = H(p[1]);
+            if (a < 0 || b < 0) { bad += 40; bytes += 40; continue; }   // as clean_stream: a tape has many of them
+            int row = (a >> 3) | (b << 1);
+            if (row < 1 || row > 24) continue;
+            for (int k = 2; k < 42; k++) { bytes++; bad += !odd_parity(p[k]); }
+        }
+        fewErrors = bad * 100 < bytes * 3;
+    }
+    auto mark_not_sent = [&](const std::map<std::string, std::vector<TT>> &by, std::vector<Version> &out, size_t from) {
+        if (!fewErrors || by.size() < 2) return;
+        std::map<std::string, std::map<int, int>> got, could;   // subcode -> row -> transmissions with it; that went past it
+        std::map<std::string, std::set<int>> any;
+        for (auto &sb : by)
+            for (auto &t : sb.second) {
+                std::set<int> rs; for (auto &rb : *t.rows) if (rb.first > 0) rs.insert(rb.first);
+                any[sb.first].insert(rs.begin(), rs.end());
+                if (rs.empty() || t.rows->front().first != 0) continue;
+                for (int r = *rs.begin() + 1; r < *rs.rbegin(); r++) { could[sb.first][r]++; got[sb.first][r] += (int)rs.count(r); }
+            }
+        for (size_t k = from; k < out.size(); k++) {
+            Version &v = out[k];
+            for (int r = 1; r <= 24; r++) {
+                if (any[v.s].count(r) || !could[v.s].count(r)) continue;
+                int sent = 0, all = 0;
+                for (auto &g : got) { auto it = g.second.find(r); if (it != g.second.end() && it->second) { sent += it->second; all += could[g.first][r]; } }
+                if (all && pow(1 - (sent + 1.0) / (all + 2.0), could[v.s][r]) < 0.01) v.notSent.insert(r);
+            }
+        }
+    };
     PagesBuild res;
     std::map<int, int> nsub;
-    auto build_page = [&](const std::vector<Tx> &src, std::vector<Version> &out) {
+    auto build_page = [&](const std::vector<Tx> &received, std::vector<Version> &out) {
+        const std::vector<Tx> src = mend_subs(received);
+        const size_t from = out.size();
         std::map<std::string, std::vector<TT>> by;
-        for (auto &t : assign_subs(src)) by[t.sub].push_back(t);
+        std::set<std::string> carousel = carousel_subs(src);
+        for (auto &t : assign_subs(src, carousel)) by[t.sub].push_back(t);
         for (auto &sb : by) {
-            if ((int)sb.second.size() < MIN_TX && by.size() > 1) continue;
-            auto snaps = build(sb.second);
-            for (auto &s : snaps) s.s = sb.first;
+            bool rare = (int)sb.second.size() < MIN_TX && carousel.count(sb.first);
+            if ((int)sb.second.size() < MIN_TX && by.size() > 1 && !rare) continue;
+            auto snaps = build(sb.second, rare ? 1 : MIN_ROW);
+            // a subpage of a carousel whose every transmission has another text: no row came twice, only the header was left
+            if (!rare && carousel.count(sb.first) &&
+                std::none_of(snaps.begin(), snaps.end(), [](const Version &v) { return v.rows.size() > (v.rows.count(0) ? 1u : 0u); }))
+                snaps = build(sb.second, 1);
+            if (snaps.size() == 1 && carousel.count(sb.first)) add_late_rows(sb.second, snaps[0]);
+            for (auto &s : snaps) { s.s = sb.first; s.byOrder = rare; }
             out.insert(out.end(), snaps.begin(), snaps.end());
         }
+        mark_not_sent(by, out, from);
     };
     for (auto &kv : tx) {
         if ((int)kv.second.size() < MIN_TX) continue;
@@ -1023,7 +1175,7 @@ PagesBuild export_pages(const std::vector<Packet42> &st, const ExportOpts &o, Pr
                         std::vector<TT> T;
                         for (auto *t : x.second) { used.insert(t->i); T.push_back({t->i, t->rows, t->has_sub ? t->sub : "0000"}); }
                         std::stable_sort(T.begin(), T.end(), [](const TT &a, const TT &b) { return a.i < b.i; });
-                        auto vs = build(T);
+                        auto vs = build(T, MIN_ROW);
                         for (auto &v : vs) { v.s = T[0].sub; out.push_back(v); }
                         continue;
                     }
@@ -1098,14 +1250,21 @@ PagesBuild merge_pages(const PagesBuild &good, const PagesBuild &full, const Jso
         std::vector<Version> G = good.count(pid) ? good.at(pid) : std::vector<Version>();
         const std::vector<Version> F = full.count(pid) ? full.at(pid) : std::vector<Version>();
         std::set<std::string> gs; for (auto &s : G) gs.insert(s.s);
-        for (auto &s : F) if (!gs.count(s.s)) { Version v; v.t = s.t; v.n = s.n; v.s = s.s; G.push_back(v); }
+        for (auto &s : F) if (!gs.count(s.s)) { Version v; v.t = s.t; v.n = s.n; v.s = s.s; v.notSent = s.notSent; G.push_back(v); }
         std::set<int> shared;
         std::set<std::string> subs; for (auto &x : G) subs.insert(x.s);
         if (subs.size() > 1) {
             std::map<int, std::vector<const Row *>> byrow;
+            // on a page with subpages taken by their place in the carousel, half of the subpages must have the row: one
+            // that a single subpage sends is its own (Channel 4 2002, 443: an advertisement of 2 subpages was put on
+            // the other 24). Elsewhere the subcode may be the time (2303 .. 2309) of one page, its lost rows filled
+            bool byOrder = false;
+            for (const std::vector<Version> *L : {(const std::vector<Version> *)&G, &F}) for (auto &x : *L) byOrder |= x.byOrder;
+            std::map<int, std::set<std::string>> holders;
+            for (const std::vector<Version> *L : {(const std::vector<Version> *)&G, &F}) for (auto &x : *L) for (auto &rb : x.rows) holders[rb.first].insert(x.s);
             for (const std::vector<Version> *L : {(const std::vector<Version> *)&G, &F}) for (auto &x : *L) for (auto &rb : x.rows) byrow[rb.first].push_back(&rb.second);
             for (auto &kv : byrow) {
-                if (kv.first == 0) continue;
+                if (kv.first == 0 || (byOrder && holders[kv.first].size() * 2 < subs.size())) continue;
                 auto &L = kv.second; size_t bi = 0; int bc = -1;
                 for (size_t i = 0; i < L.size(); i++) {
                     int c = 0; for (auto *b : L) c += (*b == *L[i]);
@@ -1127,7 +1286,7 @@ PagesBuild merge_pages(const PagesBuild &good, const PagesBuild &full, const Jso
                 v.rows[rb.first] = rb.second; auto c = f->c.find(rb.first); v.c[rb.first] = c == f->c.end() ? 1 : c->second; filled++;
             }
             for (int r : shared) {
-                if (v.rows.count(r)) continue;
+                if (v.rows.count(r) || v.notSent.count(r)) continue;
                 const Version *src = nullptr;
                 for (const std::vector<Version> *L : {(const std::vector<Version> *)&G, &F}) for (auto &x : *L) if (x.rows.count(r) && (!src || fabs(x.t - s.t) < fabs(src->t - s.t))) src = &x;
                 if (src) { v.rows[r] = src->rows.at(r); auto c = src->c.find(r); v.c[r] = c == src->c.end() ? 1 : c->second; filled++; shared_filled++; }
