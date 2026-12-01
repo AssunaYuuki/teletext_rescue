@@ -31,6 +31,7 @@
 #include <thread>
 #include <vector>
 
+class NlLive;
 struct LiveMlse;
 struct LivePrior;
 struct LiveTpl;
@@ -43,6 +44,7 @@ struct DecodeResult;
 // Returns the packets (42 bytes each) in frame / line order.
 struct LiveReadStats {
     std::vector<int> lines;      // line indexes read as teletext
+    std::vector<double> starts;  // sample the packet begins at on each of them
     size_t packets = 0, mended = 0;
     bool onGpu = false;
 };
@@ -118,6 +120,7 @@ struct LiveSnapshot {
     bool picWss[kMaxPicRows] = {};
     int picRows = 2;                            // how many of picRow[] are filled
     double packetsPerSecond = 0;
+    std::string bent;                           // the reader for a bent channel: what it is doing, "" = not needed
 };
 
 // VPS / WSS of the live capture for their window: the label now (voted over the last 2 s) and its history
@@ -163,6 +166,11 @@ public:
     void joinProbe();
     // the templates being trained on this capture (a replayed recording waits for them as live time would)
     void waitTemplates() { if (tplThread_.joinable()) tplThread_.join(); }
+    // the same for the reader of a bent channel; bentFlush() also has it read the frames that still wait and give the
+    // page being received (the end of a replayed recording)
+    void waitBent() { if (bentThread_.joinable()) bentThread_.join(); }
+    void bentFlush();
+    bool bentReading() const { return bentOn_; }
     // the top two rows of the picture (luma, w samples at fs): line 23 / 336, read for WSS and shown with the VBI
     // lines (from the capture thread, every picture frame)
     void pictureRows(const uint8_t* row0, const uint8_t* row1, int w, double fs);
@@ -239,7 +247,7 @@ bool gpuActive();                            // the card took the work (a kernel
     void setReadAll(bool a) { readAll_ = a; }
     bool readAll() const { return readAll_; }
     bool manual() const { return manual_; }
-    ~LiveDecoder() { stopWorker(); joinProbe(); tplJoin(); if (btThread_.joinable()) btThread_.join(); std::string e; record("", e); }
+    ~LiveDecoder() { stopWorker(); joinProbe(); tplJoin(); bentJoin(); if (btThread_.joinable()) btThread_.join(); std::string e; record("", e); }
 
 private:
     struct LineOut {
@@ -366,6 +374,31 @@ private:
     void tplGather(int index, const uint8_t* p);
     void tplStart();
     void tplJoin() { tplQuit_ = true; if (tplThread_.joinable()) tplThread_.join(); tplQuit_ = false; }
+    // Teletext through a channel that bends the signal (nlteletext.h): when the lines read little and most of
+    // it has errors, the channel is learnt in a thread of its own from the frames kept meanwhile. If
+    // the pages it gives stand their checks and are more than twice as many, they take the place of what was misread, and from then on that reader
+    // gives the pages (a few seconds behind the air) until the lines read well by themselves again
+    std::shared_ptr<NlLive> bent_;            // the thread's while bentBusy_
+    std::thread bentThread_;
+    std::atomic<bool> bentBusy_{false}, bentOn_{false}, bentQuit_{false};
+    std::atomic<int64_t> bentNext_{0};        // first frame that reader has not had
+    std::deque<std::pair<int64_t, std::shared_ptr<const std::vector<uint8_t>>>> bentFrames_;   // frames waiting (decoding thread)
+    std::atomic<int> bentBad_{0};             // times in a row the model read noise
+    std::atomic<int> bentTries_{0};           // times the channel was learnt and the result not good enough
+    double bentSent_ = 0, bentRead_ = 0, bentRows_ = 0, bentClean_ = 0;   // frames with packets / share read, with rows / share clean
+    std::vector<double> bentLine_;            // share of the last frames each line gave a packet in
+    std::string bentText_;                    // under mu_
+    // up to here the reading was not poor: the frame, the packets of the session and of the recording's .t42. Only
+    // what came later is dropped when the reader for a bent channel takes over (under mu_, bentKeepAll_ apart)
+    bool bentKeepAll_ = false;
+    int64_t bentFrom_ = 0;
+    size_t bentSession_ = 0, bentT42_ = 0;
+    void bentFrame(const std::vector<LineOut>& out, const uint8_t* frame);
+    void bentLearn();
+    void bentAdd(bool all);
+    void bentGive(const std::vector<uint8_t>& packets, bool first);   // under mu_
+    void bentClear();
+    void bentJoin() { bentQuit_ = true; if (bentThread_.joinable()) bentThread_.join(); bentQuit_ = false; }
     // found files: the probe thread reads ТВ-информ on the frames it was given (contiguous 5 s chunks)
     BtCatalog bt_;                           // under mu_, fed by the worker
     // VPS / WSS: the last 250 readings voted (under mu_)

@@ -1,5 +1,46 @@
-**Windows 10/11:** `TeletextRescue-Setup-v1.6.2.exe` (64-bit) or `TeletextRescue-Setup-v1.6.2-x86.exe` (32-bit) — the program with windows and `trcli`; the same as zip: `TeletextRescue-windows-x64.zip`, `TeletextRescue-windows-x86.zip`.
+**Windows 10/11:** `TeletextRescue-Setup-v1.7.1.exe` (64-bit) or `TeletextRescue-Setup-v1.7.1-x86.exe` (32-bit) — the program with windows and `trcli`; the same as zip: `TeletextRescue-windows-x64.zip`, `TeletextRescue-windows-x86.zip`.
 **Linux** (x86_64, ARM64, x86) and **macOS** (Apple Silicon and Intel in one app): the program with windows (`TeletextRescue`, `Teletext Rescue.app`) and `trcli`. On macOS the first time: right click → Open, or `xattr -dr com.apple.quarantine "Teletext Rescue.app" trcli`.
+
+### What is new in 1.7.1
+
+- **Teletext through a badly bent channel**: some recordings keep their teletext, but the signal is bent in a way no
+  linear model of the channel fits (UT-1, 1996, SECAM: 3 pages came out, nearly all headers were lost). The recording
+  now teaches the program itself: the level of every pattern of up to 15 bits is learnt from it, the addresses follow
+  from the order of the rows, the headers are found by the part of their text that stays the same, and the number of
+  a page is told by all its copies together. That recording gives 100 pages. Every fourth frame is never learnt from and
+  tells how well it really reads (there 45 % of the text bytes failed parity before, 6 % after). It is tried only when the
+  usual reading gives next to nothing, and its pages are taken only when they stand their own checks. Letters and
+  digits can still be wrong and are not marked, some page numbers too; subcodes are not read.
+- **The same in the live capture and for a test file**: when the lines read little and most of it has errors, the
+  channel is learnt in the background from 20 seconds of the signal; about a minute after the start the pages come,
+  some seconds behind the air. On another channel the usual reading comes back by itself. What an earlier channel gave
+  stays in the session and in the `.t42` of the recording; `.raw.t42` keeps everything as it was read.
+- **Recordings of a clean broadcast open as well as they look live**: the pages are built from packets read the way the
+  live decoder reads them, when those are as good. Lines with an unusual signal are checked for teletext too, a weak
+  line is left out only when no packets can be read on it, and page numbers are checked by their Hamming codes
+  (pages such as 259, 359 ... were missing).
+- **Layout**: a 1440-sample 625-line recording is no longer taken for a 720-sample one (em28xx) of the same size.
+- `trcli --replay` finds the layout by itself; `--realtime` plays at the speed of the air, `--loops N` over and over.
+
+### What is new in 1.7
+
+- **TV-Inform fТ1: one Hamming stream over several lines** (ORT «I программа — Европа», 1999, SECAM: TV lines 317, 318
+  and 319). The lines of a frame are one stream of Hamming(7,4) codewords — 5 + 5 + 13 + 13 nibbles = 18 bytes a frame,
+  the bytes run on over the line ends (line 317 carries two parts either side of its equalizing pulse). The first
+  codeword of every part starts in the blanking: it is rebuilt from the bits that are seen. The lines are read on a fixed
+  bit grid, so a line whose first bits are 0 is no longer lost (all 1698 of 1698 frames instead of ~55 %). The text comes
+  out whole — `07.03.99 Моск.время:01:21:20 канал: I ПРОГРАММА-ЕВРОПА`, the clock running second by second,
+  `THE QUICK BROWN FOX JUMPS OVER A LAZY DOG. 0123456789` — and the inserter's identification «tw-inform 1234567890»
+  (7-bit with even parity). Before, the three lines were shown one by one as "binary data, probably encrypted".
+  The same in the live capture.
+- **ORT time code found on any line**: the line with the 1 MHz reference burst and 25 symbols a second (line 6) is
+  checked even when no other service took it (it looked like 5 Mbit/s data).
+- **Live capture, 625 lines: no more "NABTS"** — lines with 55 55 E7 packets at 5.73 Mbit/s are named
+  `5.73 Mbit/s packets (55 55 E7, Norpak)` (TV-Inform through Norpak equipment; NABTS never ran on 625-line TV).
+- **TV-Inform Norpak-26 documents deciphered in the program**: one substitution table for the whole service and a key
+  per document, found by language models; the received payloads come out as texts in `tvinform_files\decoded\`
+  (table of contents, ARJ volumes put together). `trcli --norpak26 <folder of encoded files>` does the same for files
+  saved before.
 
 ### What is new in 1.6.2
 

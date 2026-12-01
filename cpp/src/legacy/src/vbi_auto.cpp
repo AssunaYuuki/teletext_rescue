@@ -311,6 +311,26 @@ std::map<int, std::string> g_force_rows;
 // layout TeletextRescue already decided on (chosen by hand or detected): no detection of its own; "" = detect
 std::string g_force_format;
 
+// How many of the sampled units of a line hold a packet that really reads (exact address, text with at most 2 parity
+// errors), and how many of them differ: a test signal gives none, or the same one every time. prior: the channel learnt
+// on a good line
+static std::pair<double, int> wst_packets_read(const Rec &R, int row, int parity, MlseDecoder &dec) {
+    double spb = R.fs / 6.9375e6, far = std::max(30.0, std::min(260.0, R.ns - spb * 364));
+    int step = std::max(1, R.n / 150);
+    if (parity >= 0) step += step % 2;
+    int seen = 0, ok = 0;
+    std::set<std::string> differ;
+    for (int u = std::max(0, parity); u < R.n && seen < 150; u += step, seen++) {
+        auto y = R.line(u, row);
+        auto r = dec.decode(y.data(), R.ns, 0, far, 0.5);
+        if (r.data.size() != 42 || ham::dec[r.data[0]] < 0 || ham::dec[r.data[1]] < 0 || wst_par_bad(r.data.data()) > 2) continue;
+        if (((ham::dec[r.data[0]] >> 3) | (ham::dec[r.data[1]] << 1)) > 25) continue;
+        ok++;
+        differ.insert(std::string((const char *)r.data.data(), 42));
+    }
+    return {(double)ok / std::max(1, seen), (int)differ.size()};
+}
+
 Json vbi_auto(const std::string &src_in, bool again, Progress &pr) {
     std::string src = abspath(src_in), rep_dir = vbi_report_dir(src), orig = src;
     make_dirs(rep_dir);
@@ -356,8 +376,27 @@ Json vbi_auto(const std::string &src_in, bool again, Progress &pr) {
                 std::vector<double> sg; for (auto *L : wl) sg.push_back((*L)["signal"].num(0));
                 double ms = sg.empty() ? 0 : median(sg);
                 std::vector<const Json *> keep;
+                // "signal" of a line known by its clock and of one known by its run-in are different measures, and a
+                // service may use a line in a part of the frames only (n-tv 1998: lines 21 / 22, 30%): such a line is
+                // read before it is left out; one set by hand is never left out
+                MlseModel mm = wst_mlse_model();
+                mm.spb = R.fs / 6.9375e6;
+                MlseDecoder learn(mm);
+                bool learnt = false;
+                auto reads = [&](const Json *L) {
+                    if (!learnt) {   // the channel first, on the line with the most signal
+                        learnt = true;
+                        const Json *b = wl[0];
+                        for (auto *x : wl) if ((*x)["signal"].num(0) > (*b)["signal"].num(0)) b = x;
+                        wst_packets_read(R, (int)(*b)["row"].integer(), (*b)["parity"].is_null() ? -1 : (int)(*b)["parity"].integer(), learn);
+                    }
+                    auto q = wst_packets_read(R, (int)(*L)["row"].integer(), (*L)["parity"].is_null() ? -1 : (int)(*L)["parity"].integer(), learn);
+                    pr.log(fmt("  row %d: WST signal %.0f%%, packets read in %.0f%% of the sampled frames, %d different", (int)(*L)["row"].integer(),
+                               (*L)["signal"].num(0) * 100, q.first * 100, q.second));
+                    return q.first >= 0.03 && q.second >= 3;
+                };
                 for (auto *L : wl)
-                    if ((*L)["signal"].num(0) >= 0.5 * ms) keep.push_back(L);
+                    if ((*L)["signal"].num(0) >= 0.5 * ms || g_force_rows.count((int)(*L)["row"].integer()) || reads(L)) keep.push_back(L);
                     else pr.log(fmt("  row %d: WST signal %.0f%% against %.0f%% on the others - left out of the teletext", (int)(*L)["row"].integer(), (*L)["signal"].num(0) * 100, ms * 100));
                 if (!keep.empty()) wl = keep;
             }

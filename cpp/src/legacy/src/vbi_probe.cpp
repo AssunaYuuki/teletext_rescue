@@ -630,7 +630,7 @@ static void confirm(const Rec &R, Json &res, Progress &pr) {
         // (Бизнес-Текст tape 1996, line 18: static 0.80, its teletext lines 0.18-0.22)
         if (!R.ntsc() && L.get_num("static") < 0.7 &&
             // (and "CC" on a 625-line tape: copy-protection pulses at 0.5 MHz over the teletext, BT848 1996 tape, field 1)
-            (k.rfind("picture", 0) == 0 || k.rfind("test signal (VITS)", 0) == 0 || k == "unknown" || k == "CC (line 21)" ||
+            (k.rfind("picture", 0) == 0 || k.rfind("test signal (VITS)", 0) == 0 || k.rfind("unknown", 0) == 0 || k == "CC (line 21)" ||
              k.rfind("interference", 0) == 0 || k.rfind("data at", 0) == 0)) {
             std::vector<int> u60;
             for (size_t i = 0; i < uu.size() && u60.size() < 60; i += std::max<size_t>(1, uu.size() / 60)) u60.push_back(uu[i]);

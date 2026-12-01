@@ -80,8 +80,8 @@ static int norpak26Cli(const std::vector<std::string>& args)
 // <rec>.raw.t42 (every packet with a good address, binary rows included)
 static int replayCli(const std::vector<std::string>& args)
 {
-    if (args.size() < 2) { fprintf(stderr, "trcli --replay <rec.vbi> [--format saa713x-pal] [--start F] [--frames N]\n"); return 1; }
-    std::string in = args[1], key = "saa713x-pal";
+    if (args.size() < 2) { fprintf(stderr, "trcli --replay <rec.vbi> [--format saa713x-pal] [--start F] [--frames N] [--realtime] [--loops N]\n"); return 1; }
+    std::string in = args[1], key;
     // the streams written next to the recording replace the ones there (a live capture's own .t42 / .raw.t42):
     // those are kept as .bak first (once - an older .bak is the original)
     for (const char* ext : {".t42", ".raw.t42"}) {
@@ -93,15 +93,26 @@ static int replayCli(const std::vector<std::string>& args)
         }
     }
     int64_t start = 0, limit = -1;
-    bool manual = false;
+    bool manual = false, realtime = false;   // --realtime: frame by frame at the speed of the air, waiting for nothing
+    int loops = 1;                           // --loops: played over and over, as "Test file" does
     std::vector<std::pair<int, LineForce>> forces;   // --line <index in the frame>=<key>, as a click in the capture window
     for (size_t i = 2; i < args.size(); i += 2) {
         if (args[i] == "--manual") { manual = true; i--; continue; }
+        if (args[i] == "--realtime") { realtime = true; i--; continue; }
         if (i + 1 >= args.size()) break;
         if (args[i] == "--line") { auto e = args[i + 1].find('='); if (e != std::string::npos) forces.push_back({atoi(args[i + 1].c_str()), lineForceFromKey(args[i + 1].substr(e + 1))}); }
         else if (args[i] == "--format") key = args[i + 1];
         else if (args[i] == "--start") start = atoll(args[i + 1].c_str());
         else if (args[i] == "--frames") limit = atoll(args[i + 1].c_str());
+        else if (args[i] == "--loops") loops = std::max(1, atoi(args[i + 1].c_str()));
+    }
+    if (key.empty()) {   // the layout as the capture window finds it for a test file
+        DecodeResult r;
+        DecodeOptions o;
+        std::string e;
+        o.probeOnly = true;
+        key = decodeFile(in, o, r, e) ? formatKey(r.geom.format) : "saa713x-pal";
+        printf("layout: %s\n", key.c_str());
     }
     VbiGeometry g = formatGeometry(formatFromKey(key));
     if (g.format == VbiFormat::Unknown) { fprintf(stderr, "unknown format %s\n", key.c_str()); return 1; }
@@ -120,13 +131,40 @@ static int replayCli(const std::vector<std::string>& args)
     std::string err;
     if (!dec.record(in, err, false)) { fprintf(stderr, "%s\n", err.c_str()); fclose(fi); return 1; }
     std::vector<uint8_t> frame((size_t)fb);
-    for (int64_t f = 0; f < n; f++) {
-        if (fread(frame.data(), 1, (size_t)fb, fi) != (size_t)fb) { n = f; break; }
+    const int64_t whole = n * loops;
+    const auto began = std::chrono::steady_clock::now();
+    double slowest = 0;
+    int late = 0;
+    bool bent = false;
+    for (int64_t f = 0; f < whole; f++) {
+        if (f && f % n == 0) _fseeki64(fi, start * fb, SEEK_SET);
+        if (fread(frame.data(), 1, (size_t)fb, fi) != (size_t)fb) break;
+        if (realtime) {
+            const auto due = began + std::chrono::microseconds((int64_t)(f * (g.pal ? 40000.0 : 33366.7)));
+            const auto now = std::chrono::steady_clock::now();
+            if (now < due) std::this_thread::sleep_until(due);
+            else if (now - due > std::chrono::seconds(1)) late++;   // the capture window would skip frames now
+        }
+        const auto t = std::chrono::steady_clock::now();
         dec.feed(frame.data());
-        if (f % 125 == 124) { dec.joinProbe(); dec.waitTemplates(); }   // every 5 s chunk goes through the probe (live it runs beside)
-        if (f % 500 == 0) { fprintf(stderr, "\r%lld / %lld frames", (long long)f, (long long)n); }
+        slowest = std::max(slowest, std::chrono::duration<double>(std::chrono::steady_clock::now() - t).count());
+        if (dec.bentReading() != bent) {
+            bent = !bent;
+            printf("frame %lld (%.0f s): %s\n", (long long)f, f / (g.pal ? 25.0 : 29.97), bent ? "read by the reader for a bent channel" : "read by the lines again");
+        }
+        if (!realtime && f % 125 == 124) { dec.joinProbe(); dec.waitTemplates(); dec.waitBent(); }   // every 5 s chunk goes through the probe (live it runs beside)
+        if (realtime && f % 250 == 249) {
+            LiveSnapshot now;
+            dec.snapshot(now, 0);
+            printf("%4.0f s: %zu pages, slowest frame %.0f ms%s%s\n", (f + 1) / 25.0, now.list.size(), slowest * 1000, now.bent.empty() ? "" : "  -  ", now.bent.c_str());
+            fflush(stdout);
+            slowest = 0;
+        }
+        if (f % 500 == 0) { fprintf(stderr, "\r%lld / %lld frames", (long long)f, (long long)whole); }
     }
     fclose(fi);
+    if (realtime) printf("frames more than a second late: %d\n", late);
+    dec.bentFlush();
     dec.record("", err);
     dec.joinProbe();
     LiveSnapshot sn;

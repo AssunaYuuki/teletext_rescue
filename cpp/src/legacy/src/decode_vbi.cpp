@@ -13,9 +13,18 @@ float line_std(const u8 *y, int n) {
 }
 
 int wst_par_bad(const u8 *p) { int n = 0; for (int k = 2; k < 42; k++) n += !odd_parity(p[k]); return n; }
-bool wst_confident(const u8 *p) { return ham::dec[p[0]] >= 0 && ham::dec[p[1]] >= 0 && wst_par_bad(p) <= 1; }
+// Bytes 2-9 of a page header (number, subcode, flags) are Hamming 8/4, and every codeword is of odd parity: two wrong
+// bits keep the parity right. n-tv 1998 (capture_2026-11-28_232625): the templates read the tens 73 as 75 after C7 in
+// every header of pages 259, 359 ... - such a header was taken as read well and those pages were lost
+static int wst_hdr_bad(const u8 *p) {
+    int a = ham::fix[p[0]], b = ham::fix[p[1]], n = 0;
+    if (a < 0 || b < 0 || ((a >> 3) | (b << 1)) != 0) return 0;
+    for (int k = 2; k < 10; k++) n += ham::fix[p[k]] < 0;
+    return n;
+}
+bool wst_confident(const u8 *p) { return ham::dec[p[0]] >= 0 && ham::dec[p[1]] >= 0 && wst_par_bad(p) <= 1 && !wst_hdr_bad(p); }
 static int ham_fix_ok(u8 x) { return ham::fix[x] >= 0; }
-static int score(const u8 *p) { return wst_par_bad(p) + 20 * (!ham_fix_ok(p[0]) + !ham_fix_ok(p[1])); }
+static int score(const u8 *p) { return wst_par_bad(p) + 10 * wst_hdr_bad(p) + 20 * (!ham_fix_ok(p[0]) + !ham_fix_ok(p[1])); }
 
 MlseModel wst_mlse_model() {
     MlseModel m;

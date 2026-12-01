@@ -33,7 +33,7 @@ processor.
 
 ## Installing and running
 
-**Windows 10/11:** run `TeletextRescue-Setup-v1.7.exe` (64-bit) or `TeletextRescue-Setup-v1.7-x86.exe`
+**Windows 10/11:** run `TeletextRescue-Setup-v1.7.1.exe` (64-bit) or `TeletextRescue-Setup-v1.7.1-x86.exe`
 (32-bit), or unpack the zip of the same name. Nothing else is needed.
 
 **File → Open .vbi recording…** — the recording is examined and decoded; the results are saved in one
@@ -53,6 +53,27 @@ trcli recording.vbi --export out        # write everything decoded into the fold
 trcli recording.vbi --cpu               # on the processor (--gpu: on the graphics card)
 trcli recording.vbi --again             # decode again instead of opening the saved results
 ```
+
+## What is new in 1.7.1
+
+- **Teletext through a badly bent channel**: some recordings keep their teletext, but the signal is bent in a way no
+  linear model of the channel fits (UT-1, 1996, SECAM: 3 pages came out, nearly all headers were lost). The recording
+  now teaches the program itself: the level of every pattern of up to 15 bits is learnt from it, the addresses follow
+  from the order of the rows, the headers are found by the part of their text that stays the same, and the number of
+  a page is told by all its copies together. That recording gives 100 pages. Every fourth frame is never learnt from and
+  tells how well it really reads (there 45 % of the text bytes failed parity before, 6 % after). It is tried only when the
+  usual reading gives next to nothing, and its pages are taken only when they stand their own checks. Letters and
+  digits can still be wrong and are not marked, some page numbers too; subcodes are not read.
+- **The same in the live capture and for a test file**: when the lines read little and most of it has errors, the
+  channel is learnt in the background from 20 seconds of the signal; about a minute after the start the pages come,
+  some seconds behind the air. On another channel the usual reading comes back by itself. What an earlier channel gave
+  stays in the session and in the `.t42` of the recording; `.raw.t42` keeps everything as it was read.
+- **Recordings of a clean broadcast open as well as they look live**: the pages are built from packets read the way the
+  live decoder reads them, when those are as good. Lines with an unusual signal are checked for teletext too, a weak
+  line is left out only when no packets can be read on it, and page numbers are checked by their Hamming codes
+  (pages such as 259, 359 ... were missing).
+- **Layout**: a 1440-sample 625-line recording is no longer taken for a 720-sample one (em28xx) of the same size.
+- `trcli --replay` finds the layout by itself; `--realtime` plays at the speed of the air, `--loops N` over and over.
 
 ## What is new in 1.7
 

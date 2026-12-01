@@ -12,6 +12,7 @@
 #include "rescache.h"
 #include "slicer.h"
 #include "live.h"
+#include "nlteletext.h"
 #include "legacy_bridge.h"
 #include "vbicodes.h"
 #include "ttpages.h"
@@ -415,6 +416,43 @@ static bool runLegacy(DecodeResult& res, const DecodeOptions& opt, const std::st
     return true;
 }
 
+// em28xx-pal (720 samples x 36) and cx23885-pal (1440 x 36) differ only in the length of the line, and the files of
+// one divide into frames of the other (ut1-1p1.vbi went to em28xx-pal). Where two rows are halves of one line the
+// change across their border goes with the changes beside it (27 MHz is far more than the signal needs): correlation
+// 0.99-1.00 on six recordings. Where they are two lines it has nothing to do with them: -0.76 to 0.16 on the same six
+// with every line halved. The size of the jump tells nothing, most lines begin and end at the same level
+static bool halvesOfOneLine(const std::string& path)
+{
+    VbiFile f;
+    std::string err;
+    if (!f.open(path, err, VbiFormat::Cx23885Pal)) return false;
+    const VbiGeometry& g = f.geom();
+    if (g.fmt != 0 || g.lineBytes != 1440 || g.frames < 50 || f.size() % g.fileFrameBytes()) return false;
+    std::vector<uint8_t> buf;
+    double both = 0, across = 0, beside = 0;
+    int lines = 0;
+    for (int i = 0; i < 100; i++) {
+        if (f.read(g.frames * i / 100, 1, buf) < 1) continue;
+        for (int l = 0; l < g.linesPerFrame; l++) {
+            const uint8_t* p = buf.data() + (size_t)l * g.lineBytes;
+            // only where something goes on around the border: 12 samples on both sides, each side by itself
+            auto activity = [&](int a) {
+                double m = 0, v = 0;
+                for (int k = a; k < a + 12; k++) m += p[k] / 12.0;
+                for (int k = a; k < a + 12; k++) v += (p[k] - m) * (p[k] - m) / 12;
+                return v;
+            };
+            if (activity(708) < 60 || activity(720) < 60) continue;
+            lines++;
+            const double d = p[720] - p[719], e = (p[719] - p[718] + p[721] - p[720]) / 2.0;
+            both += d * e;
+            across += d * d;
+            beside += e * e;
+        }
+    }
+    return lines >= 100 && across > 0 && beside > 0 && both > 0.8 * std::sqrt(across * beside);
+}
+
 // 27 MHz captures of our own live window (SAA7231 / SAA713x, 1440 samples): the old engine resamples
 // them to the bt8x8 layout and may read no teletext at all, while the live decoder (run-in by
 // correlation, then the channel-fitting MLSE at the place it found) reads the same lines well
@@ -456,14 +494,40 @@ static void liveTeletext(DecodeResult& res, const DecodeOptions& opt, const std:
     };
     // a tape the tape decoder reads badly (tvinfoorm.vbi: 876 confirmed rows in 207 773 different ones; the
     // live way 2 982 in 12 680): the live way is tried as well and the stream with more confirmed rows kept
+    // A clean broadcast (not a tape) the old engine also reads well, yet not as the live decoder does: lines its probe
+    // did not know, page numbers misread the same way every time (neww\1, 2026-11-29: RTL 605 of 605 pages with rows
+    // missing against 45 live; n-tv without pages 259, 359 ...). How much of a stream repeats, and how much of its text
+    // is of good parity, tells such a recording from a tape (off the air 94-96% of the rows clean and 89-98% repeated,
+    // the tapes 1tv 85% / 80% and rainbow 49% / 60% - those keep the rule below)
+    struct Rows { size_t rows = 0, clean = 0, repeated = 0; };
+    auto rowsOf = [](const Bytes& s) {
+        Rows q;
+        std::map<std::string, size_t> seen;
+        for (size_t i = 0; i + 42 <= s.size(); i += 42) {
+            int a = ham::dec[s[i]], b = ham::dec[s[i + 1]];
+            if (a < 0 || b < 0) continue;
+            int row = (a >> 3) | (b << 1);
+            if (row < 1 || row > 24) continue;
+            q.rows++;
+            bool ok = true;
+            for (int k = 2; k < 42 && ok; k++) ok = __builtin_popcount(s[i + k]) & 1;
+            q.clean += ok;
+            seen[std::string((const char*)&s[i], 42)]++;
+        }
+        for (auto& kv : seen) if (kv.second >= 2) q.repeated += kv.second;
+        return q;
+    };
     size_t oldConf = 0;
+    Rows oldRows;
+    bool cleanStream = false;
     if (!res.teletext.project.empty()) {
         Bytes os;
         try { os = read_file(path_join(res.teletext.project, "stream.t42")); } catch (...) {}
         size_t diff = 0;
         oldConf = confirmed(os, diff);
+        oldRows = rowsOf(os);
         if (diff == 0 && res.teletext.pages > 0) return;   // no stream to compare with: keep the pages
-        if (diff && oldConf >= 0.2 * diff) return;          // a clean stream
+        cleanStream = diff && oldConf >= 0.2 * diff;
     }
     int64_t fb = g.fileFrameBytes();
     FILE* fi = _wfopen(widen(path).c_str(), L"rb");
@@ -472,6 +536,12 @@ static void liveTeletext(DecodeResult& res, const DecodeOptions& opt, const std:
     int64_t n = _ftelli64(fi) / fb;
     fclose(fi);
     if (opt.maxFrames > 0) n = std::min<int64_t>(n, opt.maxFrames);
+    if (cleanStream) {   // a quick look at the middle: only a clean broadcast is read the live way as well
+        LiveReadStats q;
+        int64_t m = std::min<int64_t>(n, 500);
+        Rows r = rowsOf(liveReadTeletext(path, g, m, opt.gpu, {}, opt.cancel, q, (n - m) / 2));
+        if (r.rows < 500 || r.clean < 0.9 * r.rows) return;
+    }
     std::string dir = path_join(legacyReportDir(opt.sourcePath.empty() ? path : opt.sourcePath), "teletext");
     make_dirs(dir);
     // in batches on the device chosen (graphics card / processor), not frame by frame on the processor
@@ -485,10 +555,53 @@ static void liveTeletext(DecodeResult& res, const DecodeOptions& opt, const std:
     }
     try { write_file(path_join(dir, "live.t42"), st); } catch (...) {}
     if (st.size() < 42 * 50) return;
-    if (!res.teletext.project.empty()) {
+    // a channel no linear model fits (nlteletext.h): teletext is there, but few rows are clean and most headers have
+    // no page number (ut1-1p1.vbi: 9% of the rows clean, 152 of 158 headers without a number, 3 pages). Nearly no
+    // pages so far, so nothing is lost; the result is taken only when it stands its own checks
+    bool bent = false;
+    if (res.teletext.pages < 20) {
+        Rows q = rowsOf(st);
+        size_t heads = 0, lost = 0;
+        for (size_t i = 0; i + 42 <= st.size(); i += 42) {
+            int a = ham::dec[st[i]], b = ham::dec[st[i + 1]];
+            if (a < 0 || b < 0 || ((a >> 3) | (b << 1)) != 0) continue;
+            heads++;
+            for (int k = 2; k < 10; k++) if (ham::dec[st[i + k]] < 0) { lost++; break; }
+        }
+        if (q.rows >= 500 && q.clean < 0.3 * q.rows && heads >= 20 && lost > 0.5 * heads) {
+            note(fmt("teletext: %zu of %zu rows without a parity error, %zu of %zu headers without a page number - trying the reader for a bent channel",
+                     q.clean, q.rows, lost, heads));
+            NlStats ns;
+            Bytes nb = nlReadTeletext(path, g, n, rs.lines, rs.starts, opt.threads, opt.progress, note, opt.cancel, ns);
+            if (ns.cancelled) return;
+            note(fmt("teletext, bent channel: %d lines of %lld frames%s, %d of them were read a bit off; %d headers, %d transmissions of %d contents, "
+                     "page number trusted for %d (%d pages); both halves of the copies agree on the number for %d of %d; %d rows filled from other copies, %d lines left out",
+                     ns.lines, (long long)ns.frames, ns.frames < n ? " (the first part of the recording only)" : "", ns.reseated, ns.headers, ns.blocks,
+                     ns.groups, ns.numbered, ns.pages, ns.halvesAgree, ns.halvesTried, ns.filled, ns.dropped));
+            bent = !nb.empty() && ns.pages > 2 * res.teletext.pages && nlConvincing(ns);
+            if (bent) {
+                st = std::move(nb);
+                try { write_file(path_join(dir, "restored.t42"), st); } catch (...) {}
+                note("teletext: the pages are built from these packets (restored.t42). Letters and digits may still be wrong: "
+                     "the parity is forced, so errors are not marked; subcodes and control bits are not read");
+                res.teletext = TtResult();
+            } else
+                note("teletext, bent channel: not convincing, not used");
+        }
+    }
+    if (!bent && !res.teletext.project.empty()) {
         size_t diff = 0, liveConf = confirmed(st, diff);
         note("teletext: rows that came twice the same - tape decoder " + std::to_string(oldConf) + ", read the live way " + std::to_string(liveConf));
-        if (liveConf < 1.2 * oldConf) { note("teletext: the tape decoder's pages are kept"); return; }
+        if (cleanStream) {
+            Rows r = rowsOf(st);
+            note("teletext: a clean broadcast; rows repeated exactly - tape decoder " + std::to_string(oldRows.repeated) + " of " + std::to_string(oldRows.rows) +
+                 ", read the live way " + std::to_string(r.repeated) + " of " + std::to_string(r.rows));
+            // as much read both ways: the live pages, they have fewer rows missing and mixed (024047: 47 pages with
+            // rows missing against 87; 180424: 195 with rows of two transmissions against 993). The number of different
+            // repeated rows does not decide here: the old engine had more of them on 180424 and 232625, and worse pages
+            bool better = r.clean >= 0.9 * r.rows && r.repeated >= 0.85 * r.rows && r.repeated >= 0.98 * oldRows.repeated;
+            if (!better) { note("teletext: the tape decoder's pages are kept"); return; }
+        } else if (liveConf < 1.2 * oldConf) { note("teletext: the tape decoder's pages are kept"); return; }
         note("teletext: the pages are built from the packets read the live way");
         res.teletext = TtResult();
     }
@@ -905,6 +1018,7 @@ bool decodeFile(const std::string& path, const DecodeOptions& opt, DecodeResult&
         VbiFormat nf = formatFromKey(k);
         if (nf != VbiFormat::Unknown) { format = nf; formatLog += "layout named by the recording (.info): " + k + "\n"; }
     }
+    const bool autoFormat = format == VbiFormat::Unknown;   // neither set by hand nor named by the recording
     if (format == VbiFormat::Unknown) {
         // several chips share frame sizes (e.g. 1440 x 24 and 720 x 48 bytes),
         // so let the signal decide
@@ -1100,6 +1214,10 @@ bool decodeFile(const std::string& path, const DecodeOptions& opt, DecodeResult&
                 format = bf;
             }
         }
+    }
+    if (format == VbiFormat::Em28xxPal && autoFormat && halvesOfOneLine(path)) {
+        formatLog += "the signal runs on from each even 720-sample row into the next: one line of 1440 samples, taking cx23885-pal\n";
+        format = VbiFormat::Cx23885Pal;
     }
     VbiFile vf;
     if (!vf.open(path, err, format)) return false;

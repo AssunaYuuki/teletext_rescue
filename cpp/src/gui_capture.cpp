@@ -1189,6 +1189,7 @@ struct CaptureWin : Window {
             s += dec.gpuActive() ? fmt("   \xC2\xB7   on the graphics card (%lld frames)", (long long)dec.gpuFrames())
                  : gpuOn() ? std::string("   \xC2\xB7   on the processor until the graphics card has the channel model")
                            : std::string("   \xC2\xB7   on the processor (no graphics card with OpenCL)");
+        if (!snap.bent.empty()) s += "   \xC2\xB7   " + snap.bent;
         std::string ch = !snap.service.empty() ? snap.service : snap.channel;
         if (ch.empty() && !snap.vps.empty()) ch = snap.vps.substr(0, snap.vps.find(" \xC2\xB7 ")) + " (VPS)";
         if (ch.empty() && snap.ni < 0 && snap.list.size() >= 20) s += "   \xC2\xB7   channel: not sent in the teletext (no 8/30, no name in the headers)";

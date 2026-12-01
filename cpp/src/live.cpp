@@ -6,6 +6,7 @@
 //   zero crossings lock to (zc_coherence of the original program's probe).
 #include "live.h"
 #include "decoder.h"
+#include "nlteletext.h"
 #include "slicer.h"
 #include "legacy/pre.h"
 namespace legacy {
@@ -23,6 +24,11 @@ namespace legacy {
 #include <atomic>
 #include <thread>
 #include <cerrno>
+#ifdef _WIN32
+#include <io.h>
+#else
+#include <unistd.h>
+#endif
 
 // MLSE of the original program for teletext that the plain slicer cannot read (tapes)
 struct LivePrior {
@@ -498,6 +504,11 @@ void LiveDecoder::reset(const VbiGeometry& g)
     stopWorker();
     joinProbe();
     tplJoin();
+    bentClear();
+    bentTries_ = 0;
+    bentLine_.clear();
+    bentKeepAll_ = false;
+    bentFrom_ = 0; bentSession_ = bentT42_ = 0;
     {
         std::lock_guard<std::mutex> q(qmu_);
         frameBytes_ = g.frameBytes();
@@ -616,7 +627,16 @@ void LiveDecoder::feed(const uint8_t* frame)
             master_->n++;
         }
     }
+    bentFrame(out, frame);
     std::lock_guard<std::mutex> lk(mu_);
+    // while the reader for a bent channel gives the pages, what the lines read by themselves is mostly wrong: it
+    // only goes to the .raw.t42 of the recording
+    if (bentKeepAll_) { bentFrom_ = frames_; bentSession_ = session_.size(); bentT42_ = t42Packets_; }
+    if (bentOn_)
+        for (auto& o : out) {
+            if (raw_ && (o.wst || o.raw)) fwrite(o.wst ? o.pk : o.rpk, 1, 42, raw_);
+            o.wst = o.raw = false;
+        }
     last_.assign(frame, frame + g_.frameBytes());
     ring_.emplace_back(frame, frame + g_.frameBytes());
     if (ring_.size() > 125) ring_.pop_front();
@@ -749,6 +769,211 @@ void LiveDecoder::feed(const uint8_t* frame)
             if (letters >= 300 && qx * 100 >= letters * 2 && typical * 100 >= letters * 9) charset_ = "cyr2";
         }
     }
+}
+
+// ---- a channel that bends the signal (nlteletext.h)
+
+constexpr int kBentNeed[] = {500, 800, 1100, 1500};   // frames the channel is learnt from, one try after another
+constexpr int kBentStep = 50;                         // frames read at a time once it is learnt
+constexpr int kBentKeep = 1500;                       // frames kept at most
+
+void LiveDecoder::bentClear()
+{
+    bentJoin();
+    bentOn_ = false;
+    bent_.reset();
+    bentFrames_.clear();
+    bentSent_ = bentRead_ = bentRows_ = bentClean_ = 0;
+    bentBad_ = 0;
+    std::lock_guard<std::mutex> lk(mu_);
+    bentText_.clear();
+}
+
+void LiveDecoder::bentFrame(const std::vector<LineOut>& out, const uint8_t* frame)
+{
+    if (!g_.pal || g_.lineSamples * g_.lineRate < 26e6) return;
+    // How the lines read by themselves lately (some 13 s), every frame counting the same (a channel with many lines
+    // would else hide the next one for a minute): how many of the packets of the teletext lines are read at all, and
+    // how many of the rows are clean. (Not whether the headers have a page number: the tape decoder decides those
+    // among code words, so they always have one, right or not.)
+    const double keep = 0.997;
+    for (double* v : {&bentSent_, &bentRead_, &bentRows_, &bentClean_}) *v *= keep;
+    bentLine_.resize(out.size(), 0.0);
+    int sent = 0, read = 0, rows = 0, clean = 0;
+    for (size_t l = 0; l < out.size(); l++) {
+        bentLine_[l] = bentLine_[l] * keep + (out[l].wst ? 1 - keep : 0);   // share of the frames it gives a packet
+        if (bentLine_[l] >= 0.05) { sent++; read += out[l].wst; }
+        if (!out[l].wst) continue;
+        const int a = ham::dec[out[l].pk[0]], b = ham::dec[out[l].pk[1]];
+        if (a < 0 || b < 0) continue;
+        const int row = (a >> 3) | (b << 1);
+        if (row >= 1 && row <= 24) { rows++; clean += parityBad(out[l].pk) == 0; }
+    }
+    if (sent) { bentSent_++; bentRead_ += (double)read / sent; }
+    if (rows) { bentRows_++; bentClean_ += (double)clean / rows; }
+    const double readShare = bentRead_ / std::max(1.0, bentSent_), cleanShare = bentClean_ / std::max(1.0, bentRows_);
+    const bool known = bentRows_ >= 60 && bentSent_ >= 60;
+    const bool poor = known && cleanShare < 0.5 && readShare < 0.6;
+    // (a model that reads noise while the lines read by themselves: no need to wait for more)
+    bentKeepAll_ = bentOn_ || (known && !poor);
+    const bool good = known && ((cleanShare > 0.7 && readShare > 0.7) || (bentOn_ && bentBad_ > 0 && cleanShare > 0.6));
+    if (frames_ % 250 == 0 && getenv("TR_DEBUG"))
+        fprintf(stderr, "bent channel: frame %lld: %.0f%% of the packets read, %.0f%% of the rows clean, %zu pages, %zu frames kept, tries %d%s%s\n", (long long)frames_,
+                100 * readShare, 100 * cleanShare, pages_.size(), bentFrames_.size(), (int)bentTries_, poor ? ", poor" : "", good ? ", good" : "");
+    if (good) {   // another channel, or the reception got better
+        bentTries_ = 0;
+        if (bentBusy_) {   // its thread ends by itself and gives nothing more; nothing waits for it here
+            std::lock_guard<std::mutex> lk(mu_);
+            bentQuit_ = true;
+            bentOn_ = false;
+            bentText_.clear();
+            bentFrames_.clear();
+        } else if (bentOn_ || bent_ || !bentFrames_.empty()) bentClear();
+        return;
+    }
+    const int tries = (int)(sizeof kBentNeed / sizeof *kBentNeed);
+    if (!bentOn_ && !bentBusy_ && (bentTries_ >= tries || (!poor && bentFrames_.empty()))) { bentFrames_.clear(); return; }
+    bentFrames_.emplace_back(frames_, std::make_shared<const std::vector<uint8_t>>(frame, frame + g_.frameBytes()));
+    if (bentFrames_.size() > (size_t)kBentKeep) bentFrames_.pop_front();
+    if (bentBusy_) return;
+    if (bentOn_) {
+        while (!bentFrames_.empty() && bentFrames_.front().first < bentNext_) bentFrames_.pop_front();
+        if (bentFrames_.size() >= (size_t)kBentStep) bentAdd(false);
+    } else if (poor && bentFrames_.size() >= (size_t)kBentNeed[bentTries_]) bentLearn();
+}
+
+// the lines the live decoder found teletext on, and the frames kept so far
+void LiveDecoder::bentLearn()
+{
+    waitBent();
+    bentQuit_ = false;
+    bentBad_ = 0;
+    std::vector<int> rows;
+    std::vector<double> starts;
+    for (size_t l = 0; l < acc_.size(); l++)
+        if (acc_[l].off >= 0 && l < bentLine_.size() && bentLine_[l] >= 0.05) { rows.push_back((int)l); starts.push_back(acc_[l].off); }
+    if (rows.empty()) return;
+    NlFrames fr;
+    for (auto& f : bentFrames_) fr.push_back(f.second);
+    const int64_t from = bentFrames_.front().first, next = bentFrames_.back().first + 1;
+    bentTries_++;
+    bentBusy_ = true;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        bentText_ = fmt("teletext badly bent: learning the channel from %d s", (int)(fr.size() / 25));
+    }
+    bent_ = std::make_shared<NlLive>();
+    bentThread_ = std::thread([this, fr, rows, starts, from, next] {
+        lowPriority(true);
+        static const bool debug = getenv("TR_DEBUG") != nullptr;
+        NlStats st;
+        std::vector<uint8_t> pk;
+        bool ok = false;
+        try {
+            const int T = std::max(1, (int)std::thread::hardware_concurrency() * 3 / 4);
+            ok = bent_->learn(g_, fr, rows, starts, T, [] { lowPriority(true); }, &bentQuit_, st);
+            if (ok) pk = bent_->take(false, &bentQuit_, st);
+            int have = 0;     // pages the lines gave meanwhile (those of a channel before do not count)
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                for (auto& kv : pages_)
+                    for (auto& sp : kv.second) if (sp.second.frame >= from) { have++; break; }
+            }
+            ok = ok && !pk.empty() && nlConvincing(st) && st.pages > 2 * have;   // else the lines do about as well
+        } catch (std::exception& e) { ok = false; if (debug) fprintf(stderr, "bent channel: %s\n", e.what()); }
+        if (debug)
+            fprintf(stderr, "bent channel: %zu frames, %zu lines of a frame: bad %.1f -> %.1f%%, %d contents, %d numbered, %d pages, halves %d of %d: %s\n",
+                    fr.size(), rows.size(), st.badFirst, st.badLast, st.groups, st.numbered, st.pages, st.halvesAgree, st.halvesTried, ok ? "taken" : "not taken");
+        std::lock_guard<std::mutex> lk(mu_);
+        if (!bentQuit_) {
+            if (ok) {
+                bentGive(pk, true);
+                bentText_ = fmt("teletext badly bent: read by its own model of the channel (%.0f%% of the bytes wrong), errors in the text are not marked", st.badLast);
+                bentNext_ = next;
+                bentOn_ = true;
+            } else bentText_.clear();
+        }
+        bentBusy_ = false;
+    });
+}
+
+// the frames that wait, read by the learnt model
+void LiveDecoder::bentAdd(bool all)
+{
+    waitBent();
+    bentQuit_ = false;
+    NlFrames fr;
+    for (auto& f : bentFrames_) if (f.first >= bentNext_) fr.push_back(f.second);
+    if (!bentFrames_.empty()) bentNext_ = bentFrames_.back().first + 1;
+    bentFrames_.clear();
+    bentBusy_ = true;
+    bentThread_ = std::thread([this, fr, all] {
+        lowPriority(true);
+        try {
+            NlStats st;
+            bent_->add(fr, &bentQuit_);
+            // the model is this channel's alone: where it reads noise (another channel) it gives no pages, and after
+            // three times it is dropped - the lines read by themselves, or the new channel is learnt
+            const double bad = fr.empty() ? 0 : bent_->badNow((int)fr.size());
+            std::vector<uint8_t> pk;
+            if (bad <= 25) pk = bent_->take(all, &bentQuit_, st);
+            if (getenv("TR_DEBUG")) fprintf(stderr, "bent channel: %zu new frames, bad now %.1f%%, %zu packets\n", fr.size(), bad, pk.size() / 42);
+            std::lock_guard<std::mutex> lk(mu_);
+            bentBad_ = bad > 25 ? bentBad_ + 1 : 0;
+            if (bentBad_ >= 3) {
+                bentOn_ = false;
+                bentTries_ = 0;
+                bentText_.clear();
+            } else if (!bentQuit_ && bad <= 25) {
+                bentGive(pk, false);
+                bentText_ = fmt("teletext badly bent: read by its own model of the channel (%.0f%% of the bytes wrong), errors in the text are not marked", bent_->badNow(250));
+            }
+        } catch (std::exception& e) { if (getenv("TR_DEBUG")) fprintf(stderr, "bent channel: %s\n", e.what()); }
+        bentBusy_ = false;
+    });
+}
+
+void LiveDecoder::bentFlush()
+{
+    waitBent();
+    if (!bentOn_ || !bent_) return;
+    bentAdd(true);
+    waitBent();
+}
+
+void LiveDecoder::bentGive(const std::vector<uint8_t>& pk, bool first)
+{
+    if (first) {
+        // what came since the reading turned poor was misread and goes (all of it stays in the .raw.t42); what a
+        // channel before gave - pages, packets, its part of the recording's .t42 - stays
+        for (auto it = pages_.begin(); it != pages_.end();) {
+            bool touched = false;
+            for (auto& sp : it->second) touched |= sp.second.frame >= bentFrom_;
+            if (touched) { pageTx_.erase(it->first); pending_.erase(it->first); it = pages_.erase(it); } else ++it;
+        }
+        for (int& o : open_) o = -1;
+        if (session_.size() > bentSession_) session_.resize(bentSession_);
+        hasHeader_ = hasClock_ = false;
+        charset_.clear(); charsetAt_ = -1000;
+        headerWords_.clear(); headerPages_.clear(); lastHeaderText_.clear();
+        if (t42_ && t42Packets_ > bentT42_) {
+            fflush(t42_);
+#ifdef _WIN32
+            const bool cut = _chsize_s(_fileno(t42_), (long long)bentT42_ * 42) == 0;
+#else
+            const bool cut = ftruncate(fileno(t42_), (off_t)bentT42_ * 42) == 0;
+#endif
+            if (cut) t42Packets_ = bentT42_;
+            fseek(t42_, 0, SEEK_END);
+        }
+    }
+    for (size_t i = 0; i + 42 <= pk.size(); i += 42) {
+        const uint8_t* p = &pk[i];
+        packet(p);
+        session_.insert(session_.end(), p, p + 42);
+        if (t42_ && fwrite(p, 1, 42, t42_) == 42) t42Packets_++;
+    }
+    for (int m = 0; m < 8; m++) closePage(m);
 }
 
 LiveDecoder::LineOut LiveDecoder::line(int index, const uint8_t* p)
@@ -1489,6 +1714,7 @@ std::vector<uint8_t> liveReadTeletext(const std::string& path, const VbiGeometry
             std::sort(offs[l].begin(), offs[l].end());
             start[l] = offs[l][offs[l].size() / 2];
             st.lines.push_back(l);
+            st.starts.push_back(start[l]);
         }
     if (st.lines.empty() || !learn.has_prior()) { fclose(fi); return out; }
     // 2. every frame of those lines in batches
@@ -1853,6 +2079,7 @@ void LiveDecoder::snapshot(LiveSnapshot& s, int page)
         s.vps = vps_.name.empty() || c == std::string::npos ? t : vps_.name + t.substr(c);
     }
     s.wss = vps_.wssHave && frames_ - wssFrame_ < 125 ? wssText(vps_.wssBits) : "";
+    s.bent = bentText_;
     s.service = service_;
     s.charset = charset_;
     s.ni = ni_;
@@ -1914,6 +2141,7 @@ bool LiveDecoder::record(const std::string& path, std::string& err, bool writeVb
         return false;
     }
     recFrames_ = 0; recPath_ = path; recOn_ = true; t42Packets_ = 0;
+    bentT42_ = 0;
     // the first VBI line of the recording when it is not the layout's own (a window moved or widened)
     if (writeVbi && g_.firstLine != formatGeometry(g_.format).firstLine)
         if (FILE* f = open(path + ".lines")) { fprintf(f, "%d\n", g_.firstLine); fclose(f); }
