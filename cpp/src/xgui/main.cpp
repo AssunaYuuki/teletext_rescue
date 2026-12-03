@@ -643,6 +643,7 @@ static void draw_tasks()
         ImGui::SetNextWindowSize(ImVec2(640, 380), ImGuiCond_Appearing);
         ImGuiWindowClass wc;   // a window of its own, as the others
         wc.ViewportFlagsOverrideSet = ImGuiViewportFlags_NoAutoMerge;
+        wc.ParentViewportId = vp->ID;   // stays above the main window (see ConfigViewportsNoDefaultParent)
         ImGui::SetNextWindowClass(&wc);
         ImGui::Begin((t->title + "##task" + std::to_string((intptr_t)t.get())).c_str(), nullptr, ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoTitleBar);
         std::string step;
@@ -671,8 +672,10 @@ static void draw_tasks()
     }
 }
 
+static Uint32 g_dialog_window = 0;   // the system's window of the dialog open now, 0 if none
 static void draw_dialogs()
 {
+    g_dialog_window = 0;
     if (g_dialogs.empty()) return;
     Dialog &d = g_dialogs.front();
     std::string id = d.title + "##dlg";
@@ -680,6 +683,7 @@ static void draw_dialogs()
     ImGuiViewport *vp = ImGui::GetMainViewport();
     ImGui::SetNextWindowPos(ImVec2(vp->WorkPos.x + vp->WorkSize.x / 2, vp->WorkPos.y + vp->WorkSize.y / 2), ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
     if (ImGui::BeginPopupModal(id.c_str(), nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        g_dialog_window = (Uint32)(intptr_t)ImGui::GetWindowViewport()->PlatformHandle;
         ImGui::PushTextWrapPos(560);
         ImGui::TextUnformatted(d.text.c_str());
         ImGui::PopTextWrapPos();
@@ -909,6 +913,11 @@ int run()
     io.ConfigViewportsNoAutoMerge = true;
     io.ConfigViewportsNoTaskBarIcon = false;
     io.ConfigViewportsNoDecoration = false;   // the system's own title bar, buttons and resizing
+#ifdef __APPLE__
+    // not children of the main window: macOS keeps the children of a window in the order they were attached, so one
+    // that was clicked became active but stayed under the others
+    io.ConfigViewportsNoDefaultParent = true;
+#endif
     setup_style(scale);
     setup_fonts(scale);
     ImGui_ImplSDL3_InitForOpenGL(g_window, g_gl);
@@ -930,10 +939,14 @@ int run()
             if (e.type == SDL_EVENT_QUIT) g_quit = true;
             if (e.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED && e.window.windowID == SDL_GetWindowID(g_window)) g_quit = true;
             if (e.type == SDL_EVENT_DROP_FILE && e.drop.data) open_recording(e.drop.data);
-            // a window of the program that the user clicks comes to the front, as on Windows (macOS keeps the windows
-            // of one parent in the order they were attached: the one clicked stayed under the others)
-            if (e.type == SDL_EVENT_WINDOW_FOCUS_GAINED && e.window.windowID != SDL_GetWindowID(g_window))
-                if (SDL_Window *w = SDL_GetWindowFromID(e.window.windowID)) SDL_RaiseWindow(w);
+#ifdef __APPLE__
+            // the system itself brings the clicked window to the front; an open dialog, which the other windows
+            // wait for, must not be left under it
+            // (macOS only, and only the dialog: on X11 raising also asks for the focus, answered later, so windows that
+            // raised themselves when focused gave it back and forth without end)
+            if (e.type == SDL_EVENT_WINDOW_FOCUS_GAINED && g_dialog_window && g_dialog_window != e.window.windowID)
+                if (SDL_Window *w = SDL_GetWindowFromID(g_dialog_window)) SDL_RaiseWindow(w);
+#endif
         }
         if (SDL_GetWindowFlags(g_window) & SDL_WINDOW_MINIMIZED) SDL_Delay(15);   // the other windows still work
         ImGui_ImplOpenGL3_NewFrame();
@@ -951,8 +964,7 @@ int run()
         // the windows of their own: drawn by ImGui into theirs, then the main window's context again
         ImGui::UpdatePlatformWindows();
         ImGui::RenderPlatformWindowsDefault();
-        // a window just opened goes on top of the others (macOS attaches a new one right above the main window,
-        // under the windows opened before it)
+        // a window just opened goes on top of the others
         {
             static std::set<Uint32> shown;
             std::set<Uint32> now;
