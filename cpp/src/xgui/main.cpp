@@ -939,18 +939,14 @@ int run()
             if (e.type == SDL_EVENT_QUIT) g_quit = true;
             if (e.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED && e.window.windowID == SDL_GetWindowID(g_window)) g_quit = true;
             if (e.type == SDL_EVENT_DROP_FILE && e.drop.data) open_recording(e.drop.data);
-            if (e.type == SDL_EVENT_WINDOW_FOCUS_GAINED) {
 #ifdef __APPLE__
-                // the system itself brings the clicked window to the front; an open dialog, which the other windows
-                // wait for, must not be left under it
-                const Uint32 raise = g_dialog_window != e.window.windowID ? g_dialog_window : 0;
-#else
-                // a window of the program that the user clicks comes to the front, as on Windows
-                const Uint32 raise = e.window.windowID != SDL_GetWindowID(g_window) ? e.window.windowID : 0;
+            // the system itself brings the clicked window to the front; an open dialog, which the other windows
+            // wait for, must not be left under it
+            // (macOS only, and only the dialog: on X11 raising also asks for the focus, answered later, so windows that
+            // raised themselves when focused gave it back and forth without end)
+            if (e.type == SDL_EVENT_WINDOW_FOCUS_GAINED && g_dialog_window && g_dialog_window != e.window.windowID)
+                if (SDL_Window *w = SDL_GetWindowFromID(g_dialog_window)) SDL_RaiseWindow(w);
 #endif
-                if (raise)
-                    if (SDL_Window *w = SDL_GetWindowFromID(raise)) SDL_RaiseWindow(w);
-            }
         }
         if (SDL_GetWindowFlags(g_window) & SDL_WINDOW_MINIMIZED) SDL_Delay(15);   // the other windows still work
         ImGui_ImplOpenGL3_NewFrame();
