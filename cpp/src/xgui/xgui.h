@@ -95,6 +95,9 @@ void text_box(const char *id, const std::string &text, ImVec2 size = ImVec2(-1, 
 // the windows
 void open_results(const ResultPtr &r);
 void open_service(const ResultPtr &r, const Service &s);
+#ifdef __linux__
+void live_vbi_window();
+#endif
 void recording_window(const ResultPtr &r);
 void text_window(const std::string &title, const std::string &sub, const std::string &body);
 void jtes_window(const ResultPtr &r);

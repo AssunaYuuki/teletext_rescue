@@ -515,6 +515,9 @@ static void main_window()
         if (ImGui::BeginMenu("File")) {
             if (ImGui::MenuItem("Open .vbi recording\xE2\x80\xA6")) open_vbi_dialog();
             if (ImGui::MenuItem("Open teletext / NABTS packets (.t42, .t34, .t33)\xE2\x80\xA6")) open_packets_dialog();
+#ifdef __linux__
+            if (ImGui::MenuItem("Live VBI capture...")) live_vbi_window();
+#endif
             if (ImGui::BeginMenu("Recent")) {
                 Json &rec = state()["recent"];
                 if (rec.size() == 0) ImGui::MenuItem("(empty)", nullptr, false, false);
@@ -576,6 +579,9 @@ static void main_window()
     if (ImGui::Button("Open packets .t42 / .t34 / .t33\xE2\x80\xA6", ImVec2(280, 44))) open_packets_dialog();
     ImGui::SameLine(0, 12);
     if (ImGui::Button("Decode on: graphics card or processor\xE2\x80\xA6", ImVec2(340, 44))) pick_device(true, [](bool) {});
+#ifdef __linux__
+    if (ImGui::Button("Live VBI capture...", ImVec2(260, 36))) live_vbi_window();
+#endif
     ImGui::Dummy(ImVec2(0, 6));
     ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + 760);
     wrapped(MUTED, "A recording is examined automatically: the capture chip and format (bt8x8, cx88, saa713x, cx23885, ivtv/cx18, em28xx, 4fsc .tbc) "

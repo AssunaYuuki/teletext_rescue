@@ -54,6 +54,18 @@ trcli recording.vbi --cpu               # on the processor (--gpu: on the graphi
 trcli recording.vbi --again             # decode again instead of opening the saved results
 ```
 
+### Live VBI on Linux
+
+Select **File → Live VBI capture…**, enter the raw VBI node (usually `/dev/vbi0`), and select **Start capture**. The window shows received teletext pages, captions, and frame and packet counts. The reader uses the current input, TV standard, and VBI layout. For example, a 625-line SAA713x device reporting 1440 samples and 17 lines per field produces 48,960 bytes per frame.
+
+To save a minute of raw VBI and decoded teletext packets from the command line, use a fresh output name:
+
+```sh
+trcli --capture tape.vbi --device /dev/vbi0 --seconds 60
+```
+
+The device must support V4L2 raw 8-bit GREY VBI capture with `read()` and provide two equally sized, synchronized fields. Check its layout with `v4l2-ctl -d /dev/vbi0 --get-fmt-vbi`. If the device is busy, close other programs reading the same VBI node.
+
 ## What is new in 1.7.2
 
 - **Teletext subpages sent only once or twice are kept**: a page whose subpages are sent in turn (0001, 0002 ... 0019)
