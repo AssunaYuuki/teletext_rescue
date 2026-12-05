@@ -221,6 +221,51 @@ struct LiveWin : Win {
         recording = false;
     }
 
+    // ------------------------------------------------------------------ V4L2 control helpers
+    // Write an integer V4L2 control to the companion /dev/videoN device.
+    bool v4l2_set(uint32_t ctrl_id, int32_t value, std::string &err)
+    {
+        std::string vd = device;
+        size_t p = vd.rfind("vbi");
+        if (p != std::string::npos) vd = vd.substr(0, p) + "video" + vd.substr(p + 3);
+        int fd = ::open(vd.c_str(), O_RDWR | O_NONBLOCK | O_CLOEXEC);
+        if (fd < 0) { err = vd + ": " + strerror(errno); return false; }
+        v4l2_control c{}; c.id = ctrl_id; c.value = value;
+        bool ok = ioctl(fd, VIDIOC_S_CTRL, &c) == 0;
+        if (!ok) err = vd + " ctrl " + std::to_string(ctrl_id) + ": " + strerror(errno);
+        ::close(fd);
+        return ok;
+    }
+
+    int syncSel = 0;   // 0=Normal, 1=Fast, 2=Free running  (line_tracking V4L2 control)
+    bool muted = false;
+
+    void do_set_sync(int sel)
+    {
+        syncSel = sel;
+        std::string err;
+        if (!v4l2_set(0x00981964 /*line_tracking*/, sel, err)) statusMsg = err;
+        else {
+            static const char *names[] = {"Normal tracking", "Fast tracking", "Free running"};
+            statusMsg = std::string("line sync: ") + names[std::max(0, std::min(2, sel))];
+        }
+    }
+
+    void do_set_mute(bool m)
+    {
+        muted = m;
+        std::string err;
+        v4l2_set(V4L2_CID_AUDIO_MUTE, m ? 1 : 0, err);
+        if (!err.empty()) statusMsg = err;
+    }
+
+    void do_set_volume(int v)
+    {
+        std::string err;
+        v4l2_set(V4L2_CID_AUDIO_VOLUME, v, err);
+        if (!err.empty()) statusMsg = err;
+    }
+
     void do_services()
     {
         if (lastRecording.empty()) { statusMsg = "record first to open service windows"; return; }
@@ -663,6 +708,26 @@ struct LiveWin : Win {
                     if (ImGui::Selectable(CHARSET_NAMES[i].second.c_str(), csSel == i+1)) { csSel = i+1; rebuild_page(); }
                 ImGui::EndCombo();
             }
+        }
+        ImGui::SameLine(0, px(14));
+        // Line sync combo (matches the Windows "Line sync" dropdown)
+        {
+            static const char *syncNames[] = {"Line sync: VCR", "Line sync: fast track", "Line sync: free run"};
+            ImGui::SetNextItemWidth(px(170));
+            if (ImGui::BeginCombo("##sync", syncNames[std::max(0,std::min(2,syncSel))])) {
+                for (int i = 0; i < 3; i++)
+                    if (ImGui::Selectable(syncNames[i], syncSel == i)) do_set_sync(i);
+                ImGui::EndCombo();
+            }
+        }
+        ImGui::SameLine(0, px(10));
+        // Mute button + volume
+        {
+            if (ImGui::Checkbox("\xf0\x9f\x94\x87 Mute", &muted)) do_set_mute(muted);
+            ImGui::SameLine(0, px(6));
+            static int vol = 0;
+            ImGui::SetNextItemWidth(px(100));
+            if (ImGui::SliderInt("##vol", &vol, -15, 15, "Vol %d")) do_set_volume(vol);
         }
         {   // VPS / WSS readout
             LiveVps vi = cap.decoder().vpsInfo();
