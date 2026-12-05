@@ -274,6 +274,27 @@ struct LiveWin : Win {
     }
 
     // ------------------------------------------------------------------ draw helpers
+    // Extract the station date/time from the teletext page headers (matches gui_capture.cpp on_air())
+    std::string on_air()
+    {
+        if (!snap.hasHeader) return "";
+        std::string t;
+        for (int k = 8; k < 40; k++) { int c = snap.header[k] & 0x7F; t += (c >= 0x20 && c < 0x7F) ? (char)c : ' '; }
+        auto dg = [&](size_t i) { return i < t.size() && t[i] >= '0' && t[i] <= '9'; };
+        std::string tm, dt;
+        for (size_t i = t.size(); i-- > 0;)
+            if (tm.empty() && dg(i) && dg(i+1) && i+4 < t.size()+1 &&
+                (t[i+2]==':'||t[i+2]=='.') && dg(i+3) && dg(i+4) &&
+                (i==0||!dg(i-1)) && !(i>=2 && (t[i-1]==':'||t[i-1]=='.') && dg(i-2))) {
+                tm = t.substr(i, 5);
+                if ((t[i+5]==':'||t[i+5]=='.') && dg(i+6) && dg(i+7)) tm = t.substr(i, 8);
+                for (size_t j = 0; j+7 < i; j++)
+                    if (dg(j)&&dg(j+1)&&(t[j+2]=='/'||t[j+2]=='.'||t[j+2]=='-')&&dg(j+3)&&dg(j+4)&&t[j+5]==t[j+2]&&dg(j+6)&&dg(j+7))
+                        { dt = t.substr(j, 8); break; }
+            }
+        return tm.empty() ? "" : (dt.empty() ? tm : dt + " " + tm);
+    }
+
     void draw_video(Rc r) {
         uint32_t *px; int W, H;
         if (vid.poll_frame(&px, &W, &H)) vidTex.set(px, W, H);
@@ -288,6 +309,42 @@ struct LiveWin : Win {
         image_fit(vidTex, ImGui::GetContentRegionAvail(), dotAR);
         ImGui::EndChild();
         ImGui::PopStyleColor();
+        // Overlay: capture timer top-left, "on air" date/time bottom-right
+        {
+            double now = ImGui::GetTime();
+            // Capture/record timer
+            if (active) {
+                static double startedAt = 0;
+                if (!recording && cap.decoder().recordedFrames() == 0) startedAt = now; // reset on new start
+                std::string t;
+                if (recording) {
+                    int64_t fr = cap.decoder().recordedFrames();
+                    double mb = fr * (double)snap.geom.frameBytes() / 1e6;
+                    bool blink = (int64_t)(now * 2) & 1;
+                    t = (blink ? "\xe2\x97\x8f REC  " : "  REC  ");
+                    int s = (int)(fr / (snap.geom.pal ? 25.0 : 30.0));
+                    t += fmt("%d:%02d:%02d  %.0f MB", s/3600, s/60%60, s%60, mb);
+                } else {
+                    static double captureStart = 0;
+                    if (snap.frames <= 1) captureStart = now;
+                    int s = (int)(now - captureStart);
+                    t = fmt("%d:%02d:%02d", s/3600, s/60%60, s%60);
+                }
+                ImVec2 tpos(r.l + xg::px(8), r.t + xg::px(6));
+                float tw = ImGui::CalcTextSize(t.c_str()).x + xg::px(8);
+                DL()->AddRectFilled(ImVec2(tpos.x - xg::px(4), tpos.y - xg::px(2)), ImVec2(tpos.x + tw, tpos.y + xg::px(16)), IM_COL32(0,0,0,180));
+                DL()->AddText(nullptr, 0, tpos, recording ? IM_COL32(220,60,60,255) : FG, t.c_str());
+            }
+            // On-air date/time from teletext header
+            std::string air = on_air();
+            if (!air.empty()) {
+                std::string label = "on air " + air;
+                float tw = ImGui::CalcTextSize(label.c_str()).x;
+                ImVec2 tpos(r.r - tw - xg::px(12), r.b - xg::px(26));
+                DL()->AddRectFilled(ImVec2(tpos.x - xg::px(4), tpos.y - xg::px(2)), ImVec2(tpos.x + tw + xg::px(4), tpos.y + xg::px(16)), IM_COL32(0,0,0,180));
+                DL()->AddText(nullptr, 0, tpos, IM_COL32(255, 220, 90, 255), label.c_str());
+            }
+        }
     }
 
     void draw_raster_panel(Rc r) {
