@@ -536,8 +536,10 @@ struct LiveWin : Win {
         ImGui::BeginDisabled(lastRecording.empty());
         if (ImGui::Button("Decode the recording")) do_decode();
         ImGui::EndDisabled();
-        // Push Start/Stop to the right
-        ImGui::SameLine(avW - startW);
+        // Push Start/Stop to the right using cursor position (not screen position)
+        ImGui::SameLine();
+        float rightX = ImGui::GetContentRegionMax().x - startW;
+        if (rightX > ImGui::GetCursorPosX()) ImGui::SetCursorPosX(rightX);
         if (active) {
             ImGui::PushStyleColor(ImGuiCol_Button, v4(ACCENT));
             ImGui::PushStyleColor(ImGuiCol_ButtonHovered, v4(ACCENT2));
@@ -614,12 +616,13 @@ struct LiveWin : Win {
             draw_captions_right(capPane);
         }
 
-        // button row below video
+        // button row below video — use a child window so hit-testing works
         float btnY = p0.y + vidH + px(6);
+        float btnH = px(28);
         ImGui::SetCursorScreenPos(ImVec2(p0.x, btnY));
+        ImGui::BeginChild("##btnrow", ImVec2(lw, btnH), 0, ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoNav);
         if (ImGui::Button("Lines\xe2\x80\xa6")) do_lines();
         ImGui::SameLine(0, px(6));
-        // line sync quick buttons (like Windows: separate from the combo above)
         {
             static const char *sn[]={"Line sync: VCR","Line sync: fast track","Line sync: free run"};
             ImGui::SetNextItemWidth(px(180));
@@ -638,13 +641,19 @@ struct LiveWin : Win {
         { ImGui::BeginDisabled(lastRecording.empty());
           if (ImGui::Button("Services\xe2\x96\xbe")) do_services();
           ImGui::EndDisabled(); }
+        ImGui::EndChild();
 
-        float btnH = ImGui::GetCursorScreenPos().y - btnY;
+        float btnRowH = btnH + px(6);  // actual height consumed
 
-        // VBI raster fills the rest of the left column
-        float rasterY = btnY + btnH + px(2);
-        Rc rasterPane{p0.x, rasterY, p0.x + lw, p0.y + (float)avail.y};
+        // VBI raster fills the rest of the left column — child window for correct hit-testing
+        float rasterY = btnY + btnRowH;
+        float rasterH = p0.y + avail.y - rasterY;
+        ImGui::SetCursorScreenPos(ImVec2(p0.x, rasterY));
+        ImGui::BeginChild("##raster", ImVec2(lw, rasterH), 0, ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoNav);
+        Rc rasterPane{ImGui::GetCursorScreenPos().x, ImGui::GetCursorScreenPos().y,
+                      ImGui::GetCursorScreenPos().x + lw, ImGui::GetCursorScreenPos().y + rasterH};
         draw_raster_panel(rasterPane);
+        ImGui::EndChild();
 
         // Right column
         ImGui::SetCursorScreenPos(ImVec2(p0.x + lw + px(8), p0.y));
