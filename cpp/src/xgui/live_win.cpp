@@ -102,6 +102,39 @@ struct VideoReader {
     }
 };
 
+// ------------------------------------------------------------------ TV standards
+
+struct StdEntry { const char *name; v4l2_std_id id; };
+static const StdEntry kStandards[] = {
+    {"PAL-B/G",    V4L2_STD_PAL_BG},
+    {"PAL-D/K",    V4L2_STD_PAL_DK},
+    {"PAL-I",      V4L2_STD_PAL_I},
+    {"PAL-M",      V4L2_STD_PAL_M},
+    {"PAL-N",      V4L2_STD_PAL_N},
+    {"SECAM-B/G",  V4L2_STD_SECAM_B | V4L2_STD_SECAM_G},
+    {"SECAM-D/K",  V4L2_STD_SECAM_DK},
+    {"SECAM-L",    V4L2_STD_SECAM_L},
+    {"SECAM-Lc",   V4L2_STD_SECAM_LC},
+    {"NTSC-M",     V4L2_STD_NTSC_M},
+    {"NTSC-M-JP",  V4L2_STD_NTSC_M_JP},
+};
+static constexpr int kNumStds = (int)(sizeof kStandards / sizeof kStandards[0]);
+
+// Apply std to /dev/videoN companion of a /dev/vbiN path
+static bool apply_std(const std::string &vbiPath, v4l2_std_id std_id, std::string &err)
+{
+    std::string vd = vbiPath;
+    size_t p = vd.rfind("vbi");
+    if (p == std::string::npos) { err = "not a /dev/vbiN path"; return false; }
+    vd = vd.substr(0, p) + "video" + vd.substr(p + 3);
+    int fd = ::open(vd.c_str(), O_RDWR | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) { err = vd + ": " + strerror(errno); return false; }
+    int rc = ioctl(fd, VIDIOC_S_STD, &std_id);
+    ::close(fd);
+    if (rc < 0) { err = vd + " VIDIOC_S_STD: " + strerror(errno); return false; }
+    return true;
+}
+
 // ------------------------------------------------------------------ Live window
 
 struct LiveWin : Win {
@@ -127,6 +160,10 @@ struct LiveWin : Win {
     int renderedPage = -1, renderedSub = -2;
     // line force context menu
     int ctxLine = -1;
+    // TV standard
+    int stdSel = 0;  // index into kStandards[]
+    // character set override (empty = auto from snap.charset)
+    int csSel = 0;   // index into CHARSET_NAMES (0 = auto)
 
     ~LiveWin() override
     {
@@ -182,6 +219,21 @@ struct LiveWin : Win {
     {
         std::string e; cap.decoder().record("", e);
         recording = false;
+    }
+
+    void do_services()
+    {
+        if (lastRecording.empty()) { statusMsg = "record first to open service windows"; return; }
+        std::string path = lastRecording;
+        auto res = std::make_shared<DecodeResult>();
+        run_task("Opening " + basename(path), [path, res](Task &t) {
+            std::string err;
+            if (!loadResults(path, *res, err)) {
+                DecodeOptions opt; opt.gpu = false; opt.cancel = &t.cancel;
+                opt.progress = [&](double, const std::string &s){ std::lock_guard lk(t.mu); t.step = s; };
+                decodeFile(path, opt, *res, err);
+            }
+        }, [res](bool ok) { if (ok) open_results(res); });
     }
 
     void do_save_pages()
@@ -317,7 +369,9 @@ struct LiveWin : Win {
         auto sit = subs.find(sub);
         if (sit == subs.end()) return;
         const LivePage &pg = sit->second;
-        const Charset &cs = charset_table(snap.charset.empty() ? "" : snap.charset, pg.national);
+        const Charset &cs = charset_table(
+            csSel > 0 ? CHARSET_NAMES[csSel-1].first :
+            (snap.charset.empty() ? "" : snap.charset), pg.national);
         RenderOpts o; o.reveal = reveal;
         Image im = render_teletext(pg.rows, cs, nullptr, nullptr, o);
         pageTex.set(im.px.data(), im.w, im.h);
@@ -585,7 +639,50 @@ struct LiveWin : Win {
             }
         }
 
-        if (!error.empty()) { ImGui::SameLine(0, px(10)); wrapped(ACCENT, error); }
+        // ---- second header row: standard, charset, Services, VPS, Finds ----
+        ImGui::BeginDisabled(active);
+        ImGui::SetNextItemWidth(px(110));
+        if (ImGui::BeginCombo("Std", kStandards[stdSel].name)) {
+            for (int i = 0; i < kNumStds; i++)
+                if (ImGui::Selectable(kStandards[i].name, i == stdSel)) {
+                    stdSel = i;
+                    std::string serr;
+                    if (!apply_std(device, kStandards[i].id, serr)) statusMsg = serr;
+                    else statusMsg = std::string("standard set to ") + kStandards[i].name;
+                }
+            ImGui::EndCombo();
+        }
+        ImGui::EndDisabled();
+        ImGui::SameLine(0, px(10));
+        {
+            std::string csLabel = csSel == 0 ? std::string("Characters: auto") : CHARSET_NAMES[csSel-1].second;
+            ImGui::SetNextItemWidth(px(190));
+            if (ImGui::BeginCombo("##cs", csLabel.c_str())) {
+                if (ImGui::Selectable("Automatic", csSel == 0)) { csSel = 0; rebuild_page(); }
+                for (int i = 0; i < (int)CHARSET_NAMES.size(); i++)
+                    if (ImGui::Selectable(CHARSET_NAMES[i].second.c_str(), csSel == i+1)) { csSel = i+1; rebuild_page(); }
+                ImGui::EndCombo();
+            }
+        }
+        {   // VPS / WSS readout
+            LiveVps vi = cap.decoder().vpsInfo();
+            if (vi.have) {
+                ImGui::SameLine(0, px(10));
+                ImGui::PushStyleColor(ImGuiCol_Text, ACCENT);
+                ImGui::TextUnformatted(("VPS: " + vi.name + (vi.wssHave ? fmt("  WSS: %d", vi.wssBits) : "")).c_str());
+                ImGui::PopStyleColor();
+            }
+        }
+        {   // Finds / Services buttons
+            size_t nFinds = cap.decoder().finds().size();
+            ImGui::SameLine(0, px(10));
+            ImGui::BeginDisabled(lastRecording.empty());
+            if (ImGui::Button(nFinds ? fmt("Services / Found (%zu)", nFinds).c_str() : "Services\xe2\x80\xa6"))
+                do_services();
+            ImGui::EndDisabled();
+        }
+
+        if (!error.empty()) wrapped(ACCENT, error);
         if (!recError.empty()) wrapped(ACCENT, recError);
 
         // ---- stats ----
