@@ -71,6 +71,75 @@ static int norpak26Cli(const std::vector<std::string>& args)
     return 0;
 }
 
+#ifdef __linux__
+#include "linux_live.h"
+#include <charconv>
+#include <chrono>
+#include <thread>
+
+static constexpr char captureUsage[] =
+    "trcli --capture <out.vbi> [--seconds N] [--device /dev/vbiN|N]\n"
+    "  Record raw VBI and companion .t42 streams (defaults: 60 seconds, /dev/vbi0).\n";
+
+static int captureCli(const std::vector<std::string>& args)
+{
+    if (args.size() == 2 && args[1] == "--help") { fputs(captureUsage, stdout); return 0; }
+    if (args.size() < 2 || args[1].empty() || args[1][0] == '-') { fputs(captureUsage, stderr); return 1; }
+    const std::string& out = args[1];
+    int seconds = 60;
+    std::string device = "/dev/vbi0";
+    for (size_t i = 2; i < args.size(); i += 2) {
+        const auto& opt = args[i];
+        if (opt != "--seconds" && opt != "--device") {
+            fprintf(stderr, "unsupported Linux capture option: %s\n%s", opt.c_str(), captureUsage);
+            return 1;
+        }
+        if (i + 1 >= args.size() || args[i + 1].empty() || args[i + 1][0] == '-') {
+            fprintf(stderr, "%s requires a value\n%s", opt.c_str(), captureUsage);
+            return 1;
+        }
+        const auto& value = args[i + 1];
+        if (opt == "--seconds") {
+            const char* end = value.data() + value.size();
+            auto result = std::from_chars(value.data(), end, seconds);
+            if (result.ec != std::errc{} || result.ptr != end || seconds < 1) {
+                fprintf(stderr, "--seconds requires a positive whole number, got '%s'\n", value.c_str());
+                return 1;
+            }
+        } else {
+            device = value.find_first_not_of("0123456789") == std::string::npos ? "/dev/vbi" + value : value;
+        }
+    }
+
+    LinuxLiveCapture cap;
+    std::string err;
+    if (!cap.start(device, err)) { fprintf(stderr, "cannot start capture on %s: %s\n", device.c_str(), err.c_str()); return 1; }
+    LiveDecoder& dec = cap.decoder();
+    if (!dec.record(out, err)) { cap.stop(); fprintf(stderr, "cannot record: %s\n", err.c_str()); return 1; }
+    printf("recording %s to %s for %d seconds\n", device.c_str(), out.c_str(), seconds);
+    const auto start = std::chrono::steady_clock::now();
+    for (int s = 0; s < seconds && cap.running(); ++s) {
+        std::this_thread::sleep_until(start + std::chrono::seconds(s + 1));
+        if ((s + 1) % 5 == 0 || s + 1 == seconds) {
+            printf("%3d s  %lld frames\n", s + 1, (long long)dec.recordedFrames());
+            fflush(stdout);
+        }
+    }
+    const bool stoppedEarly = !cap.running();
+    const std::string captureError = cap.error();
+    dec.record("", err);
+    const auto frames = dec.recordedFrames();
+    cap.stop();
+    if (stoppedEarly || !captureError.empty()) {
+        fprintf(stderr, "capture on %s stopped: %s\n", device.c_str(), captureError.empty() ? "device stopped unexpectedly" : captureError.c_str());
+        return 1;
+    }
+    if (!frames) { fprintf(stderr, "no raw VBI frames recorded from %s\n", device.c_str()); return 1; }
+    printf("written %s (+ .t42)\n", out.c_str());
+    return 0;
+}
+#endif
+
 #ifdef _WIN32
 #include <windows.h>
 #include <objbase.h>
@@ -480,6 +549,9 @@ int main(int argc, char** argv)
                "  .flac recordings are unpacked once to x_vbi/x.vbi next to them; --reunpack does it again\n"
                "  a recording decoded before opens from <recording>_vbi/results.trc; --again decodes it again\n"
                "             [--import old.json] [--json out.json] [--text out.txt]\n");
+#ifdef __linux__
+        fputs(captureUsage, stdout);
+#endif
         return 1;
     }
 #ifdef _WIN32
@@ -488,6 +560,12 @@ int main(int argc, char** argv)
     if (!args.empty() && (args[0] == "--capture" || args[0] == "--capture-list")) return captureCli(args);
     if (!args.empty() && args[0] == "--replay") return replayCli(args);
     if (!args.empty() && args[0] == "--follow") return followCli(args);
+#elif defined(__linux__)
+    if (args[0] == "--capture") return captureCli(args);
+    if (args[0] == "--capture-list") {
+        fprintf(stderr, "--capture-list is Windows-only; on Linux use --device /dev/vbiN\n");
+        return 1;
+    }
 #endif
     if (!args.empty() && args[0] == "--norpak26") return norpak26Cli(args);
     // trcli --repair-measure <rec.vbi> <spec> [first frame] [frames] [--format key]: what a VBI repair does to the

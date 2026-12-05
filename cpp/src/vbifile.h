@@ -30,6 +30,7 @@ enum class VbiFormat {
     TbcPal,        // vhs-decode/ld-decode TBC VBI crop PAL: 4fsc 17.73 MHz, 1135 x u16, 16 lines from line 7
     TbcFull,       // ld-decode .tbc full fields NTSC: 263 lines x 910 u16 per field (VBI lines 9-24 used)
     TbcFullPal,    // ld-decode .tbc full fields PAL: 313 lines x 1135 u16 per field (lines 6-23 used)
+    Saa713xPal17,  // 1440 x u8 at 27 MHz, 17 lines/field from line 7
     Count
 };
 
