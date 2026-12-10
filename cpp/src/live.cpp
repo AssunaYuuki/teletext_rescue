@@ -15,6 +15,8 @@ namespace legacy {
 #include "legacy/src/nabts_slicer.h"
 }
 #include "tvinorpak.h"
+#include "vbichannels.h"
+#include "vbicodes.h"
 #include "ui/util.h"
 #include <algorithm>
 #include <filesystem>
@@ -177,6 +179,7 @@ static double processCpuSeconds()
 }
 
 const double kWstRate = 6.9375e6;
+constexpr int kWstLockTimeout = 50;   // frames without a packet before looking for the run-in again
 
 struct Rate { const char* kind; double hz; };
 const Rate kRates[] = {
@@ -197,7 +200,7 @@ inline float at(const float* y, int n, double t)
 const int kRunIn[24] = {1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 1, 1, 0, 0, 1, 0, 0};
 
 // finds the clock run-in and framing code: centre of bit 0 (samples) and how well it matches (0..1)
-double wstFind(const float* y, int n, double fs, double& bt)
+double wstFind(const float* y, int n, double fs, double& bt, bool wholePacket = false)
 {
     double spb = fs / kWstRate;
     int lo = 0, hi = std::min(n, (int)(n * 0.5));
@@ -208,6 +211,7 @@ double wstFind(const float* y, int n, double fs, double& bt)
     double best = -1e30;
     bt = 0;
     double last = hi - 24 * spb;
+    if (wholePacket) last = std::min(last, n - 1 - 359 * spb);
     for (double t = lo + spb / 2; t < last; t += 0.5) {
         double s = 0;
         for (int k = 0; k < 24; k++) s += (kRunIn[k] ? 1 : -1) * (at(y, n, t + k * spb) - mid);
@@ -296,6 +300,35 @@ bool mendHeaderAddress(uint8_t* p)
 }
 
 inline bool oddParity(uint8_t c) { return __builtin_popcount(c) & 1; }
+}
+
+bool hasWst625Packets(VbiFile& file, const std::atomic<bool>* cancel)
+{
+    const VbiGeometry& g = file.geom();
+    if (!g.pal || g.fmt != 0) return false;
+    const int n = g.validSamples;
+    const double fs = g.lineSamples * g.lineRate;
+    const int64_t count = std::min<int64_t>(80, g.frames);
+    std::vector<uint8_t> frame;
+    std::vector<float> line(n);
+    std::vector<std::vector<std::array<uint8_t, 42>>> seen(g.linesPerFrame);
+    for (int64_t i = 0; i < count; i++) {
+        if (cancel && *cancel) return false;
+        if (file.read(i * g.frames / count, 1, frame) != 1) continue;
+        for (int l = 0; l < g.linesPerFrame; l++) {
+            const uint8_t* p = frame.data() + (size_t)l * g.lineBytes;
+            std::copy_n(p, n, line.begin());
+            double bt = 0;
+            std::array<uint8_t, 42> packet;
+            if (wstFind(line.data(), n, fs, bt, true) < 0.3 ||
+                !wstRead(line.data(), n, fs, bt, packet.data()) || !usable(packet.data()) || parityBad(packet.data()) > 6)
+                continue;
+            auto& packets = seen[l];
+            if (std::find(packets.begin(), packets.end(), packet) == packets.end()) packets.push_back(packet);
+            if (packets.size() >= 3) return true;
+        }
+    }
+    return false;
 }
 
 void LiveDecoder::setLineForce(int index, int force)
@@ -481,7 +514,7 @@ void LiveDecoder::push(const uint8_t* frame, int bytes)
         worker_ = std::thread([this] {
             lowPriority(false);
             for (;;) {
-                std::vector<uint8_t> f;
+                QueuedFrame f;
                 {
                     std::unique_lock<std::mutex> q(qmu_);
                     qcv_.wait(q, [this] { return quit_ || !queue_.empty(); });
@@ -489,12 +522,12 @@ void LiveDecoder::push(const uint8_t* frame, int bytes)
                     f = std::move(queue_.front());
                     queue_.pop_front();
                 }
-                feed(f.data());
+                feedAt(f.bytes.data(), f.sequence);
             }
         });
     }
     if (queue_.size() >= 25) { queue_.pop_front(); dropped_++; }   // a second behind: skip the oldest
-    queue_.emplace_back(frame, frame + bytes);
+    queue_.push_back({nextCaptureFrame_++, std::vector<uint8_t>(frame, frame + bytes)});
     q.unlock();
     qcv_.notify_one();
 }
@@ -502,9 +535,11 @@ void LiveDecoder::push(const uint8_t* frame, int bytes)
 void LiveDecoder::reset(const VbiGeometry& g)
 {
     stopWorker();
+    hlJoin();
     joinProbe();
     tplJoin();
     bentClear();
+    onyx_.clear();
     bentTries_ = 0;
     bentLine_.clear();
     bentKeepAll_ = false;
@@ -513,8 +548,10 @@ void LiveDecoder::reset(const VbiGeometry& g)
         std::lock_guard<std::mutex> q(qmu_);
         frameBytes_ = g.frameBytes();
         dropped_ = 0;
+        nextCaptureFrame_ = 0;
     }
     std::lock_guard<std::mutex> lk(mu_);
+    onyxReading_ = false;
     tpl_.reset(); tplNow_.reset(); tplBuf_.clear(); tplSeen_ = 0; tplLine_.clear(); tplSrc_ = -1; tplAt_ = 0; tplGot_ = -1; tplTries_ = 0;
     g_ = g;
     baseFirstLine_ = g.firstLine;
@@ -531,12 +568,22 @@ void LiveDecoder::reset(const VbiGeometry& g)
     for (int& o : open_) o = -1;
     hasHeader_ = false; service_.clear(); cc_.clear(); charset_.clear(); charsetAt_ = -1000;
     ni_ = -1; headerWords_.clear(); headerPages_.clear(); lastHeaderText_.clear();
+    stores_.clear(); chanKey_.clear(); viewKey_.clear(); chanPackets_.clear(); chanVpsName_.clear(); chanStation_.clear(); chanCountry_.clear();
+    chanParent_.clear(); chanCodes_.clear(); chanAmbig_.clear(); for (auto& m : chanSec_) m.clear(); chanLink_.clear(); chanDom_.clear();
+    chanHdrCount_.clear(); chanStationText_.clear(); vpsRun_ = 0; vpsRunCode_.clear(); lastStation_.clear(); hdrCode_.clear(); stationRun_ = 0; lastNi_ = -1; niRun_ = 0;
+    lastHdrFrame_ = -100000;
     ccLast_[0] = ccLast_[1] = -1;
     rate_.clear();
     off_ = -1;
+    lastWstLock_ = -1;
     ring_.clear(); probeKind_.clear(); probeAt_ = 0;
     for (auto& t : probeTT_) t = false;
     master_.reset();
+    gp_.reset();
+    gpuLearn_.reset();
+    gpuLearnAt_ = -1000000;
+    gpuGenericTried_ = gpuDead_ = false;
+    gpuFrames_ = 0;
     bt_ = BtCatalog();
     vpsLast_.clear(); vpsB4_.clear(); vpsData_.clear(); vpsDataAt_.clear(); vpsChosen_ = -1; wssLast_.clear(); vpsFrame_ = wssFrame_ = -1;
     vps_ = LiveVps();
@@ -566,6 +613,11 @@ void LiveDecoder::reset(const VbiGeometry& g)
 }
 
 void LiveDecoder::feed(const uint8_t* frame)
+{
+    feedAt(frame, frames_);
+}
+
+void LiveDecoder::feedAt(const uint8_t* frame, int64_t sourceFrame)
 {
     if (repOn_) {   // VBI repair: the frame decoded is the repaired one
         std::lock_guard<std::mutex> lk(repMu_);
@@ -627,12 +679,41 @@ void LiveDecoder::feed(const uint8_t* frame)
             master_->n++;
         }
     }
-    bentFrame(out, frame);
+    std::vector<uint8_t> onyxPackets;
+    const bool wasCollectingOnyx = onyx_.collecting();
+    const bool wasReadingOnyx = onyx_.reading();
+    if (g_.format == VbiFormat::BttvPal && g_.lineBytes == 2048 && L == 32 &&
+        tvLineOf(g_, 0) == 7 && tvLineOf(g_, 16) == 320) {
+        int cni = 0;
+        for (int l : {25, 9}) {
+            if (!out[l].vps) continue;
+            const int label = vpsLabel(out[l].vpsb).cni;
+            if (label == 0xd7c) { cni = label; break; }
+            if (label > 0 && label != 0xfff && !cni) cni = label;
+        }
+        std::array<bool, 32> enabled;
+        for (int l = 0; l < L; ++l) {
+            const int force = lineForce_[l];
+            enabled[l] = lineMode_[l] != kLiveLineOff &&
+                (force == (int)LineForce::Teletext625 || (!manual_ && force == 0));
+        }
+        onyxPackets = onyx_.feed(frame, sourceFrame, cni, enabled);
+    } else {
+        onyx_.clear();
+    }
+    if (!onyx_.reading()) bentFrame(out, frame);
+    else if (!onyxPackets.empty() && (bentOn_ || bentBusy_)) bentClear();
     std::lock_guard<std::mutex> lk(mu_);
+    if (!wasCollectingOnyx && onyx_.collecting()) {
+        onyxFrom_ = frames_;
+        onyxSession_ = session_.size();
+        onyxT42_ = t42Packets_;
+    }
+    onyxReading_ = onyx_.reading();
     // while the reader for a bent channel gives the pages, what the lines read by themselves is mostly wrong: it
     // only goes to the .raw.t42 of the recording
     if (bentKeepAll_) { bentFrom_ = frames_; bentSession_ = session_.size(); bentT42_ = t42Packets_; }
-    if (bentOn_)
+    if (bentOn_ || onyxReading_)
         for (auto& o : out) {
             if (raw_ && (o.wst || o.raw)) fwrite(o.wst ? o.pk : o.rpk, 1, 42, raw_);
             o.wst = o.raw = false;
@@ -645,6 +726,7 @@ void LiveDecoder::feed(const uint8_t* frame)
         if (out[l].wst) {
             packet(out[l].pk);
             session_.insert(session_.end(), out[l].pk, out[l].pk + 42);
+            chanPackets_.insert(chanPackets_.end(), out[l].pk, out[l].pk + 42);
             if (t42_ && fwrite(out[l].pk, 1, 42, t42_) == 42) t42Packets_++;
             if (raw_) fwrite(out[l].pk, 1, 42, raw_);
             bt_.packet(out[l].pk, frames_);
@@ -708,7 +790,17 @@ void LiveDecoder::feed(const uint8_t* frame)
         if (out[l].vitc && l < 64) { vitcText_[l] = out[l].vitcText; vitcAt_[l] = frames_; }
         if (out[l].vps) vps_.reads++;
         if (out[l].wss) vps_.wssReads++;
-        if (out[l].off >= 0) off_ = off_ < 0 ? out[l].off : 0.95 * off_ + 0.05 * out[l].off;
+        if (out[l].wst && out[l].off >= 0) {
+            off_ = off_ < 0 ? out[l].off : 0.95 * off_ + 0.05 * out[l].off;
+            lastWstLock_ = frames_;
+        }
+    }
+    if (off_ >= 0 && frames_ - lastWstLock_ >= kWstLockTimeout) {
+        off_ = -1;
+        for (auto& a : acc_) {
+            a.off = -1;
+            a.misses = 0;
+        }
     }
     // a card left free running (no vertical lock) rolls its window through the frame: whenever the field sync
     // is in the window, the frame itself says which TV lines the window holds
@@ -732,6 +824,23 @@ void LiveDecoder::feed(const uint8_t* frame)
     }
     frames_++;
     if (frames_ % 25 == 0) voteCodes();
+    if (vps_.have && frames_ - vpsFrame_ < 13) {
+        int cni = vpsLabel(vps_.bytes).cni;
+        if (cni > 0 && cni != 0xFFF) {
+            char k[16];
+            snprintf(k, sizeof k, "C:%03X", cni);
+            chanSec_[2][k]++;
+        }
+    }
+    if (frames_ % 25 == 0) chanTick();
+    if (!onyxPackets.empty()) {
+        // The VPS already identified these packets. A partly restored header
+        // must not create a second channel for the same transmission.
+        chanSee("C:D7C", true);
+        if (!wasReadingOnyx) discardWeakTail(onyxFrom_, onyxSession_, onyxT42_);
+        bentGive(onyxPackets, false, false);
+    }
+    if (frames_ % 250 == 0 && !hlBusy_) hlStart();
     rate_.push_back({frames_, packets_});
     if (rate_.size() > 50) rate_.erase(rate_.begin());
     lineStats_.resize(L);
@@ -753,7 +862,8 @@ void LiveDecoder::feed(const uint8_t* frame)
             for (auto& sp : kv.second)
                 for (auto& r : sp.second.rows) if (r.first > 0) rows.push_back(r.second.data());
         charset_ = guess_charset(rows, national_);
-        if (charset_ == "latin") {
+        if (!chanCountry_.empty() && !countryCharset(chanCountry_).empty()) charset_ = countryCharset(chanCountry_);
+        else if (charset_ == "latin") {
             // few dictionary words (titles in capitals, figures, tape errors): Russian read in the Latin set has
             // w (в) q (я) x (ь) v (ж) and { | } ~ (ш э щ ч) often, q and x are rare in Western languages
             long letters = 0, typical = 0, qx = 0;
@@ -941,36 +1051,40 @@ void LiveDecoder::bentFlush()
     waitBent();
 }
 
-void LiveDecoder::bentGive(const std::vector<uint8_t>& pk, bool first)
+void LiveDecoder::discardWeakTail(int64_t from, size_t session, size_t written)
 {
-    if (first) {
-        // what came since the reading turned poor was misread and goes (all of it stays in the .raw.t42); what a
-        // channel before gave - pages, packets, its part of the recording's .t42 - stays
-        for (auto it = pages_.begin(); it != pages_.end();) {
-            bool touched = false;
-            for (auto& sp : it->second) touched |= sp.second.frame >= bentFrom_;
-            if (touched) { pageTx_.erase(it->first); pending_.erase(it->first); it = pages_.erase(it); } else ++it;
-        }
-        for (int& o : open_) o = -1;
-        if (session_.size() > bentSession_) session_.resize(bentSession_);
-        hasHeader_ = hasClock_ = false;
-        charset_.clear(); charsetAt_ = -1000;
-        headerWords_.clear(); headerPages_.clear(); lastHeaderText_.clear();
-        if (t42_ && t42Packets_ > bentT42_) {
-            fflush(t42_);
-#ifdef _WIN32
-            const bool cut = _chsize_s(_fileno(t42_), (long long)bentT42_ * 42) == 0;
-#else
-            const bool cut = ftruncate(fileno(t42_), (off_t)bentT42_ * 42) == 0;
-#endif
-            if (cut) t42Packets_ = bentT42_;
-            fseek(t42_, 0, SEEK_END);
-        }
+    // When a checked reconstruction replaces the weak reading, the original
+    // packets remain available in .raw.t42.
+    for (auto it = pages_.begin(); it != pages_.end();) {
+        bool touched = false;
+        for (auto& sp : it->second) touched |= sp.second.frame >= from;
+        if (touched) { pageTx_.erase(it->first); pending_.erase(it->first); it = pages_.erase(it); } else ++it;
     }
+    for (int& o : open_) o = -1;
+    if (session_.size() > session) session_.resize(session);
+    hasHeader_ = hasClock_ = false;
+    charset_.clear(); charsetAt_ = -1000;
+    headerWords_.clear(); headerPages_.clear(); lastHeaderText_.clear();
+    if (t42_ && t42Packets_ > written) {
+        fflush(t42_);
+#ifdef _WIN32
+        const bool cut = _chsize_s(_fileno(t42_), (long long)written * 42) == 0;
+#else
+        const bool cut = ftruncate(fileno(t42_), (off_t)written * 42) == 0;
+#endif
+        if (cut) t42Packets_ = written;
+        fseek(t42_, 0, SEEK_END);
+    }
+}
+
+void LiveDecoder::bentGive(const std::vector<uint8_t>& pk, bool first, bool identifyFromHeader)
+{
+    if (first) discardWeakTail(bentFrom_, bentSession_, bentT42_);
     for (size_t i = 0; i + 42 <= pk.size(); i += 42) {
         const uint8_t* p = &pk[i];
-        packet(p);
+        packet(p, identifyFromHeader);
         session_.insert(session_.end(), p, p + 42);
+        chanPackets_.insert(chanPackets_.end(), p, p + 42);
         if (t42_ && fwrite(p, 1, 42, t42_) == 42) t42Packets_++;
     }
     for (int m = 0; m < 8; m++) closePage(m);
@@ -1028,7 +1142,7 @@ LiveDecoder::LineOut LiveDecoder::line(int index, const uint8_t* p)
                 std::copy(gpuRaw_[(size_t)index].begin(), gpuRaw_[(size_t)index].end(), res.rpk);
                 res.raw = true;
             }
-            if (a.off >= 0 && index < (int)gpuTried_.size() && gpuTried_[(size_t)index] && ++a.misses > 250) { a.off = -1; a.misses = 0; }   // lost: searched again
+            if (a.off >= 0 && index < (int)gpuTried_.size() && gpuTried_[(size_t)index] && ++a.misses >= kWstLockTimeout) { a.off = -1; a.misses = 0; }
         }
     } else if (g_.pal && mx - mn > 20 && a.kind != "CC 608" && !noTT && !takeGpu()) {
         double spb = fs / kWstRate;
@@ -1169,7 +1283,7 @@ LiveDecoder::LineOut LiveDecoder::line(int index, const uint8_t* p)
                     a.addrDiff = 0.8 * a.addrDiff + 0.2 * differ;
                 }
             }
-            if (!got && a.off >= 0 && ++a.misses > 250) { a.off = -1; a.misses = 0; }   // nothing for 10 s: search again
+            if (!got && a.off >= 0 && ++a.misses >= kWstLockTimeout) { a.off = -1; a.misses = 0; }
         }
         if (!got) tplRead(false);
         if (got) { ok = true; a.packets++; res.wst = true; }
@@ -1312,7 +1426,7 @@ LiveVps LiveDecoder::vpsInfo()
     return v;
 }
 
-void LiveDecoder::packet(const uint8_t* p)
+void LiveDecoder::packet(const uint8_t* p, bool identifyFromHeader)
 {
     using ham::fix;
     int a = fix[p[0]], b = fix[p[1]];
@@ -1327,6 +1441,31 @@ void LiveDecoder::packet(const uint8_t* p)
         if (!hdr) return;
     }
     if (row == 0) {
+        if (identifyFromHeader) {
+            std::string text;
+            for (int k = 10; k < 42; k++) text += oddParity(p[k]) ? (char)((p[k] & 0x7F) < 0x20 ? ' ' : (p[k] & 0x7F)) : '?';
+            std::string st = headerStation(text, -1), code = st.empty() ? "" : "H:" + squeeze(st);
+            if (code.size() > 3 && !chanParent_.count(code)) {
+                // a station seen often whose name this one contains ("TXT-TVE X-14}MAY" -> TXT-TVE, "TOP TVP" -> TVP)
+                std::string body = code.substr(2), best;
+                for (auto& kv : chanHdrCount_) {
+                    const std::string k = kv.first.substr(2);
+                    if (kv.first == code || kv.second < 10 || k.size() < 3 || k.size() >= body.size()) continue;
+                    if (body.find(k) != std::string::npos && k.size() > best.size()) best = k;
+                }
+                if (!best.empty()) code = "H:" + best;
+            }
+            if (code.size() > 3) {
+                chanSec_[0][code]++;
+                chanStationText_[code] = st;
+                int seen = ++chanHdrCount_[code];
+                if (code == lastStation_) stationRun_++; else { lastStation_ = code; stationRun_ = 1; }
+                lastHdrFrame_ = frames_;
+                hdrCode_ = code;
+                // a station read before (a few times) names its channel at once, a new one when it comes twice
+                if (seen >= 3 && (stationRun_ >= 2 || chanDom_[code] >= 3)) chanSee(code, false);
+            }
+        }
         int h[8];
         // page number and subcode exactly: a corrected digit on tape is often another page's
         for (int k = 0; k < 8; k++) h[k] = k < 6 ? ham::dec[p[2 + k]] : fix[p[2 + k]];
@@ -1432,11 +1571,29 @@ void LiveDecoder::packet(const uint8_t* p)
     if (m == 0 && row == 30) {   // 8/30 format 1: status display in bytes 22..41
         int dc = fix[p[2]];
         if (dc < 0 || dc > 1) return;
-        ni_ = p[9] << 8 | p[10];
+        bool niMine = false;
+        {
+            auto rv = [](int x) { int r = 0; for (int i = 0; i < 8; i++) if (x & (1 << i)) r |= 0x80 >> i; return r; };
+            int ni = rv(p[9]) << 8 | rv(p[10]);
+            if (ni != 0 && ni != 0xFFFF) {
+                char k[16];
+                snprintf(k, sizeof k, "N:%04X", ni);
+                chanSec_[1][k]++;
+                if (ni == lastNi_) niRun_++; else { lastNi_ = ni; niRun_ = 1; }
+                if (niRun_ >= 3) {
+                    chanSee(k, true);
+                    if (chanCountry_.empty()) chanCountry_ = niCountry(ni);
+                }
+                niMine = niRun_ >= 3 && chanRoot(k) == chanKey_;
+                // no channel told yet (a capture with one channel and no headers read): it is this one
+                if (chanKey_.empty()) niMine = true;
+            }
+        }
+        if (niMine) ni_ = p[9] << 8 | p[10];
         std::string s;
         for (int k = 22; k < 42; k++) { uint8_t c = p[k]; s += oddParity(c) && (c & 0x7F) >= 0x20 ? (char)(c & 0x7F) : ' '; }
         while (!s.empty() && s.back() == ' ') s.pop_back();
-        if (!s.empty()) service_ = s;
+        if (!s.empty() && niMine) service_ = s;
     }
 }
 
@@ -1936,14 +2093,12 @@ void LiveDecoder::gpuFrame(const uint8_t* frame)
     std::vector<std::pair<double, int>> at, failed;
     std::vector<char> searched((size_t)L, 0);
     for (int l = 0; l < L && l < (int)acc_.size(); l++) {
-        // a teletext line, or a line the card found a packet on (its name comes within a second)
         if (lineMode_[l] == kLiveLineOff) continue;
-        if (acc_[l].kind != "WST teletext" && acc_[l].off < 0) {
+        if (acc_[l].off < 0) {
             if (off_ >= 0 && searchTurn(l)) { at.push_back({off_, l}); searched[(size_t)l] = 1; }
             continue;
         }
-        double off = acc_[l].off >= 0 ? acc_[l].off : off_;
-        if (off >= 0) at.push_back({off, l});
+        at.push_back({acc_[l].off, l});
     }
     for (auto& gr : group(at, 8)) {
         std::vector<legacy::MlseResult> res;
@@ -1952,7 +2107,10 @@ void LiveDecoder::gpuFrame(const uint8_t* frame)
             const int l = gr.lines[k];
             auto& d = res[k].data;
             gpuTried_[(size_t)l] = 1;
-            if (d.size() != 42) continue;
+            if (d.size() != 42) {
+                if (!searched[(size_t)l]) failed.push_back({acc_[l].off, l});
+                continue;
+            }
             if (!usable(d.data())) mendHeaderAddress(d.data());
             const int bad = parityBad(d.data());
             if (searched[(size_t)l]) {   // a line searched: only a clean packet makes it teletext
@@ -1969,7 +2127,7 @@ void LiveDecoder::gpuFrame(const uint8_t* frame)
                 std::copy(d.begin(), d.end(), gpuRaw_[(size_t)l].begin());
                 gpuRawHave_[(size_t)l] = 1;
             }
-            if (!searched[(size_t)l]) failed.push_back({acc_[l].off >= 0 ? acc_[l].off : off_, l});
+            if (!searched[(size_t)l]) failed.push_back({acc_[l].off, l});
         }
     }
     // 2. the card's tape model on the lines the narrow one could not read (a worn tape), its window wider; taken
@@ -1992,18 +2150,15 @@ void LiveDecoder::gpuFrame(const uint8_t* frame)
         }
     }
     if (!gp_) return;
-    // 3. lines with no place of their own yet (not teletext, or lost): each once a second (every frame when set to
-    // teletext by hand or when the probe named it so), where the teletext lines of this capture start, or anywhere
-    // the packet fits when none is known yet; taken when the packet reads clean
-    // (with the place known they went with the teletext lines above: here only while no teletext line is known)
+    // 3. A new line can have a different start from the other teletext lines, for example after switching stations.
+    // Search its whole window once a second even if the narrow search near the shared start failed.
     std::vector<int> search;
     for (int l = 0; l < L && l < (int)acc_.size(); l++)
-        if (!gpuTried_[(size_t)l] && searchTurn(l)) search.push_back(l);
+        if (!gpuHave_[(size_t)l] && searchTurn(l) && (!gpuTried_[(size_t)l] || (frames_ + l) % 25 == 0)) search.push_back(l);
     if (!search.empty()) {
         // the packet fills the line: it starts in its first quarter (~115 samples of 1440 at 27 MHz)
-        const double lo = off_ >= 0 ? off_ - 8 : 0, hi = off_ >= 0 ? off_ + 8 : n * 0.25;
         std::vector<legacy::MlseResult> res;
-        if (!run(*gp_->bd, search, lo, hi, res)) return;
+        if (!run(*gp_->bd, search, 0, n * 0.25, res)) return;
         for (size_t k = 0; k < search.size() && k < res.size(); k++) {
             const int l = search[k];
             auto& d = res[k].data;
@@ -2022,6 +2177,238 @@ std::vector<uint8_t> LiveDecoder::sessionPackets()
 {
     std::lock_guard<std::mutex> lk(mu_);
     return session_;
+}
+
+std::vector<std::pair<std::string, std::vector<uint8_t>>> LiveDecoder::channelPackets()
+{
+    std::lock_guard<std::mutex> lk(mu_);
+    std::vector<std::pair<std::string, std::vector<uint8_t>>> r;
+    Store cur;
+    cur.service = service_; cur.vpsName = chanVpsName_; cur.station = chanStation_;
+    if (!chanPackets_.empty()) r.push_back({chanName(chanKey_, cur), chanPackets_});
+    for (auto& kv : stores_) if (!kv.second.packets.empty()) r.push_back({chanName(kv.first, kv.second), kv.second.packets});
+    return r;
+}
+
+// ---- channels
+
+void LiveDecoder::hlStart()
+{
+    // under mu_: the packets of the channel on the air, when its headers are lost
+    if (chanPackets_.size() < 42 * 1000) return;
+    const size_t cap = (size_t)42 * 300000;   // the last 300 000 packets (a quarter of an hour of a busy channel)
+    size_t from = chanPackets_.size() > cap ? chanPackets_.size() - cap : 0;
+    if (!ttHeadersLost(chanPackets_.data() + from, chanPackets_.size() - from)) return;
+    hlJoin();
+    hlBusy_ = true;
+    std::vector<uint8_t> pk(chanPackets_.begin() + from, chanPackets_.end());
+    std::string key = chanKey_;
+    hlThread_ = std::thread([this, pk = std::move(pk), key] {
+        std::vector<HeaderlessPage> hp = ttHeaderlessFrom(pk.data(), pk.size());
+        std::map<int, std::map<int, LivePage>> got;
+        int n = 0;
+        for (auto& h : hp) {
+            LivePage pg;
+            pg.number = kLiveUnnumbered + ++n;
+            for (auto& r : h.rows) { Row row; for (int k = 0; k < 40; k++) row[k] = r.second[k]; pg.rows[r.first] = row; }
+            Row head;
+            head.fill(0x20);
+            std::string t = fmt("#%-4d   page number not captured: mag %d, %d of its carousel", n, h.magazine, h.index);
+            for (int k = 0; k < 40 && k < (int)t.size(); k++) head[k] = (uint8_t)t[k];
+            pg.rows[0] = head;
+            got[pg.number][0] = std::move(pg);
+        }
+        std::lock_guard<std::mutex> lk(mu_);
+        auto put = [&](std::map<int, std::map<int, LivePage>>& pages) {
+            for (auto it = pages.begin(); it != pages.end();) it = it->first >= kLiveUnnumbered ? pages.erase(it) : std::next(it);
+            for (auto& kv : got) { for (auto& sp : kv.second) sp.second.frame = frames_; pages[kv.first] = kv.second; }
+        };
+        if (key == chanKey_) put(pages_);
+        else { auto it = stores_.find(key); if (it != stores_.end()) put(it->second.pages); }
+        hlBusy_ = false;
+    });
+}
+
+void LiveDecoder::swapStore(Store& s)
+{
+    std::swap(pages_, s.pages); std::swap(pageTx_, s.pageTx); std::swap(pending_, s.pending);
+    std::swap(header_, s.header); std::swap(hasHeader_, s.hasHeader);
+    for (int k = 0; k < 8; k++) std::swap(clock_[k], s.clock[k]);
+    std::swap(hasClock_, s.hasClock);
+    std::swap(service_, s.service); std::swap(charset_, s.charset); std::swap(charsetAt_, s.charsetAt);
+    std::swap(national_, s.national); std::swap(ni_, s.ni);
+    std::swap(headerWords_, s.headerWords); std::swap(headerPages_, s.headerPages); std::swap(lastHeaderText_, s.lastHeaderText);
+    std::swap(chanPackets_, s.packets);
+    std::swap(chanVpsName_, s.vpsName); std::swap(chanStation_, s.station); std::swap(chanCountry_, s.country);
+    int64_t lf = frames_;
+    std::swap(lf, s.lastFrame);
+}
+
+void LiveDecoder::mergeStore(Store& d, Store& s)
+{
+    for (auto& kv : s.pages)
+        for (auto& sp : kv.second) d.pages[kv.first].insert(sp);
+    for (auto& kv : s.pageTx) d.pageTx[kv.first] = std::max(d.pageTx[kv.first], kv.second);
+    for (auto& kv : s.pending) if (!d.pending.count(kv.first)) d.pending[kv.first] = kv.second;
+    if (!d.hasHeader && s.hasHeader) { d.header = s.header; d.hasHeader = true; }
+    if (!d.hasClock && s.hasClock) { memcpy(d.clock, s.clock, sizeof d.clock); d.hasClock = true; }
+    if (d.service.empty()) d.service = s.service;
+    if (d.charset.empty()) d.charset = s.charset;
+    if (d.vpsName.empty()) d.vpsName = s.vpsName;
+    if (d.station.empty()) d.station = s.station;
+    if (d.country.empty()) d.country = s.country;
+    if (d.lastHeaderText.empty()) d.lastHeaderText = s.lastHeaderText;
+    if (d.ni < 0) d.ni = s.ni;
+    for (auto& kv : s.headerWords) d.headerWords[kv.first].insert(kv.second.begin(), kv.second.end());
+    d.headerPages.insert(s.headerPages.begin(), s.headerPages.end());
+    d.packets.insert(d.packets.end(), s.packets.begin(), s.packets.end());
+    d.lastFrame = std::max(d.lastFrame, s.lastFrame);
+}
+
+std::string LiveDecoder::chanRoot(const std::string& code)
+{
+    std::string x = code;
+    for (int guard = 0; guard < 64; guard++) {
+        auto it = chanParent_.find(x);
+        if (it == chanParent_.end() || it->second == x) break;
+        x = it->second;
+    }
+    if (x != code) chanParent_[code] = x;
+    return x;
+}
+
+std::string LiveDecoder::chanName(const std::string& key, const Store& s) const
+{
+    // the 8/30 status line (a few letters at least), else the station VPS sends, else the page headers' station
+    auto letters = [](const std::string& t) { int n = 0; for (char c : t) n += isalpha((unsigned char)c) != 0; return n; };
+    std::string sv = s.service;
+    while (!sv.empty() && sv.front() == ' ') sv.erase(0, 1);
+    if (letters(sv) >= 3) return sv;
+    if (!s.vpsName.empty()) return s.vpsName;
+    if (!s.station.empty()) return s.station;
+    if (key.empty()) return "(not told yet)";
+    if (key[0] == 'C') {
+        std::string n = vpsCniName((int)strtol(key.c_str() + 2, nullptr, 16));
+        if (!n.empty()) return n;
+    }
+    return key.substr(2);
+}
+
+void LiveDecoder::chanSwitch(const std::string& key)
+{
+    if (key == chanKey_) return;
+    for (int k = 0; k < 8; k++) closePage(k);
+    for (int k = 0; k < 8; k++) { hasSkip_[k] = false; openRow_[k] = 0; }
+    Store old;
+    swapStore(old);   // the members are empty now, old has the channel that was on the air
+    if (!chanKey_.empty() || !old.pages.empty() || !old.packets.empty()) mergeStore(stores_[chanKey_], old);
+    chanKey_ = key;
+    auto it = stores_.find(key);
+    if (it != stores_.end()) { swapStore(it->second); stores_.erase(it); }
+}
+
+void LiveDecoder::chanSee(const std::string& code, bool strong)
+{
+    if (code.empty()) return;
+    if (!chanParent_.count(code)) { chanParent_[code] = code; chanCodes_[code].insert(code); }
+    if (code[0] == 'H' && chanAmbig_.count(code)) return;   // Televideo: RAI 1 or RAI 3 - the 8/30 tells
+    std::string root = chanRoot(code);
+    if (code[0] == 'H') {
+        auto it = chanStationText_.find(code);
+        if (it != chanStationText_.end() && root == chanKey_) chanStation_ = it->second;
+    }
+    if (root == chanKey_) return;
+    // the stretch before any code was read is this channel's (the capture started in it)
+    if (chanKey_.empty() && !stores_.count(root)) { chanKey_ = root; }
+    else chanSwitch(root);
+    if (code[0] == 'H') { auto it = chanStationText_.find(code); if (it != chanStationText_.end() && chanStation_.empty()) chanStation_ = it->second; }
+    (void)strong;
+}
+
+void LiveDecoder::chanUnion(const std::string& a, const std::string& b)
+{
+    for (auto* c : {&a, &b}) if (!chanParent_.count(*c)) { chanParent_[*c] = *c; chanCodes_[*c].insert(*c); }
+    std::string ra = chanRoot(a), rb = chanRoot(b);
+    if (ra == rb) return;
+    // two codes of one kind in the two channels (NI 3901 and 3903): two networks; a header between them is ambiguous
+    auto kindsClash = [&](char kind) {
+        std::set<std::string> x, y;
+        for (auto& c : chanCodes_[ra]) if (c[0] == kind) x.insert(c);
+        for (auto& c : chanCodes_[rb]) if (c[0] == kind) y.insert(c);
+        return !x.empty() && !y.empty() && x != y;
+    };
+    if (kindsClash('N') || kindsClash('C')) {
+        for (auto* c : {&a, &b}) if ((*c)[0] == 'H') chanAmbig_.insert(*c);
+        return;
+    }
+    auto pri = [](const std::string& c) { return c.empty() ? 0 : c[0] == 'C' ? 3 : c[0] == 'N' ? 2 : 1; };
+    std::string keep = pri(ra) >= pri(rb) ? ra : rb, gone = keep == ra ? rb : ra;
+    for (int k = 0; k < 8; k++) closePage(k);
+    // everything into stores_, joined there, the channel on the air back into the members
+    Store cur;
+    swapStore(cur);
+    std::string ck = chanKey_;
+    mergeStore(stores_[ck], cur);
+    auto g = stores_.find(gone);
+    if (g != stores_.end()) {
+        Store moved = std::move(g->second);
+        stores_.erase(g);
+        mergeStore(stores_[keep], moved);
+    }
+    chanParent_[gone] = keep;
+    chanCodes_[keep].insert(chanCodes_[gone].begin(), chanCodes_[gone].end());
+    chanCodes_.erase(gone);
+    if (ck == gone) ck = keep;
+    if (viewKey_ == gone) viewKey_ = keep;
+    chanKey_ = ck;
+    auto it = stores_.find(ck);
+    if (it != stores_.end()) { swapStore(it->second); stores_.erase(it); }
+}
+
+void LiveDecoder::chanTick()
+{
+    // the code of each kind that most of this second carried
+    std::string dom[3];
+    const int need[3] = {2, 1, 5};
+    for (int t = 0; t < 3; t++) {
+        int tot = 0, bn = 0;
+        for (auto& kv : chanSec_[t]) { tot += kv.second; if (kv.second > bn) { bn = kv.second; dom[t] = kv.first; } }
+        if (bn < need[t] || bn * 10 < tot * 7) dom[t].clear();
+        chanSec_[t].clear();
+    }
+    std::vector<std::string> ns;
+    for (auto& d : dom) if (!d.empty()) { ns.push_back(d); chanDom_[d]++; if (!chanParent_.count(d)) { chanParent_[d] = d; chanCodes_[d].insert(d); } }
+    for (size_t i = 0; i < ns.size(); i++)
+        for (size_t j = i + 1; j < ns.size(); j++) {
+            auto key = std::minmax(ns[i], ns[j]);
+            int n = ++chanLink_[{key.first, key.second}];
+            // a header goes with a code when a quarter of its own seconds had it (Euronews read through Onyx is no
+            // Onyx); two codes: a quarter of the rarer one's seconds
+            const std::string &x = key.first, &y = key.second;
+            int base = x[0] == 'H' ? chanDom_[x] : y[0] == 'H' ? chanDom_[y] : std::min(chanDom_[x], chanDom_[y]);
+            if (n >= 3 && n * 4 >= base) chanUnion(x, y);
+        }
+    // VPS names the channel when no page header came this second, or the headers name the same one (the VPS label is
+    // voted over the last frames: after a switch it still names the channel before for a moment)
+    if (!dom[2].empty()) {
+        bool hdrNow = frames_ - lastHdrFrame_ <= 25;
+        if (!hdrNow || chanRoot(hdrCode_) == chanRoot(dom[2])) {
+            chanSee(dom[2], true);
+            if (dom[2] == vpsRunCode_) vpsRun_++; else { vpsRunCode_ = dom[2]; vpsRun_ = 1; }
+            {
+                // the page headers of the same name ("VIVA" -> "VIVA TEXT"): one channel at once, however short it was
+                std::string reg = squeeze(vpsCniName((int)strtol(dom[2].c_str() + 2, nullptr, 16)));
+                if (reg.size() >= 3)
+                    for (auto& kv : chanHdrCount_)
+                        if (kv.second >= 3 && kv.first.compare(2, reg.size(), reg) == 0 && !chanAmbig_.count(kv.first)) chanUnion(dom[2], kv.first);
+            }
+            if (chanRoot(dom[2]) == chanKey_) {
+                int cni = (int)strtol(dom[2].c_str() + 2, nullptr, 16);
+                if (!vps_.name.empty() && vpsRun_ >= 4 && vpsLabel(vps_.bytes).cni == cni) chanVpsName_ = vps_.name;
+                if (chanCountry_.empty()) chanCountry_ = cniCountry((int)strtol(dom[2].c_str() + 2, nullptr, 16));
+            }
+        }
+    }
 }
 
 void LiveDecoder::cc(int a, int b)
@@ -2060,6 +2447,39 @@ void LiveDecoder::snapshot(LiveSnapshot& s, int page)
     s.picRows = picRowsGot_;
     s.lines = lineStats_;
     for (auto& st : s.lines) { auto it = probeKind_.find(st.lineNo); if (it != probeKind_.end()) st.probe = it->second; }
+    // another channel than the one on the air: its store is put in place for the copy and back after it
+    Store* other = nullptr;
+    if (!viewKey_.empty() && viewKey_ != chanKey_) {
+        auto it = stores_.find(viewKey_);
+        if (it != stores_.end()) { other = &it->second; swapStore(*other); }
+    }
+    struct Back { LiveDecoder* d; Store* s; ~Back() { if (s) d->swapStore(*s); } } back{this, other};
+    s.viewing = other ? viewKey_ : chanKey_;
+    s.channels.clear();
+    {
+        // the channel on the air is in the members unless another is shown (then it is in stores_ ... swapped)
+        auto add = [&](const std::string& key, const Store* st, bool onAir) {
+            LiveChannel c;
+            c.key = key; c.onAir = onAir;
+            if (st) { c.name = chanName(key, *st); c.pages = (int)st->pages.size(); c.lastFrame = st->lastFrame; }
+            s.channels.push_back(c);
+        };
+        Store cur;
+        cur.service = service_; cur.vpsName = chanVpsName_; cur.station = chanStation_;
+        for (auto& kv : stores_) {
+            if (other && &kv.second == other) {   // swapped: the members hold it, the store holds the channel on the air
+                Store v; v.service = service_; v.vpsName = chanVpsName_; v.station = chanStation_;
+                LiveChannel c; c.key = kv.first; c.name = chanName(kv.first, v); c.pages = (int)pages_.size(); c.lastFrame = kv.second.lastFrame;
+                s.channels.push_back(c);
+                LiveChannel a; a.key = chanKey_; a.onAir = true; a.name = chanName(chanKey_, kv.second); a.pages = (int)kv.second.pages.size(); a.lastFrame = frames_;
+                s.channels.push_back(a);
+                continue;
+            }
+            add(kv.first, &kv.second, false);
+        }
+        if (!other) { LiveChannel a; a.key = chanKey_; a.onAir = true; a.name = chanName(chanKey_, cur); a.pages = (int)pages_.size(); a.lastFrame = frames_; s.channels.push_back(a); }
+        std::sort(s.channels.begin(), s.channels.end(), [](const LiveChannel& a, const LiveChannel& b) { return a.name < b.name; });
+    }
     s.list.clear();
     for (auto& kv : pages_) {
         int n = (int)kv.second.size();
@@ -2079,7 +2499,7 @@ void LiveDecoder::snapshot(LiveSnapshot& s, int page)
         s.vps = vps_.name.empty() || c == std::string::npos ? t : vps_.name + t.substr(c);
     }
     s.wss = vps_.wssHave && frames_ - wssFrame_ < 125 ? wssText(vps_.wssBits) : "";
-    s.bent = bentText_;
+    s.bent = onyxReading_ ? "ONYX teletext recovered from repeated transmissions" : bentText_;
     s.service = service_;
     s.charset = charset_;
     s.ni = ni_;

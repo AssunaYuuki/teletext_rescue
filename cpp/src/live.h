@@ -18,6 +18,7 @@
 #include "gemstar.h"
 #include "jtesrx.h"
 #include "vbirepair.h"
+#include "onyxlive.h"
 #include <atomic>
 #include <array>
 #include <condition_variable>
@@ -48,6 +49,8 @@ struct LiveReadStats {
     size_t packets = 0, mended = 0;
     bool onGpu = false;
 };
+// Confirm the 625-line layout from readable WST packets in a small sample.
+bool hasWst625Packets(VbiFile& file, const std::atomic<bool>* cancel);
 std::vector<uint8_t> liveReadTeletext(const std::string& path, const VbiGeometry& g, int64_t frames, bool gpu,
                                       const std::function<void(double, const std::string&)>& progress,
                                       const std::atomic<bool>* cancel, LiveReadStats& st, int64_t first = 0);   // from frame first
@@ -71,6 +74,9 @@ struct LiveLineStat {
 };
 
 constexpr int kLiveLineAuto = 0, kLiveLineTeletext = 1, kLiveLineOff = 2;
+// pages whose number was not captured (their headers ran on lines the card does not take) are listed from this key
+// on: kLiveUnnumbered + 1, + 2 ... ("#1", "#2" in the capture window)
+constexpr int kLiveUnnumbered = 0x1000;
 
 struct LivePage {
     int number = 0;          // magazine page, hex (0x100..0x8FF)
@@ -90,6 +96,18 @@ struct LivePage {
 // key of a page's transmission while it is being received (subcode 0000: which subpage it is
 // is decided when the page closes, by its "NN/MM" counter or by its text)
 constexpr int kLiveReceiving = -1;
+
+// a channel of the live capture: a tape of satellite channels switches every few seconds (TV5, Polsat, RAI,
+// Eurosport ...), and page 100 of one is not page 100 of the next - every channel keeps its own pages. Told as the
+// recordings are cut into channels (vbichannels.h): the station in the page headers, 8/30 NI, VPS CNI, the codes
+// that come together second after second being one channel
+struct LiveChannel {
+    std::string key;         // "C:DAB" (VPS), "N:3903" (8/30), "H:TVPOLSAT" (page headers), "" = not told yet
+    std::string name;        // "RTLKOELN", "RAI 3", "TV5 TEXT"
+    int pages = 0;
+    bool onAir = false;      // the one coming now
+    int64_t lastFrame = 0;   // last frame it came
+};
 
 struct LiveSnapshot {
     VbiGeometry geom;
@@ -121,6 +139,8 @@ struct LiveSnapshot {
     int picRows = 2;                            // how many of picRow[] are filled
     double packetsPerSecond = 0;
     std::string bent;                           // the reader for a bent channel: what it is doing, "" = not needed
+    std::vector<LiveChannel> channels;          // the channels of the capture (one when the signal never switched)
+    std::string viewing;                        // the key of the channel list / pages / header are of
 };
 
 // VPS / WSS of the live capture for their window: the label now (voted over the last 2 s) and its history
@@ -230,6 +250,10 @@ bool gpuActive();                            // the card took the work (a kernel
     void waitFiles() { if (btThread_.joinable()) btThread_.join(); }   // the «Бизнес-Текст» files being written
     // every teletext packet of the session so far (.t42 bytes), for saving at any moment
     std::vector<uint8_t> sessionPackets();
+    // the same, channel by channel (name, packets) - each decodes alone as a recording of one channel
+    std::vector<std::pair<std::string, std::vector<uint8_t>>> channelPackets();
+    // whose pages snapshot() gives: a channel's key (LiveChannel::key), "" = the one on the air
+    void viewChannel(const std::string& key) { std::lock_guard<std::mutex> lk(mu_); viewKey_ = key; }
     // a line set by hand (kLiveLine*): teletext = searched for packets on every frame and taken without the
     // clean first packet a line not yet known must read; off = not read at all. Kept until reset().
     void setLineMode(int index, int mode) { if (index >= 0 && index < 64) lineMode_[index] = mode; }
@@ -247,9 +271,10 @@ bool gpuActive();                            // the card took the work (a kernel
     void setReadAll(bool a) { readAll_ = a; }
     bool readAll() const { return readAll_; }
     bool manual() const { return manual_; }
-    ~LiveDecoder() { stopWorker(); joinProbe(); tplJoin(); bentJoin(); if (btThread_.joinable()) btThread_.join(); std::string e; record("", e); }
+    ~LiveDecoder() { stopWorker(); joinProbe(); tplJoin(); bentJoin(); hlJoin(); if (btThread_.joinable()) btThread_.join(); std::string e; record("", e); }
 
 private:
+    void feedAt(const uint8_t* frame, int64_t sourceFrame);
     struct LineOut {
         bool wst = false, cc = false;
         uint8_t pk[42];
@@ -264,7 +289,7 @@ private:
         int wssv = 0;
     };
     LineOut line(int index, const uint8_t* p);   // runs in parallel: touches only its own LineAcc
-    void packet(const uint8_t* p);   // 42 bytes after the framing code
+    void packet(const uint8_t* p, bool identifyFromHeader = true);   // 42 bytes after the framing code
     void closePage(int m);           // the page being received in magazine m is complete
     std::vector<uint8_t> session_;   // all packets of the session (under mu_)
     std::atomic<int> lineMode_[64] = {};
@@ -282,10 +307,15 @@ private:
     // capture thread -> worker
     std::mutex qmu_;
     std::condition_variable qcv_;
-    std::deque<std::vector<uint8_t>> queue_;
+    struct QueuedFrame {
+        int64_t sequence;
+        std::vector<uint8_t> bytes;
+    };
+    std::deque<QueuedFrame> queue_;
     std::thread worker_;
     bool quit_ = false;
     int64_t dropped_ = 0;
+    int64_t nextCaptureFrame_ = 0;
     int frameBytes_ = 0;
     int64_t frames_ = 0;
     size_t packets_ = 0, bad_ = 0;
@@ -307,6 +337,55 @@ private:
     };
     std::vector<LineAcc> acc_;              // the worker's own, outside the lock
     std::vector<LiveLineStat> lineStats_;   // their state for the window, under the lock
+    // ---- channels: the members from pages_ to lastHeaderText_ (and chan*_) are the channel on the air; the others
+    // wait in stores_ (swapStore exchanges them)
+    struct Store {
+        std::map<int, std::map<int, LivePage>> pages;
+        std::map<int, int64_t> pageTx;
+        std::map<int, std::vector<LivePage>> pending;
+        Row header{};
+        bool hasHeader = false;
+        uint8_t clock[8] = {};
+        bool hasClock = false;
+        std::string service, charset;
+        int64_t charsetAt = -1000;
+        int national = 0, ni = -1;
+        std::map<std::string, std::set<int>> headerWords;
+        std::set<int> headerPages;
+        std::string lastHeaderText;
+        std::vector<uint8_t> packets;
+        std::string vpsName, station, country;
+        int64_t lastFrame = 0;
+    };
+    void swapStore(Store& s);
+    // a channel whose page headers are not captured (RTL, RTL2 1996: headers on lines the card does not take): its
+    // pages rebuilt from the rows alone every 10 s, put in pages_ under kLiveUnnumbered + n
+    std::thread hlThread_;
+    std::atomic<bool> hlBusy_{false};
+    void hlJoin() { if (hlThread_.joinable()) hlThread_.join(); }
+    void hlStart();
+    static void mergeStore(Store& dst, Store& src);
+    std::string chanRoot(const std::string& code);
+    void chanSee(const std::string& code, bool strong);   // a code read now: the channel it names comes
+    void chanSwitch(const std::string& key);
+    void chanUnion(const std::string& a, const std::string& b);
+    void chanTick();                                      // every second: codes that come together are one channel
+    std::string chanName(const std::string& key, const Store& s) const;
+    std::map<std::string, Store> stores_;                 // the channels not on the air now
+    std::string chanKey_, viewKey_;
+    std::vector<uint8_t> chanPackets_;
+    std::string chanVpsName_, chanStation_, chanCountry_;
+    std::map<std::string, std::string> chanParent_;       // code -> code it was joined with (the root names the channel)
+    std::map<std::string, std::set<std::string>> chanCodes_;   // root -> its codes
+    std::set<std::string> chanAmbig_;                     // page headers two networks send (Televideo of RAI 1 and 3)
+    std::map<std::string, int> chanSec_[3];               // this second: header stations, NI, CNI read
+    std::map<std::pair<std::string, std::string>, int> chanLink_;
+    std::map<std::string, int> chanDom_, chanHdrCount_;
+    std::map<std::string, std::string> chanStationText_;  // H: code -> the station as the headers write it
+    std::string lastStation_, hdrCode_;
+    int stationRun_ = 0, lastNi_ = -1, niRun_ = 0, vpsRun_ = 0;
+    std::string vpsRunCode_;
+    int64_t lastHdrFrame_ = -100000;
     std::map<int, std::map<int, LivePage>> pages_;
     std::map<int, int64_t> pageTx_;   // transmissions of each page closed so far
     // transmissions of a page under 0000 whose text differs from every subpage, seen once: a page of the rotation is
@@ -336,6 +415,7 @@ private:
     std::vector<std::pair<int64_t, size_t>> rate_;   // frame, packets so far (for packets per second)
     std::shared_ptr<LivePrior> master_;               // the MLSE channel model shared by the lines
     double off_ = -1;                                 // packet start shared by the teletext lines
+    int64_t lastWstLock_ = -1;                          // last frame that confirmed a packet start
     FILE* rec_ = nullptr;
     std::atomic<int64_t> recFrames_{0};
     std::atomic<bool> recOn_{false};
@@ -388,6 +468,10 @@ private:
     double bentSent_ = 0, bentRead_ = 0, bentRows_ = 0, bentClean_ = 0;   // frames with packets / share read, with rows / share clean
     std::vector<double> bentLine_;            // share of the last frames each line gave a packet in
     std::string bentText_;                    // under mu_
+    OnyxLive onyx_;                            // worker only
+    bool onyxReading_ = false;                // under mu_
+    int64_t onyxFrom_ = 0;
+    size_t onyxSession_ = 0, onyxT42_ = 0;
     // up to here the reading was not poor: the frame, the packets of the session and of the recording's .t42. Only
     // what came later is dropped when the reader for a bent channel takes over (under mu_, bentKeepAll_ apart)
     bool bentKeepAll_ = false;
@@ -396,7 +480,8 @@ private:
     void bentFrame(const std::vector<LineOut>& out, const uint8_t* frame);
     void bentLearn();
     void bentAdd(bool all);
-    void bentGive(const std::vector<uint8_t>& packets, bool first);   // under mu_
+    void discardWeakTail(int64_t from, size_t session, size_t written);   // under mu_
+    void bentGive(const std::vector<uint8_t>& packets, bool first, bool identifyFromHeader = true);
     void bentClear();
     void bentJoin() { bentQuit_ = true; if (bentThread_.joinable()) bentThread_.join(); bentQuit_ = false; }
     // found files: the probe thread reads ТВ-информ on the frames it was given (contiguous 5 s chunks)

@@ -59,7 +59,7 @@ constexpr int kAutoSub = INT_MIN;   // subShown: the subpage received last
 const std::vector<std::pair<std::string, std::string>> kCharsets = {
     {"", "Characters: automatic"}, {"latin", "Latin (Western Europe)"}, {"latin_e", "Latin (Polish, Czech, Hungarian...)"},
     {"latin_tr", "Latin (Turkish)"}, {"latin_bal", "Latin (Baltic)"}, {"cyr2", "Cyrillic (Russian)"}, {"cyr1", "Cyrillic (Serbian)"},
-    {"cyr3", "Cyrillic (Ukrainian)"}, {"greek", "Greek"}, {"hebrew", "Hebrew"}};
+    {"cyr3", "Cyrillic (Ukrainian)"}, {"greek", "Greek"}, {"hebrew", "Hebrew"}, {"arabic", "Arabic"}};
 
 HWND combo(HWND parent, int id)
 {
@@ -162,6 +162,7 @@ struct CaptureWin : Window {
     std::string lastStatus;
     RECT rVideo{}, rLines{}, rPage{}, rList{}, rText{};
     std::vector<std::pair<RECT, int>> listHits;
+    std::vector<std::pair<RECT, std::string>> chanHits;   // channel chips above the page list -> channel key (on the air = "")
 
     // ------------------------------------------------------------ the card
     void fill_devices()
@@ -637,6 +638,35 @@ struct CaptureWin : Window {
         if (!f) { note = "cannot write " + t42; return; }
         fwrite(pk.data(), 1, pk.size(), f);
         fclose(f);
+        // the tape switched channels: each channel's packets in a folder of its own, decoded alone (page 100 of one
+        // channel is not page 100 of the next)
+        std::vector<std::pair<std::string, std::string>> parts;   // live.t42 of a channel, its folder
+        {
+            auto chans = dec.channelPackets();
+            if (chans.size() > 1) {
+                std::set<std::string> used;
+                for (auto &c : chans) {
+                    std::string n;
+                    for (char ch : c.first) n += (isalnum((unsigned char)ch) || ch == '-' || ch == '.' || (unsigned char)ch >= 0x80) ? ch : '_';
+                    while (n.find("__") != std::string::npos) n.erase(n.find("__"), 1);
+                    while (!n.empty() && (n.front() == '_' || n.front() == '.')) n.erase(0, 1);
+                    while (!n.empty() && (n.back() == '_' || n.back() == '.')) n.pop_back();
+                    if (n.empty()) n = "channel";
+                    std::string u = n;
+                    for (int k = 2; used.count(u); k++) u = n + "_" + std::to_string(k);
+                    used.insert(u);
+                    std::filesystem::path cd = dir / std::filesystem::u8path(u);
+                    std::error_code e3;
+                    std::filesystem::create_directories(cd, e3);
+                    std::string ct = (cd / "live.t42").u8string();
+                    if (FILE *cf = _wfopen(widen(ct).c_str(), L"wb")) {
+                        fwrite(c.second.data(), 1, c.second.size(), cf);
+                        fclose(cf);
+                        parts.push_back({ct, cd.u8string()});
+                    }
+                }
+            }
+        }
         saving = true;
         const bool gpu = gpuOn();
         note = fmt("saving %zu packets \xE2\x86\x92 ", pk.size() / 42) + dir.u8string() +
@@ -644,15 +674,25 @@ struct CaptureWin : Window {
         EnableWindow(b_save, FALSE);
         HWND h = hwnd;
         std::string out = dir.u8string();
-        std::thread([h, t42, out, gpu] {
+        std::thread([h, t42, out, gpu, parts] {
             DecodeOptions opt;
             opt.gpu = gpu;
             DecodeResult r;
             std::string err;
             bool ok = false;
             try {
-                ok = decodeFile(t42, opt, r, err);
-                if (ok) { Progress pr; exportResult(r, out, pr); }
+                if (parts.empty()) {
+                    ok = decodeFile(t42, opt, r, err);
+                    if (ok) { Progress pr; exportResult(r, out, pr); }
+                } else {
+                    // every channel alone; the whole session's live.t42 stays in the folder above them
+                    for (auto &pt : parts) {
+                        DecodeResult rc;
+                        std::string e;
+                        if (decodeFile(pt.first, opt, rc, e)) { Progress pr; exportResult(rc, pt.second, pr); ok = true; r.slicerName = rc.slicerName; }
+                        else if (err.empty()) err = e;
+                    }
+                }
             } catch (std::exception &e) { ok = false; err = e.what(); }
             auto *msg = new std::string(ok ? out + "\t" + r.slicerName : err);
             if (!PostMessageW(h, WM_SAVED, ok, (LPARAM)msg)) delete msg;
@@ -672,13 +712,11 @@ struct CaptureWin : Window {
         std::error_code ec;
         // what is in the folder now: the pages as text (pages/), as pictures (teletext/png), the stream itself
         int ntxt = 0, npng = 0;
-        for (std::filesystem::directory_iterator it(dir / "pages", ec), end; !ec && it != end; it.increment(ec)) {
-            const std::string fn = it->path().filename().u8string();
-            if (fn != "all.txt" && fn.size() > 4 && fn.compare(fn.size() - 4, 4, ".txt") == 0) ntxt++;
+        for (std::filesystem::recursive_directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
+            const std::string fn = it->path().filename().u8string(), parent = it->path().parent_path().filename().u8string();
+            if (parent == "pages" && fn != "all.txt" && fn.size() > 4 && fn.compare(fn.size() - 4, 4, ".txt") == 0) ntxt++;
+            if (parent == "png" && it->path().extension() == ".png") npng++;
         }
-        ec.clear();
-        for (std::filesystem::directory_iterator it(dir / "teletext" / "png", ec), end; !ec && it != end; it.increment(ec))
-            if (it->path().extension() == ".png") npng++;
         note = fmt("saved: %d pages as text, %d as pictures \xE2\x86\x92 ", ntxt, npng) + dir.u8string() +
                (who.empty() ? std::string() : "   (" + who + ")");
         ShellExecuteW(hwnd, L"open", dir.wstring().c_str(), nullptr, nullptr, SW_SHOWNORMAL);
@@ -1008,9 +1046,10 @@ struct CaptureWin : Window {
     }
     void set_page(int p, bool edit = true)
     {
-        if (p < 0x100) p = 0x8FF; if (p > 0x8FF) p = 0x100;
+        bool unnumbered = p > kLiveUnnumbered && snap.pages.count(p) + std::count_if(snap.list.begin(), snap.list.end(), [&](const std::pair<int, int> &x) { return x.first == p; }) > 0;
+        if (!unnumbered) { if (p < 0x100) p = 0x8FF; if (p > 0x8FF) p = 0x100; }
         page = p; subShown = kAutoSub;
-        if (edit) set_text(e_page, fmt("%03X", page));
+        if (edit) set_text(e_page, page > kLiveUnnumbered ? fmt("#%d", page - kLiveUnnumbered) : fmt("%03X", page));
         refresh();
     }
     void step_page(int d)
@@ -1144,7 +1183,7 @@ struct CaptureWin : Window {
             size_t nsub = snap.pages.count(page) ? snap.pages[page].size() : 0;
             if (snap.pages.count(page) && snap.pages[page].count(kLiveReceiving) && nsub > 1) nsub--;
             std::string sp = pg->counter ? fmt("  subpage %02d/%02d", pg->counter, pg->of) : pg->sub ? fmt("  subpage %04X", pg->sub) : std::string("  subpage");
-            pinfo = fmt("page %03X", page) + (nsub > 1 ? sp + fmt("  (%zu)", nsub) : std::string()) + (shownKey == kLiveReceiving ? "  receiving" : "") +
+            pinfo = (page > kLiveUnnumbered ? fmt("page #%d (number not captured)", page - kLiveUnnumbered) : fmt("page %03X", page)) + (nsub > 1 ? sp + fmt("  (%zu)", nsub) : std::string()) + (shownKey == kLiveReceiving ? "  receiving" : "") +
                     fmt("  \xC2\xB7  %.0f s ago", std::max(0.0, (snap.frames - pg->frame) / (g.pal ? 25.0 : 29.97)));
         } else pinfo = cap.running() ? fmt("waiting for page %03X\xE2\x80\xA6", page) : "";
         text_out(dc, rPage.left, rPage.bottom + S(hwnd, 6), pinfo, MUTED, f);
@@ -1152,13 +1191,35 @@ struct CaptureWin : Window {
         listHits.clear();
         text_out(dc, rList.left, rList.top, fmt("Pages received: %zu", snap.list.size()) + (snap.service.empty() ? "" : "   \xC2\xB7   " + snap.service), FG, fb);
         int x = rList.left, y = rList.top + S(hwnd, 22), cw = S(hwnd, 44), chh = S(hwnd, 18);
+        // a tape that switches channels: every channel has its own pages; a chip shows them (the dot = on the air now)
+        chanHits.clear();
+        if (snap.channels.size() > 1) {
+            HGDIOBJ old = SelectObject(dc, fm);
+            int cx = rList.left;
+            for (auto &c : snap.channels) {
+                std::string t = (c.onAir ? "\xE2\x97\x8F " : "") + c.name + fmt(" %d", c.pages);
+                std::wstring wt = widen(t);
+                SIZE sz{};
+                GetTextExtentPoint32W(dc, wt.c_str(), (int)wt.size(), &sz);
+                int w = sz.cx + S(hwnd, 10);
+                if (cx + w > rList.right && cx > rList.left) { cx = rList.left; y += chh; }
+                RECT r{cx, y, cx + w - S(hwnd, 4), y + chh - 2};
+                bool shown = c.key == snap.viewing;
+                if (shown) fill(dc, r, SEL);
+                text_out(dc, cx + S(hwnd, 3), y + 1, t, shown ? ACCENT2 : c.onAir ? FG : MUTED, fm);
+                chanHits.push_back({r, c.onAir ? std::string() : c.key});
+                cx += w;
+            }
+            SelectObject(dc, old);
+            y += chh + S(hwnd, 6);
+        }
         for (auto &kv : snap.list) {
             if (x + cw > rList.right) { x = rList.left; y += chh; }
             if (y + chh > rList.bottom) break;
             RECT r{x, y, x + cw - S(hwnd, 4), y + chh - 2};
             bool cur = kv.first == page;
             if (cur) fill(dc, r, SEL);
-            text_out(dc, x + S(hwnd, 3), y + 1, fmt("%03X", kv.first) + (kv.second > 1 ? "+" : ""), cur ? ACCENT2 : FG, fm);
+            text_out(dc, x + S(hwnd, 3), y + 1, (kv.first > kLiveUnnumbered ? fmt("#%d", kv.first - kLiveUnnumbered) : fmt("%03X", kv.first)) + (kv.second > 1 ? "+" : ""), cur ? ACCENT2 : FG, fm);
             listHits.push_back({r, kv.first});
             x += cw;
         }
@@ -1342,6 +1403,7 @@ struct CaptureWin : Window {
         case WM_LBUTTONDOWN: {
             POINT pt{GET_X_LPARAM(l), GET_Y_LPARAM(l)};
             for (auto &h : listHits) if (PtInRect(&h.first, pt)) { set_page(h.second); break; }
+            for (auto &h : chanHits) if (PtInRect(&h.first, pt)) { dec.viewChannel(h.second); refresh(); break; }
             // a VBI line: automatic -> read as teletext -> off -> automatic
             for (auto &h : lineHits)
                 if (PtInRect(&h.first, pt)) {

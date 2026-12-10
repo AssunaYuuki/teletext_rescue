@@ -33,7 +33,7 @@ processor.
 
 ## Installing and running
 
-**Windows 10/11:** run `TeletextRescue-Setup-v1.7.2.exe` (64-bit) or `TeletextRescue-Setup-v1.7.2-x86.exe`
+**Windows 10/11:** run `TeletextRescue-Setup-v1.7.3.exe` (64-bit) or `TeletextRescue-Setup-v1.7.3-x86.exe`
 (32-bit), or unpack the zip of the same name. Nothing else is needed.
 
 **File → Open .vbi recording…** — the recording is examined and decoded; the results are saved in one
@@ -53,6 +53,22 @@ trcli recording.vbi --export out        # write everything decoded into the fold
 trcli recording.vbi --cpu               # on the processor (--gpu: on the graphics card)
 trcli recording.vbi --again             # decode again instead of opening the saved results
 ```
+
+## What is new in 1.7.3
+
+### Splitting VBI recordings
+
+On Windows, use **File → Split a long recording into parts** to review the cuts on a timeline and edit the list before writing the selected parts. **Cut recordings into channels** uses VPS and teletext identifiers to group parts by station and date, including across multiple captures. The output includes a list of source frame ranges.
+
+```text
+trcli --split capture.vbi --scan-only
+trcli --split capture.vbi --list capture_segments.txt --out parts
+trcli --channels capture.vbi second_capture.vbi --out channels
+```
+
+### ONYX teletext in live capture
+
+The live decoder can recover the weak 54-frame ONYX teletext carousel from a 35.47 MHz Bt8x8 PAL capture. Pages appear after about 26 seconds of repeated transmissions. Damaged characters or lines can still remain.
 
 ## What is new in 1.7.2
 

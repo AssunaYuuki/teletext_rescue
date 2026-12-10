@@ -1,5 +1,11 @@
-**Windows 10/11:** `TeletextRescue-Setup-v1.7.2.exe` (64-bit) or `TeletextRescue-Setup-v1.7.2-x86.exe` (32-bit) — the program with windows and `trcli`; the same as zip: `TeletextRescue-windows-x64.zip`, `TeletextRescue-windows-x86.zip`.
+**Windows 10/11:** `TeletextRescue-Setup-v1.7.3.exe` (64-bit) or `TeletextRescue-Setup-v1.7.3-x86.exe` (32-bit) — the program with windows and `trcli`; the same as zip: `TeletextRescue-windows-x64.zip`, `TeletextRescue-windows-x86.zip`.
 **Linux** (x86_64, ARM64, x86) and **macOS** (Apple Silicon and Intel in one app): the program with windows (`TeletextRescue`, `Teletext Rescue.app`) and `trcli`. On macOS the first time: right click → Open, or `xattr -dr com.apple.quarantine "Teletext Rescue.app" trcli`.
+
+### What is new in 1.7.3
+
+- Split long VBI recordings on an editable timeline in the Windows app or use `trcli --split`.
+- Group recordings by channel and date using VPS and teletext station identifiers with `trcli --channels` or **Cut recordings into channels**.
+- Recover the weak ONYX teletext carousel in live Bt8x8 PAL captures. The first pages appear after about 26 seconds of signal. Damaged text can remain.
 
 ### What is new in 1.7.2
 

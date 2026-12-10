@@ -693,7 +693,7 @@ void recording_window(HWND owner, const ResultPtr &r)
 // ================================================================ main window
 namespace {
 enum {
-    M_OPEN_VBI = 1000, M_OPEN_PK = 1010, M_CAPTURE = 1011, M_VIEW_LINES = 1012, M_OPEN_TS = 1013, M_BBC = 1014, M_BBC_OPEN = 1015, M_EXIT = 1001, M_DEVICE, M_UNVERIFIED, M_ABOUT, M_RECENT0 = 1100, M_FORMAT0 = 1200,
+    M_OPEN_VBI = 1000, M_OPEN_PK = 1010, M_CAPTURE = 1011, M_VIEW_LINES = 1012, M_OPEN_TS = 1013, M_BBC = 1014, M_BBC_OPEN = 1015, M_SPLIT = 1016, M_SPLIT_AUTO = 1017, M_CHANNELS = 1018, M_EXIT = 1001, M_DEVICE, M_UNVERIFIED, M_ABOUT, M_RECENT0 = 1100, M_FORMAT0 = 1200,
 };
 
 struct App : Window {
@@ -711,7 +711,10 @@ struct App : Window {
         AppendMenuW(fm, MF_STRING, M_OPEN_TS, L"Open a DVB stream (.ts, .m2ts; any name)\x2026");
         AppendMenuW(fm, MF_STRING, M_BBC_OPEN, L"Open a BBC Micro program (.bbc, .ssd) \x2014 runs in the emulator\x2026");
         AppendMenuW(fm, MF_STRING, M_VIEW_LINES, L"View VBI lines (no decoding), set line types by hand\x2026");
-        AppendMenuW(fm, MF_STRING, M_CAPTURE, L"Capture card (live)\x2026");
+        AppendMenuW(fm, MF_STRING, M_SPLIT, L"Split a long recording into parts (channels one after another)\x2026");
+        AppendMenuW(fm, MF_STRING, M_SPLIT_AUTO, L"Split a long recording into parts automatically\x2026");
+        AppendMenuW(fm, MF_STRING, M_CHANNELS, L"Cut recordings into channels, glue the same channel and date, decode (all automatic)\x2026");
+        AppendMenuW(fm, MF_STRING, M_CAPTURE,L"Capture card (live)\x2026");
         rmenu = CreatePopupMenu();
         AppendMenuW(fm, MF_POPUP, (UINT_PTR)rmenu, L"Recent");
         AppendMenuW(fm, MF_SEPARATOR, 0, nullptr);
@@ -948,6 +951,13 @@ struct App : Window {
                 break;
             }
             case M_VIEW_LINES: view_lines(); break;
+            case M_CHANNELS: channels_window(hwnd, ""); break;
+            case M_SPLIT:
+            case M_SPLIT_AUTO: {
+                std::string f = open_file(hwnd, "Recording to split", {{"VBI recording", "*.vbi"}, {"All files", "*.*"}});
+                if (!f.empty()) split_window(hwnd, f, format, id == M_SPLIT_AUTO);
+                break;
+            }
             case M_DEVICE: pick_device(true); break;
             case M_UNVERIFIED: unverified = !unverified; update_menu(); break;
             case M_EXIT: PostMessageW(hwnd, WM_CLOSE, 0, 0); break;
@@ -986,6 +996,8 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR, int show)
         std::string a = narrow(argv[i]);
         if (a == "--capture") { capture_window(app.hwnd, true); break; }   // the capture window, started
         if (a == "--test-file" && i + 1 < argc) { capture_window(app.hwnd, false, narrow(argv[i + 1])); break; }   // a .vbi played to it
+        // a long recording cut into parts: --split shows them, --split-auto writes them at once
+        if ((a == "--split" || a == "--split-auto") && i + 1 < argc) { split_window(app.hwnd, narrow(argv[i + 1]), VbiFormat::Unknown, a == "--split-auto"); break; }
         if (a.rfind("--", 0) != 0 && is_bbc_file(a)) { bbc_open_file(app.hwnd, a); break; }   // a BBC program: the emulator
         if (a.rfind("--", 0) != 0) { app.open_vbi(a); break; }
     }

@@ -20,6 +20,98 @@
 #include "live.h"
 #include "norpak26dec.h"
 #include <map>
+#include "vbisplit.h"
+#include "vbichannels.h"
+// trcli --split <rec.vbi> [--list <file>] [--out <dir>] [--scan-only] [--threshold 5] [--min-len 20] [--format key]:
+// a long recording of several channels one after another cut into parts. Without --list the parts are found
+// (and written to <rec>_segments.txt, which can be changed by hand and given back with --list); --scan-only
+// writes the list and cuts nothing.
+static int splitCli(const std::vector<std::string>& args)
+{
+    std::string in, list, out;
+    bool scanOnly = false;
+    SplitParams p;
+    VbiFormat force = VbiFormat::Unknown;
+    for (size_t i = 1; i < args.size(); i++) {
+        const std::string& a = args[i];
+        auto next = [&]() { return i + 1 < args.size() ? args[++i] : std::string(); };
+        if (a == "--list") list = next();
+        else if (a == "--out") out = next();
+        else if (a == "--scan-only") scanOnly = true;
+        else if (a == "--threshold") p.threshold = atof(next().c_str());
+        else if (a == "--min-len") p.minLen = atof(next().c_str());
+        else if (a == "--window") p.window = atof(next().c_str());
+        else if (a == "--format") force = formatFromKey(next());
+        else in = a;
+    }
+    if (in.empty()) {
+        fprintf(stderr, "trcli --split <rec.vbi> [--list <file>] [--out <dir>] [--scan-only] [--threshold 5] [--min-len 20] [--format key]\n");
+        return 1;
+    }
+    SplitFeatures f;
+    std::string err;
+    int last = -1;
+    auto pct = [&](double x) { int v = (int)(x * 100); if (v / 10 != last / 10) { fprintf(stderr, "%d%% ", v); last = v; } };
+    fprintf(stderr, "reading %s\n", in.c_str());
+    if (!splitScan(in, force, f, pct, nullptr, err)) { fprintf(stderr, "\nerror: %s\n", err.c_str()); return 2; }
+    fprintf(stderr, "\n");
+    printf("%s: %s, %lld frames (%s)\n", basename(in).c_str(), formatName(f.geom.format), (long long)f.frames, splitTime(f.frames, f.fps).c_str());
+    std::vector<SplitSegment> segs;
+    if (!list.empty()) {
+        if (!splitReadList(list, f, segs, false, err)) { fprintf(stderr, "error: %s\n", err.c_str()); return 2; }
+    } else {
+        segs = splitDetect(f, p);
+        list = splitListPath(in);
+        if (!splitWriteList(list, f, segs, err)) { fprintf(stderr, "error: %s\n", err.c_str()); return 2; }
+    }
+    printf("%3s  %11s  %11s  %11s  %s\n", "#", "start", "end", "length", "part");
+    for (size_t i = 0; i < segs.size(); i++)
+        printf("%3d  %11s  %11s  %11s  %s%s\n", (int)i + 1, splitTime(segs[i].start, f.fps).c_str(), splitTime(segs[i].end, f.fps).c_str(),
+               splitTime(segs[i].end - segs[i].start, f.fps).c_str(), segs[i].name.c_str(), segs[i].use ? "" : "   (left out)");
+    printf("list: %s\n", list.c_str());
+    if (scanOnly) return 0;
+    if (out.empty()) out = splitPartsDir(in);
+    int lastPart = -1;
+    auto files = splitCutAll(f, segs, out, [&](int k, int n, double) { if (k != lastPart) { lastPart = k; fprintf(stderr, "cutting %d of %d\n", k + 1, n); } }, nullptr, err);
+    if (!err.empty()) { fprintf(stderr, "error: %s\n", err.c_str()); return 2; }
+    for (auto& fl : files) printf("  %s\n", fl.c_str());
+    printf("%d parts in %s\n", (int)files.size(), out.c_str());
+    return 0;
+}
+// trcli --channels <rec.vbi> [<rec2.vbi> ...] [--out <dir>] [--cpu] [--again] [--no-decode] [--no-keep] [--min-unknown 20]:
+// the recordings cut into channels (told by the page headers, 8/30 and VPS), the parts of one channel with one
+// date glued from all the recordings, each glued channel decoded, its character set chosen and its pages written
+// as text (vbichannels.h)
+static int channelsCli(const std::vector<std::string>& args)
+{
+    std::vector<std::string> recs;
+    std::string out;
+    ChanOptions o;
+    for (size_t i = 1; i < args.size(); i++) {
+        const std::string& a = args[i];
+        auto next = [&]() { return i + 1 < args.size() ? args[++i] : std::string(); };
+        if (a == "--out") out = next();
+        else if (a == "--cpu") o.gpu = false;
+        else if (a == "--gpu") o.gpu = true;
+        else if (a == "--again") o.again = true;
+        else if (a == "--no-decode") o.decode = false;
+        else if (a == "--no-keep") o.keepVbi = false;
+        else if (a == "--scan-only") o.scanOnly = true;
+        else if (a == "--min-unknown") o.minUnknown = atof(next().c_str());
+        else if (a == "--gap") o.gapSec = atof(next().c_str());
+        else recs.push_back(abspath(a));
+    }
+    if (recs.empty()) {
+        fprintf(stderr, "trcli --channels <rec.vbi> [<rec2.vbi> ...] [--out <dir>] [--cpu] [--again] [--no-decode] [--no-keep] [--min-unknown 20]\n");
+        return 1;
+    }
+    if (out.empty()) out = path_join(dirname(recs[0]), "channels");
+    o.log = [](const std::string& s) { printf("%s\n", s.c_str()); fflush(stdout); };
+    std::string err;
+    if (!chanRun(recs, abspath(out), o, err)) { fprintf(stderr, "error: %s\n", err.c_str()); return 2; }
+    if (!o.scanOnly) printf("\n%s", read_text(path_join(abspath(out), "channels.txt")).c_str());
+    return 0;
+}
 // trcli --norpak26 <folder with *.encoded.bin> [out folder] [catalog.csv ...]: the ТВ-информ files of the Norpak-26
 // container (tvinform_files\encoded) deciphered into texts, ARJ volumes (and what unpacks from them), bytes of other
 // code pages. The place of each file in the stream (it gives the phase of the cut-out bytes) comes from
@@ -114,31 +206,28 @@ static int replayCli(const std::vector<std::string>& args)
         key = decodeFile(in, o, r, e) ? formatKey(r.geom.format) : "saa713x-pal";
         printf("layout: %s\n", key.c_str());
     }
-    VbiGeometry g = formatGeometry(formatFromKey(key));
-    if (g.format == VbiFormat::Unknown) { fprintf(stderr, "unknown format %s\n", key.c_str()); return 1; }
-    int64_t fb = g.fileFrameBytes();
-    FILE* fi = _wfopen(widen(in).c_str(), L"rb");
-    if (!fi || fb <= 0) { fprintf(stderr, "cannot open %s\n", in.c_str()); return 1; }
-    _fseeki64(fi, 0, SEEK_END);
-    int64_t n = _ftelli64(fi) / fb;
-    _fseeki64(fi, start * fb, SEEK_SET);
-    n = std::max<int64_t>(0, n - start);
+    VbiFormat format = formatFromKey(key);
+    if (format == VbiFormat::Unknown) { fprintf(stderr, "unknown format %s\n", key.c_str()); return 1; }
+    VbiFile file;
+    std::string err;
+    if (!file.open(in, err, format)) { fprintf(stderr, "%s: %s\n", in.c_str(), err.c_str()); return 1; }
+    const VbiGeometry& g = file.geom();
+    start = std::clamp<int64_t>(start, 0, g.frames);
+    int64_t n = g.frames - start;
     if (limit >= 0) n = std::min(n, limit);
     LiveDecoder dec;
     dec.reset(g);
     dec.setManual(manual);
     for (auto& f : forces) dec.setLineForce(f.first, (int)f.second);
-    std::string err;
-    if (!dec.record(in, err, false)) { fprintf(stderr, "%s\n", err.c_str()); fclose(fi); return 1; }
-    std::vector<uint8_t> frame((size_t)fb);
+    if (!dec.record(in, err, false)) { fprintf(stderr, "%s\n", err.c_str()); return 1; }
+    std::vector<uint8_t> frame;
     const int64_t whole = n * loops;
     const auto began = std::chrono::steady_clock::now();
     double slowest = 0;
     int late = 0;
     bool bent = false;
     for (int64_t f = 0; f < whole; f++) {
-        if (f && f % n == 0) _fseeki64(fi, start * fb, SEEK_SET);
-        if (fread(frame.data(), 1, (size_t)fb, fi) != (size_t)fb) break;
+        if (file.read(start + f % n, 1, frame) != 1) break;
         if (realtime) {
             const auto due = began + std::chrono::microseconds((int64_t)(f * (g.pal ? 40000.0 : 33366.7)));
             const auto now = std::chrono::steady_clock::now();
@@ -162,7 +251,6 @@ static int replayCli(const std::vector<std::string>& args)
         }
         if (f % 500 == 0) { fprintf(stderr, "\r%lld / %lld frames", (long long)f, (long long)whole); }
     }
-    fclose(fi);
     if (realtime) printf("frames more than a second late: %d\n", late);
     dec.bentFlush();
     dec.record("", err);
@@ -192,6 +280,15 @@ static int replayCli(const std::vector<std::string>& args)
     for (auto& f : dec.finds())
         printf("  %-9s %s%s  [%s]  %s  %s, %s  %s\n", f.kind == Find::File ? "FILE" : f.kind == Find::Announced ? "ANNOUNCED" : f.kind == Find::Text ? "TEXT" : "TEST",
                f.name.c_str(), f.shortName.empty() ? "" : (" (" + f.shortName + ")").c_str(), f.type.c_str(), f.status.c_str(), f.service.c_str(), f.where.c_str(), f.when.c_str());
+    if (sn.channels.size() > 1) {
+        printf("\nchannels (each with its own pages):\n");
+        int all = 0;
+        for (auto& c : sn.channels) {
+            printf("  %-12s %-28s %4d pages%s\n", c.key.empty() ? "-" : c.key.c_str(), c.name.c_str(), c.pages, c.onAir ? "  (on the air at the end)" : "");
+            all += c.pages;
+        }
+        printf("  %d pages in all\n", all);
+    }
     printf("\n%lld frames, %zu packets, %zu pages\n", (long long)n, sn.packets, sn.list.size());
     return 0;
 }
@@ -477,6 +574,9 @@ int main(int argc, char** argv)
                "usage: trcli <capture.vbi> [--gpu] [--format tbc|bttv|cx88|saa7134|cx23885|em28xx|ivtv]\n"
                "             [--threads N] [--frames N] [--unverified] [--again] [--reunpack] [--clean] [--squash v1|v3|auto|aggressive|...]\n"
                "             [--repair noise=30,dropout=50,align=40,...]\n"
+               "       trcli --channels <rec.vbi> [<rec2.vbi> ...] [--out dir] [--cpu] [--no-decode] [--no-keep] [--scan-only]\n"
+               "       trcli --split <long.vbi> [--list parts.txt] [--out dir] [--scan-only] [--threshold 5] [--min-len 20]\n"
+               "         a recording of several channels one after another cut into parts\n"
                "  .flac recordings are unpacked once to x_vbi/x.vbi next to them; --reunpack does it again\n"
                "  a recording decoded before opens from <recording>_vbi/results.trc; --again decodes it again\n"
                "             [--import old.json] [--json out.json] [--text out.txt]\n");
@@ -490,6 +590,16 @@ int main(int argc, char** argv)
     if (!args.empty() && args[0] == "--follow") return followCli(args);
 #endif
     if (!args.empty() && args[0] == "--norpak26") return norpak26Cli(args);
+    if (!args.empty() && args[0] == "--split") return splitCli(args);
+    if (!args.empty() && args[0] == "--channels") return channelsCli(args);
+    // trcli --text-pages <x_vbi\teletext> <out dir>: the pages of a decoded project written as text again (as --channels
+    // writes them), e.g. after a character set was added - no decoding
+    if (!args.empty() && args[0] == "--text-pages") {
+        if (args.size() < 3) { fprintf(stderr, "trcli --text-pages <x_vbi\\teletext> <out dir>\n"); return 1; }
+        int n = ttWriteTextPages(abspath(args[1]), abspath(args[2]));
+        printf("%d pages as text in %s\n", n, abspath(args[2]).c_str());
+        return n > 0 ? 0 : 2;
+    }
     // trcli --repair-measure <rec.vbi> <spec> [first frame] [frames] [--format key]: what a VBI repair does to the
     // teletext, per line (as the repair window's Measure)
     if (!args.empty() && args[0] == "--repair-measure") {
