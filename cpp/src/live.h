@@ -182,7 +182,7 @@ public:
     // the same from the capture thread: written to the recording at once, decoded by a worker
     // thread (frames it has no time for are skipped, never the recording); bytes = size of the frame
     void push(const uint8_t* frame, int bytes);
-    void stopWorker();
+    void stopWorker(bool drain = false);
     void joinProbe();
     // the templates being trained on this capture (a replayed recording waits for them as live time would)
     void waitTemplates() { if (tplThread_.joinable()) tplThread_.join(); }

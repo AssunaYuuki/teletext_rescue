@@ -493,12 +493,12 @@ void LiveDecoder::startProbe()
     });
 }
 
-void LiveDecoder::stopWorker()
+void LiveDecoder::stopWorker(bool drain)
 {
     {
         std::lock_guard<std::mutex> q(qmu_);
         quit_ = true;
-        queue_.clear();
+        if (!drain) queue_.clear();
     }
     qcv_.notify_all();
     if (worker_.joinable()) worker_.join();
@@ -518,7 +518,7 @@ void LiveDecoder::push(const uint8_t* frame, int bytes)
                 {
                     std::unique_lock<std::mutex> q(qmu_);
                     qcv_.wait(q, [this] { return quit_ || !queue_.empty(); });
-                    if (quit_) return;
+                    if (quit_ && queue_.empty()) return;
                     f = std::move(queue_.front());
                     queue_.pop_front();
                 }

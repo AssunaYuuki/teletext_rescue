@@ -54,6 +54,16 @@ trcli recording.vbi --cpu               # on the processor (--gpu: on the graphi
 trcli recording.vbi --again             # decode again instead of opening the saved results
 ```
 
+### Live VBI on Linux in development builds
+
+Select **File → Live VBI capture…**, enter the raw VBI node (usually `/dev/vbi0`), and select **Start**. The window shows received teletext pages, captions, and frame and packet counts. Capture uses the input and TV standard selected on the device.
+
+```sh
+trcli --capture tape.vbi --device /dev/vbi0 --seconds 60
+```
+
+The device must support V4L2 raw 8-bit GREY VBI capture with `read()` and provide two equally sized, synchronized fields. Saving a raw recording requires a layout that the file decoder can reopen. The 1440-sample SAA713x layout with 17 lines per field is supported. Check the active layout with `v4l2-ctl -d /dev/vbi0 --get-fmt-vbi`.
+
 ## What is new in 1.7.3
 
 ### Splitting VBI recordings

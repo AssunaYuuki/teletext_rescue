@@ -1,1 +1,2 @@
 roms/*.rom binary
+cpp/tests/live-vbi.sh text eol=lf
