@@ -503,7 +503,6 @@ void LiveDecoder::stopWorker(bool drain)
     }
     qcv_.notify_all();
     if (worker_.joinable()) worker_.join();
-    quit_ = false;
 }
 
 void LiveDecoder::push(const uint8_t* frame, int bytes)
@@ -511,6 +510,7 @@ void LiveDecoder::push(const uint8_t* frame, int bytes)
     std::unique_lock<std::mutex> q(qmu_);
     if (bytes != frameBytes_ || frameBytes_ <= 0) return;   // a frame of the layout before a reset
     if (rec_ && fwrite(frame, 1, bytes, rec_) == (size_t)bytes) recFrames_++;
+    if (quit_) return;   // a capture callback may still arrive while the decoder resets
     if (!worker_.joinable()) {
         worker_ = std::thread([this] {
             lowPriority(false);
@@ -545,12 +545,6 @@ void LiveDecoder::reset(const VbiGeometry& g)
     bentLine_.clear();
     bentKeepAll_ = false;
     bentFrom_ = 0; bentSession_ = bentT42_ = 0;
-    {
-        std::lock_guard<std::mutex> q(qmu_);
-        frameBytes_ = g.frameBytes();
-        dropped_ = 0;
-        nextCaptureFrame_ = 0;
-    }
     std::lock_guard<std::mutex> lk(mu_);
     onyxReading_ = false;
     tpl_.reset(); tplNow_.reset(); tplBuf_.clear(); tplSeen_ = 0; tplLine_.clear(); tplSrc_ = -1; tplAt_ = 0; tplGot_ = -1; tplTries_ = 0;
@@ -582,6 +576,8 @@ void LiveDecoder::reset(const VbiGeometry& g)
     for (auto& t : probeTT_) t = false;
     master_.reset();
     gp_.reset();
+    gpuActive_ = false;
+    std::fill(gpuHave_.begin(), gpuHave_.end(), 0);
     gpuLearn_.reset();
     gpuLearnAt_ = -1000000;
     gpuGenericTried_ = gpuDead_ = false;
@@ -612,6 +608,13 @@ void LiveDecoder::reset(const VbiGeometry& g)
     for (auto& t : vitcText_) t.clear();
     for (auto& a : vitcAt_) a = 0;
     res525_.reset();
+    {
+        std::lock_guard<std::mutex> q(qmu_);
+        frameBytes_ = g.frameBytes();
+        dropped_ = 0;
+        nextCaptureFrame_ = 0;
+        quit_ = false;
+    }
 }
 
 void LiveDecoder::feed(const uint8_t* frame)
@@ -643,7 +646,19 @@ void LiveDecoder::feedAt(const uint8_t* frame, int64_t sourceFrame)
     auto cpuNow = processCpuSeconds;
     static double pGpu = 0, pLines = 0, pRest = 0, pT = 0;
     double c0 = prof ? cpuNow() : 0;
-    if (gpuWanted_ && !gpuDead_) { gpuStart(); if (gp_) gpuFrame(frame); }
+    if (gpuWanted_) {
+        if (!gpuDead_) {
+            gpuStart();
+            if (gp_) gpuFrame(frame);
+        }
+    } else {
+        if (gp_) {
+            gp_.reset();
+            std::fill(gpuHave_.begin(), gpuHave_.end(), 0);
+        }
+        gpuGenericTried_ = gpuDead_ = false;
+    }
+    gpuActive_ = gp_ != nullptr;
     double c1 = prof ? cpuNow() : 0;
     { std::lock_guard<std::mutex> lk(mu_); tplNow_ = tpl_; }
     std::vector<LineOut> out(L);
@@ -1940,20 +1955,9 @@ struct LiveGpuBatch {
     std::unique_ptr<legacy::MlseBatch> bdTape;   // the tape model, for the lines the narrow one could not read
 };
 
-void LiveDecoder::setGpu(bool on)
-{
-    gpuWanted_ = on;
-    if (!on) { gp_.reset(); gpuDead_ = false; gpuGenericTried_ = false; }
-    else gpuStart();                            // nothing happens before the processor has learnt the model
-}
-bool LiveDecoder::gpuActive()
-{
-    return gp_ && gp_->bd && gp_->bd->on_gpu();
-}
-
 void LiveDecoder::gpuStart()
 {
-    if (!gpuWanted_ || gpuDead_ || g_.linesPerFrame <= 0 || !g_.pal) return;   // the WST 625 models
+    if (g_.linesPerFrame <= 0 || !g_.pal) return;   // the WST 625 models
     if (gp_ && gp_->bdTape) return;             // both models on the card
     const double spb = (g_.lineSamples * g_.lineRate) / kWstRate;
     // the models learnt for the card in their own thread (below): the narrow one reads, the tape one (wide channel,

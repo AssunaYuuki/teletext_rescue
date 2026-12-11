@@ -124,6 +124,7 @@ jobs:
           cpp/build/trcli.exe > usage.txt || true
           cat usage.txt
           grep -q "Teletext Rescue $V" usage.txt
+          ar t cpp/build/liblegacy.a | grep -F 'w_vbidecode.cpp.obj'
       - name: Package
         run: |
           V=$(sed -n 's/.*TR_VERSION "\(.*\)".*/\1/p' cpp/src/version.h)
@@ -136,7 +137,7 @@ jobs:
           mkdir -p "$STAGE/roms" && cp roms/os12.rom roms/basic2.rom "$STAGE/roms/"
           N=TeletextRescue-windows-${{ matrix.arch }}
           (cd dist && zip -r -9 ../$N.zip "$(basename "$STAGE")")
-          echo "STAGE=$STAGE" >> $GITHUB_ENV
+          cp cpp/build/liblegacy.a "$STAGE/"
       - name: Installer
         shell: pwsh
         run: |

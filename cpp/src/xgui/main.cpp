@@ -4,6 +4,7 @@
 #include "xgui.h"
 #include "draw.h"
 #include "version.h"
+#include "release_update.h"
 #include "export.h"
 #include "finds.h"
 #include "flac.h"
@@ -145,6 +146,7 @@ struct Dialog {
     bool input = false;
     char buf[256] = "";
     std::function<void(std::string)> got;
+    std::string details;
 };
 static std::deque<Dialog> g_dialogs;
 void message(const std::string &title, const std::string &text) { g_dialogs.push_back({title, text, {"OK"}, nullptr}); }
@@ -157,6 +159,49 @@ void choose(const std::string &title, const std::string &text, const std::vector
 static std::mutex g_cbmu;
 static std::vector<std::function<void()>> g_callbacks;
 static void post(std::function<void()> f) { std::lock_guard<std::mutex> l(g_cbmu); g_callbacks.push_back(std::move(f)); }
+
+struct UpdateRequest {
+    std::atomic<bool> done{false};
+    bool manual = false;
+    ReleaseUpdate release;
+};
+static std::shared_ptr<UpdateRequest> updateRequest;
+
+static void check_updates(bool manual)
+{
+    if (updateRequest) {
+        updateRequest->manual |= manual;
+        return;
+    }
+    auto request = std::make_shared<UpdateRequest>();
+    request->manual = manual;
+    updateRequest = request;
+    std::thread([request] {
+        request->release = checkReleaseUpdate();
+        request->done = true;
+    }).detach();
+}
+
+static void poll_updates()
+{
+    if (!updateRequest || !updateRequest->done) return;
+    auto request = std::exchange(updateRequest, {});
+    const auto &release = request->release;
+    if (release.status == UpdateStatus::Available) {
+        const bool direct = !release.assetUrl.empty();
+        std::string url = direct ? release.assetUrl : release.page;
+        choose("Update available", "Teletext Rescue " + release.tag.substr(1) + " is available.",
+               {direct ? "Download" : "Open release"}, [url = std::move(url)](int button) {
+                   if (button == 0 && !SDL_OpenURL(url.c_str()))
+                       message("Updates", "Could not open the browser.");
+               });
+        g_dialogs.back().details = release.notes.empty() ? "No release notes were published." : release.notes;
+    } else if (request->manual) {
+        message("Updates", release.status == UpdateStatus::Current
+                          ? "Teletext Rescue " TR_VERSION " is up to date."
+                          : "Could not check GitHub Releases. Check your connection and that curl is installed.");
+    }
+}
 struct DlgCtx { std::function<void(std::string)> then; };
 static void SDLCALL dlg_done(void *ud, const char *const *files, int)
 {
@@ -555,6 +600,7 @@ static void main_window()
             ImGui::EndMenu();
         }
         if (ImGui::BeginMenu("Help")) {
+            if (ImGui::MenuItem("Check for updates…")) check_updates(true);
             if (ImGui::MenuItem("About Teletext Rescue"))
                 message("About", "Teletext Rescue " TR_VERSION "\n\nRecovers data hidden in the vertical blanking interval of VBI recordings:\n"
                                  "WST teletext (625 and 525 lines, DVB), Japanese teletext (JTES), NABTS / NAPLPS,\n"
@@ -693,6 +739,15 @@ static void draw_dialogs()
         ImGui::PushTextWrapPos(560);
         ImGui::TextUnformatted(d.text.c_str());
         ImGui::PopTextWrapPos();
+        if (!d.details.empty()) {
+            ImGui::TextUnformatted("What's new");
+            if (ImGui::BeginChild("##release_notes", ImVec2(560, 240), ImGuiChildFlags_Borders)) {
+                ImGui::PushTextWrapPos();
+                ImGui::TextUnformatted(d.details.c_str());
+                ImGui::PopTextWrapPos();
+            }
+            ImGui::EndChild();
+        }
         ImGui::Dummy(ImVec2(0, 8));
         int picked = -2;
         if (d.input) {
@@ -704,7 +759,10 @@ static void draw_dialogs()
         }
         for (size_t i = 0; i < d.opts.size(); i++)
             if (i == 0 ? accent_button(d.opts[i].c_str(), ImVec2(d.opts.size() > 1 ? 560 : 120, 0)) : ImGui::Button(d.opts[i].c_str(), ImVec2(560, 0))) picked = (int)i;
-        if (d.opts.size() > 1 && ImGui::Button("Cancel", ImVec2(560, 0))) picked = -1;
+        if (!d.details.empty()) {
+            ImGui::SameLine();
+            if (ImGui::Button("Later", ImVec2(120, 0))) picked = -1;
+        } else if (d.opts.size() > 1 && ImGui::Button("Cancel", ImVec2(560, 0))) picked = -1;
         if (d.input && picked == 0) {
             ImGui::CloseCurrentPopup();
             ImGui::EndPopup();
@@ -937,8 +995,10 @@ int run()
         if (loadResults(f, *res, err)) open_results(res);
         else fprintf(stderr, "TR_XOPEN: %s\n", err.c_str());
     }
+    if (!shot) check_updates(false);
     int frames = 0;
     while (!g_quit) {
+        poll_updates();
         SDL_Event e;
         while (SDL_PollEvent(&e)) {
             ImGui_ImplSDL3_ProcessEvent(&e);

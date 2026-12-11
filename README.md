@@ -33,8 +33,8 @@ processor.
 
 ## Installing and running
 
-**Windows 10/11:** run `TeletextRescue-Setup-v1.7.3-fix.exe` (64-bit) or `TeletextRescue-Setup-v1.7.3-fix-x86.exe`
-(32-bit), or unpack the zip of the same name. Nothing else is needed.
+**Windows 10/11:** run `TeletextRescue-Setup-v1.7.4.exe` (64-bit) or `TeletextRescue-Setup-v1.7.4-x86.exe`
+(32-bit), or unpack `TeletextRescue-windows-x64.zip` or `TeletextRescue-windows-x86.zip`.
 
 **File → Open .vbi recording…** — the recording is examined and decoded; the results are saved in one
 folder `<name>_vbi` next to the recording (the recording itself is never changed), so opening it
@@ -45,6 +45,12 @@ and **Export everything decoded…** writes all results into a folder.
 `TeletextRescue` (on macOS `Teletext Rescue.app`) — the same program with the same windows. On macOS,
 the first time: right click → Open, or `xattr -dr com.apple.quarantine "Teletext Rescue.app" trcli`.
 
+The app checks GitHub Releases at startup. Use **Help → Check for updates** to check again. The update
+window displays the release notes. On Windows, an installed copy automatically downloads the matching
+Setup with an animated progress bar and verifies its SHA-256. Select **Install update** to open Setup.
+Portable builds open the matching package in the browser. On Linux and macOS the release check uses
+`curl`.
+
 **Command line** (all systems): `trcli`, the same decoders without windows:
 
 ```
@@ -54,7 +60,7 @@ trcli recording.vbi --cpu               # on the processor (--gpu: on the graphi
 trcli recording.vbi --again             # decode again instead of opening the saved results
 ```
 
-### Live VBI on Linux in development builds
+### Live VBI on Linux
 
 Select **File → Live VBI capture…**, enter the raw VBI node (usually `/dev/vbi0`), and select **Start**. The window shows received teletext pages, captions, and frame and packet counts. Capture uses the input and TV standard selected on the device.
 
@@ -64,18 +70,25 @@ trcli --capture tape.vbi --device /dev/vbi0 --seconds 60
 
 The device must support V4L2 raw 8-bit GREY VBI capture with `read()` and provide two equally sized, synchronized fields. Saving a raw recording requires a layout that the file decoder can reopen. The 1440-sample SAA713x layout with 17 lines per field is supported. Check the active layout with `v4l2-ctl -d /dev/vbi0 --get-fmt-vbi`.
 
+## What is new in 1.7.4
+
+- Automatic channel splitting checks the VBI layout across the recording and reconciles shortened station names using neighbouring segments and matching captures.
+- Ukrainian and Russian pages in the same WST broadcast use the alphabet signalled by each page, both in Live and when opening a recording.
+- Live keeps the OpenCL decoder owned by its worker across starts and stops. Use the mouse wheel over the preview or page list to switch pages, or hold Shift to scroll the list.
+- The Windows updater shows release notes and animated download progress. Windows Setup includes the architecture-matched `liblegacy.a`.
+
 ## What is new in 1.7.3 fix
 
 - Arabic teletext is displayed in Live and when opening recordings. Gulfax page 601 keeps separate Arabic and English versions.
 - WST pages are assembled in both ascending and descending row order. ANTENA 1 and TXT-TVR use the Eastern European character set.
 - SAA713x PAL recordings with 1440 samples and 38 lines per frame open with the correct layout.
-- The Windows Live list shows page numbers below the preview and scrolls with the mouse wheel.
+- In Live, the mouse wheel switches pages over the preview or the page list. Hold Shift to scroll the list.
 
 ## What is new in 1.7.3
 
 ### Splitting VBI recordings
 
-On Windows, use **File → Split a long recording into parts** to review the cuts on a timeline and edit the list before writing the selected parts. **Cut recordings into channels** uses VPS and teletext identifiers to group parts by station and date, including across multiple captures. The output includes a list of source frame ranges.
+On Windows, use **File → Split a long recording into parts** to review the cuts on a timeline and edit the list before writing the selected parts. **Identify and split recordings by channel** uses VPS and teletext identifiers to group parts by station and date, including across multiple captures. The output includes a list of source frame ranges.
 
 ```text
 trcli --split capture.vbi --scan-only

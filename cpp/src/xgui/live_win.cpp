@@ -148,6 +148,7 @@ struct LiveWin : Win {
     std::string saveDir, lastRecording;
     LiveSnapshot snap;
     int page = 0x100, sub = kLiveReceiving;
+    float pageWheel = 0;
     bool reveal = false;
     double nextRefresh = 0;
     Tex rastTex, vidTex, pageTex;
@@ -349,9 +350,11 @@ struct LiveWin : Win {
         }
         if (sit == subs.end()) return;
         const LivePage &pg = sit->second;
-        const Charset &cs = charset_table(csSel>0 ? CHARSET_NAMES[csSel-1].first : (snap.charset.empty()?"":snap.charset), pg.national);
+        const std::string chosen = csSel > 0 ? CHARSET_NAMES[csSel-1].first : wst_page_charset(snap.charset, pg.national);
+        const Charset &cs = charset_table(chosen, pg.national);
+        const Charset *second = chosen.rfind("cyr", 0) == 0 ? &charset_table("latin", 0) : nullptr;
         RenderOpts o; o.reveal=reveal;
-        Image im = render_teletext(pg.rows, cs, nullptr, nullptr, o);
+        Image im = render_teletext(pg.rows, cs, second, nullptr, o);
         pageTex.set(im.px.data(), im.w, im.h);
         renderedPage=page; renderedSub=sub; renderedFrames=snap.frames;
     }
@@ -530,22 +533,35 @@ struct LiveWin : Win {
         float listH = remH * 0.38f;
         float pageH = remH - listH;
         Rc pageArea{r.l, r.t+navH+px(2), r.r, r.t+navH+px(2)+pageH};
+        Rc listArea{r.l, pageArea.b+px(4), r.r, r.b};
+        const auto &io = ImGui::GetIO();
+        if (ImGui::IsWindowHovered(ImGuiHoveredFlags_ChildWindows) &&
+            (pageArea.in(io.MousePos) || (!io.KeyShift && listArea.in(io.MousePos)))) {
+            pageWheel -= io.MouseWheel;
+            const int steps = static_cast<int>(pageWheel);
+            pageWheel -= steps;
+            for (int i = 0; i < std::abs(steps); ++i) nav_step(steps > 0 ? 1 : -1);
+        }
         if (snap.frames != renderedFrames || page != renderedPage || sub != renderedSub) rebuild_page();
         fillr(pageArea, IM_COL32(0,0,0,255));
         if (pageTex.t) {
             ImGui::SetCursorScreenPos(ImVec2(pageArea.l, pageArea.t));
             ImGui::PushStyleColor(ImGuiCol_ChildBg, (ImU32)IM_COL32(0,0,0,255));
-            ImGui::BeginChild("##pg", ImVec2(pageArea.w(), pageArea.h()), 0, ImGuiWindowFlags_NoScrollbar|ImGuiWindowFlags_NoNav);
+            ImGui::BeginChild("##pg", ImVec2(pageArea.w(), pageArea.h()), 0,
+                              ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse | ImGuiWindowFlags_NoNav);
             image_fit(pageTex, ImGui::GetContentRegionAvail(), 1.0);
             ImGui::EndChild();
             ImGui::PopStyleColor();
         } else text_in(pageArea, active?"Waiting for teletext...":(snap.list.empty()?"No teletext received.":"Select a page."), MUTED, NORM, 9, CENTER);
         // Page list
-        Rc listArea{r.l, pageArea.b+px(4), r.r, r.b};
         text(listArea.l, listArea.t, fmt("Pages received: %zu", snap.list.size()), FG, BOLD, 9);
         ImGui::SetCursorScreenPos(ImVec2(listArea.l, listArea.t+px(20)));
         int selectedPage = 0;
-        if (ImGui::BeginChild("##list", ImVec2(listArea.w(), listArea.h()-px(20)), 0, 0)) {
+        if (ImGui::BeginChild("##list", ImVec2(listArea.w(), listArea.h()-px(20)), 0, ImGuiWindowFlags_NoScrollWithMouse)) {
+            if (io.KeyShift && ImGui::IsWindowHovered()) {
+                const float wheel = io.MouseWheel != 0 ? io.MouseWheel : io.MouseWheelH;
+                if (wheel != 0) ImGui::SetScrollY(ImGui::GetScrollY() - wheel * ImGui::GetTextLineHeightWithSpacing() * 3);
+            }
             int cols = std::max(1,(int)(listArea.w()/px(44))), col=0;
             for (auto &entry : snap.list) {
                 if (col && col%cols==0) col=0;

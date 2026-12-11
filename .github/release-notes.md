@@ -1,5 +1,13 @@
-**Windows 10/11:** `TeletextRescue-Setup-v1.7.3-fix.exe` (64-bit) or `TeletextRescue-Setup-v1.7.3-fix-x86.exe` (32-bit) — the program with windows and `trcli`; the same as zip: `TeletextRescue-windows-x64.zip`, `TeletextRescue-windows-x86.zip`.
+**Windows 10/11:** `TeletextRescue-Setup-v1.7.4.exe` (64-bit) or `TeletextRescue-Setup-v1.7.4-x86.exe` (32-bit). Portable builds are available in `TeletextRescue-windows-x64.zip` and `TeletextRescue-windows-x86.zip`.
 **Linux** (x86_64, ARM64, x86) and **macOS** (Apple Silicon and Intel in one app): the program with windows (`TeletextRescue`, `Teletext Rescue.app`) and `trcli`. On macOS the first time: right click → Open, or `xattr -dr com.apple.quarantine "Teletext Rescue.app" trcli`.
+
+### What is new in 1.7.4
+
+- Automatic channel splitting samples the signal across long VBI files to pick the layout. It cross-checks shortened station names against nearby segments and other captures, so fragments marked `EURO` can join the matching `EURO NEWS` group.
+- Ukrainian and Russian teletext pages can use their own alphabets within the same broadcast, both in Live and when opening a VBI recording.
+- On Windows, Live avoids an OpenCL race when opening or restarting a recording. Scroll over the preview or page list to switch pages, or hold Shift to scroll the list.
+- The Windows updater shows release notes and animated download progress, then verifies the installer checksum before enabling installation. On Linux and macOS the app links to the matching package.
+- Both Windows installers include `liblegacy.a` built for the matching CPU architecture.
 
 ### What is new in 1.7.3 fix
 

@@ -50,14 +50,20 @@ void Project::set_charset2(const std::string &cs) {
 const Charset &Project::table(const Page *pg) const {
     if (swapped(pg)) return *table2();
     int nat = (pg && pg->ex.nat >= 0) ? pg->ex.nat : national;
-    return charset_table(charset, nat);
+    const auto cs = pg && !meta.get_bool("charset_override") ? wst_page_charset(charset, nat) : charset;
+    return charset_table(cs, nat);
 }
 const Charset &Project::table(const Page *pg, const Version *v) const {
     if (!v || v->nat < 0 || swapped(pg)) return table(pg);
-    return charset_table(charset, v->nat);
+    const auto cs = !meta.get_bool("charset_override") ? wst_page_charset(charset, v->nat) : charset;
+    return charset_table(cs, v->nat);
 }
 const Charset *Project::table2() const { return charset2.empty() ? nullptr : &charset_table(charset2, 0); }
-const Charset *Project::table2(const Page *pg) const { return swapped(pg) ? &charset_table(charset, 0) : table2(); }
+const Charset *Project::table2(const Page *pg) const {
+    if (!swapped(pg)) return table2();
+    const auto cs = !meta.get_bool("charset_override") ? wst_page_charset(charset, pg->ex.nat) : charset;
+    return &charset_table(cs, 0);
+}
 
 // Russian teletext sends no X/28 / M/29: the receivers took the set a row starts in from the national option of the
 // page header - 4 (most pages): Cyrillic, ESC to Latin; 0: Latin, ESC to Cyrillic (Ostankino 1993-95, ORT 1995-96:
@@ -65,7 +71,8 @@ const Charset *Project::table2(const Page *pg) const { return swapped(pg) ? &cha
 // on a tie (no words: pictures, tables) the national option does.
 bool Project::swapped(const Page *pg) const {
     if (!pg || charset.rfind("cyr", 0) != 0 || !table2()) return false;
-    const Charset &c = charset_table(charset, 0);
+    const auto cs = !meta.get_bool("charset_override") ? wst_page_charset(charset, pg->ex.nat) : charset;
+    const Charset &c = charset_table(cs, 0);
     const Charset *l = table2();
     if ((*l)[0x21] >= 0x400) return false;   // the second set is not Latin
     std::vector<const Rows *> vs;

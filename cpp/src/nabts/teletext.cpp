@@ -134,6 +134,14 @@ std::string wst_service_charset(const std::string &label) {
     return {};
 }
 
+std::string wst_page_charset(const std::string &charset, int national) {
+    if (charset == "cyr2" || charset == "cyr3") {
+        if (national == 4) return "cyr2";
+        if (national == 5) return "cyr3";
+    }
+    return charset;
+}
+
 const Charset &charset_table(const std::string &cs, int national) {
     static std::map<std::pair<std::string, int>, Charset> cache;
     if (cs.rfind("cyr", 0) == 0) national = 0;

@@ -163,6 +163,8 @@ struct CaptureWin : Window {
     RECT rVideo{}, rLines{}, rPage{}, rList{}, rText{};
     std::vector<std::pair<RECT, int>> listHits;
     int pageListRow = 0, pageListLastRow = 0;
+    int pageWheel = 0, listWheel = 0;
+    bool showSelectedPage = false;
 
     // ------------------------------------------------------------ the card
     void fill_devices()
@@ -457,7 +459,15 @@ struct CaptureWin : Window {
         cap.onVideo = [this](const uint8_t *p, int w, int h, int stride) { picture(p, w, h, stride); };
         std::string err;
         widenAt = 0;
-        if (!cap.isFile() && !cap.bt8x8() && !linesByHand && !widenFailed && !vbiShift && !cap.vbiLines().first) {
+        const bool replay = cap.isFile();
+        dec.setGpu(gpuWanted);
+        auto resetDecoder = [&] {
+            dec.reset(cap.geom());
+            dec.setLineOffset(numShift);
+            dec.setManual(false);
+        };
+        if (replay) resetDecoder();   // file playback starts delivering frames as soon as run() returns
+        if (!replay && !cap.bt8x8() && !linesByHand && !widenFailed && !vbiShift && !cap.vbiLines().first) {
             cap.setVbiLines(5, 22);   // bt8x8 sends no VBI at all when its lines are changed
             widenAt = GetTickCount64();
         }
@@ -467,12 +477,9 @@ struct CaptureWin : Window {
             cap.setVbiLines(0, 0);
             if (!cap.run(err)) { set_status("Cannot start: " + err); return; }
         }
-        dec.reset(cap.geom());
-        dec.setGpu(gpuWanted);     // the teletext lines on the graphics card, as the GPU button in the header says
-        dec.setLineOffset(numShift);   // Sync's numbering stays across a restart
-        dec.setManual(false);   // a test file is decoded like the card's signal; a line set by hand (right click) still wins
+        if (!replay) resetDecoder();   // the capture card negotiates its geometry in run()
         vbi_note();
-        if (cap.isFile()) note = "test file: decoded as live; right click on a line to set its signal by hand";
+        if (replay) note = "test file: decoded as live; right click on a line to set its signal by hand";
         findsShown = 0; findsOpened = false; btOpened = false;
         startedAt = GetTickCount64();
         subShown = kAutoSub;
@@ -1016,10 +1023,10 @@ struct CaptureWin : Window {
     {
         int i = combo_sel(c_cs);
         if (i > 0 && i < (int)kCharsets.size()) return kCharsets[i].first;
-        if (!snap.charset.empty()) return snap.charset;
+        if (!snap.charset.empty()) return wst_page_charset(snap.charset, pg.national);
         std::vector<const u8 *> rows;
         for (auto &r : pg.rows) rows.push_back(r.second.data());
-        return guess_charset(rows, pg.national);
+        return wst_page_charset(guess_charset(rows, pg.national), pg.national);
     }
     // the subpage shown: chosen by hand, else the one received whole last; the transmission still
     // coming in is shown only while there is nothing else (a TV waits for its page too), its header
@@ -1048,7 +1055,7 @@ struct CaptureWin : Window {
     {
         bool unnumbered = p > kLiveUnnumbered && snap.pages.count(p) + std::count_if(snap.list.begin(), snap.list.end(), [&](const std::pair<int, int> &x) { return x.first == p; }) > 0;
         if (!unnumbered) { if (p < 0x100) p = 0x8FF; if (p > 0x8FF) p = 0x100; }
-        page = p; subShown = kAutoSub;
+        page = p; subShown = kAutoSub; showSelectedPage = true;
         if (edit) set_text(e_page, page > kLiveUnnumbered ? fmt("#%d", page - kLiveUnnumbered) : fmt("%03X", page));
         refresh();
     }
@@ -1195,6 +1202,14 @@ struct CaptureWin : Window {
         const int visibleRows = std::max(0, (int)(rList.bottom - listTop) / chh);
         const int count = (int)snap.list.size();
         pageListLastRow = std::max(0, (count + columns - 1) / columns - visibleRows);
+        if (showSelectedPage && visibleRows > 0) {
+            const auto selected = std::find_if(snap.list.begin(), snap.list.end(), [this](const auto &p) { return p.first == page; });
+            if (selected != snap.list.end()) {
+                const auto row = static_cast<int>(selected - snap.list.begin()) / columns;
+                pageListRow = std::clamp(pageListRow, std::max(0, row - visibleRows + 1), row);
+            }
+            showSelectedPage = false;
+        }
         pageListRow = std::clamp(pageListRow, 0, pageListLastRow);
         const int first = pageListRow * columns;
         const int end = std::min(count, first + visibleRows * columns);
@@ -1263,6 +1278,15 @@ struct CaptureWin : Window {
         switch (m) {
         case WM_CREATE: {
             dark_window(hwnd);
+            pretranslators()[hwnd] = [this](MSG &msg) {
+                if (msg.message != WM_MOUSEWHEEL || msg.hwnd == hwnd) return false;
+                POINT cursor{GET_X_LPARAM(msg.lParam), GET_Y_LPARAM(msg.lParam)};
+                if (GetAncestor(WindowFromPoint(cursor), GA_ROOT) != hwnd) return false;
+                ScreenToClient(hwnd, &cursor);
+                if (!PtInRect(&rPage, cursor) && !PtInRect(&rList, cursor)) return false;
+                SendMessageW(hwnd, msg.message, msg.wParam, msg.lParam);
+                return true;
+            };
             hd.create(hwnd, "Capture card", "the picture and the VBI decoded live; record to decode everything afterwards");
             // the main actions in the header; pages, finds and the services below the picture, by the VBI lines
             b_decode = hd.add(hwnd, ID_DECODE, "Decode the recording", 170);
@@ -1388,11 +1412,17 @@ struct CaptureWin : Window {
         case WM_MOUSEWHEEL: {
             POINT pt{GET_X_LPARAM(l), GET_Y_LPARAM(l)};
             ScreenToClient(hwnd, &pt);
-            const int direction = GET_WHEEL_DELTA_WPARAM(w) > 0 ? -1 : 1;
-            if (PtInRect(&rList, pt)) {
-                pageListRow = std::clamp(pageListRow + direction, 0, pageListLastRow);
+            const bool scrollList = PtInRect(&rList, pt) && (GET_KEYSTATE_WPARAM(w) & MK_SHIFT);
+            int &remainder = scrollList ? listWheel : pageWheel;
+            remainder += GET_WHEEL_DELTA_WPARAM(w);
+            const int steps = -remainder / WHEEL_DELTA;
+            remainder %= WHEEL_DELTA;
+            if (scrollList) {
+                pageListRow = std::clamp(pageListRow + steps, 0, pageListLastRow);
                 InvalidateRect(hwnd, &rList, FALSE);
-            } else step_page(direction);
+            } else {
+                for (int i = 0; i < std::abs(steps); ++i) step_page(steps > 0 ? 1 : -1);
+            }
             return 0;
         }
         case WM_LBUTTONDOWN: {
@@ -1530,7 +1560,7 @@ struct CaptureWin : Window {
             return 0;
         }
         case WM_CLOSE: stop(); cap.close(); DestroyWindow(hwnd); return 0;
-        case WM_DESTROY: KillTimer(hwnd, 1); stop(); cap.close(); stop_presenter(); break;
+        case WM_DESTROY: pretranslators().erase(hwnd); KillTimer(hwnd, 1); stop(); cap.close(); stop_presenter(); break;
         case WM_NCDESTROY: { LRESULT r = Window::proc(m, w, l); delete this; return r; }
         }
         return Window::proc(m, w, l);

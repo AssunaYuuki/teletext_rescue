@@ -183,7 +183,7 @@ public:
     // the same from the capture thread: written to the recording at once, decoded by a worker
     // thread (frames it has no time for are skipped, never the recording); bytes = size of the frame
     void push(const uint8_t* frame, int bytes);
-    void stopWorker(bool drain = false);
+    void stopWorker(bool drain = false);   // stop accepting frames for decoding until reset()
     void joinProbe();
     // the templates being trained on this capture (a replayed recording waits for them as live time would)
     void waitTemplates() { if (tplThread_.joinable()) tplThread_.join(); }
@@ -199,9 +199,9 @@ public:
     // and read as above
     void pictureFrame(const uint8_t* p, int w, int h, int stride, double fs);
     // what decodes the teletext lines of the live capture: the processor (as always) or the graphics card (OpenCL),
-// where the lines of a frame whose packet starts alike go to the card in one call. Off = the processor
-void setGpu(bool on);
-bool gpuActive();                            // the card took the work (a kernel was built)
+    // where the lines of a frame whose packet starts alike go to the card in one call. Off = the processor
+    void setGpu(bool on) { gpuWanted_ = on; }
+    bool gpuActive() const { return gpuWanted_ && gpuActive_; }
     int64_t gpuFrames() const { return gpuFrames_; }   // frames whose teletext lines the card read
 // how many top rows of the picture are kept and shown with the VBI lines (1..8; 2 = lines 23 / 336 as before).
     // More rows show the VCR's own text or a data line that sits just above / below the driver's VBI window
@@ -314,7 +314,7 @@ private:
     };
     std::deque<QueuedFrame> queue_;
     std::thread worker_;
-    bool quit_ = false;
+    bool quit_ = true;
     int64_t dropped_ = 0;
     int64_t nextCaptureFrame_ = 0;
     int frameBytes_ = 0;
@@ -501,9 +501,11 @@ private:
     std::atomic<int> vpsChosenTv_{0};          // its TV line number, for the window
     std::vector<uint8_t> picRow_[8];                // under mu_: the picture's rows 23 / 336 and the ones after them
     int picRowsWanted_ = 2, picRowsGot_ = 2;        // how many rows the capture window asks for / how many came
-    // the graphics card: the lines of a frame read on it (see setGpu). Only the decoding thread touches these
+    // Only the decoding thread uses or changes the GPU batch while frames are running.
+    std::atomic<bool> gpuWanted_{true};
+    std::atomic<bool> gpuActive_{false};
     std::shared_ptr<LiveGpuBatch> gp_;
-    bool gpuWanted_ = true, gpuDead_ = false;   // the card reads whenever there is one
+    bool gpuDead_ = false;
     bool gpuGenericTried_ = false;              // the start-up model of a clean line was made (once a capture)
     std::vector<std::array<uint8_t, 42>> gpuLine_;
     std::vector<char> gpuHave_;

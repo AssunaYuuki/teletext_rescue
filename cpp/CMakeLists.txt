@@ -37,18 +37,21 @@ set(CORE
   src/decoder.cpp src/ttdata.cpp src/teledata.cpp src/videocrypt.cpp src/antiope.cpp src/telesoft.cpp src/bbcmicro.cpp src/starsight.cpp src/textservices.cpp src/silentradio.cpp src/ssjson.cpp src/rescache.cpp src/colour.cpp src/legacy_bridge.cpp src/services.cpp src/linecolour.cpp
   src/live.cpp src/onyxlive.cpp src/tvtime.cpp src/vbicodes.cpp
   src/flac.cpp src/vbifile.cpp src/vbisplit.cpp src/vbichannels.cpp src/slicer_cpu.cpp src/slicer_gpu.cpp src/fastdata.cpp src/fastmlse.cpp src/mlse.cpp
-  src/speller.cpp src/ui/util.cpp src/ui/json.cpp
+  src/speller.cpp src/ui/util.cpp src/ui/json.cpp src/release_update.cpp
   src/nabts/nabts.cpp src/nabts/nabts_html.cpp src/nabts/teletext.cpp src/nabts/png.cpp src/nabts/saa5050.cpp src/nabts/wavetop.cpp
-  src/nabts/pagebuild.cpp src/nabts/words.cpp src/nabts/pages.cpp src/nabts/project.cpp src/nabts/dvbts.cpp
-  ${LEGACY})
+  src/nabts/pagebuild.cpp src/nabts/words.cpp src/nabts/pages.cpp src/nabts/project.cpp src/nabts/dvbts.cpp)
 
 if(WIN32)
-  add_library(trcore STATIC ${CORE})
+  # Reuse the original engine objects in trcore and the Setup archive.
+  add_library(legacy_objects OBJECT ${LEGACY})
+  target_include_directories(legacy_objects PRIVATE src src/ui src/nabts)
+  add_library(legacy STATIC $<TARGET_OBJECTS:legacy_objects>)
+  add_library(trcore STATIC ${CORE} $<TARGET_OBJECTS:legacy_objects>)
   target_include_directories(trcore PUBLIC src src/ui src/nabts)
   set(LIBS trcore gdiplus comctl32 uxtheme dwmapi gdi32 comdlg32 shell32 ole32 winhttp shlwapi advapi32 uuid winmm strmiids oleaut32)
 
-  add_executable(TeletextRescue WIN32 src/gui_main.cpp src/gui_services.cpp src/gui_finds.cpp src/gui_btfiles.cpp src/gui_nabts.cpp src/gui_teletext.cpp src/gui_lines.cpp src/gui_capture.cpp src/gui_repair.cpp src/gui_split.cpp src/gui_vps.cpp src/gui_bbc.cpp src/capture.cpp src/ui/gui_widgets.cpp src/app.rc)
-  target_link_libraries(TeletextRescue ${LIBS})
+  add_executable(TeletextRescue WIN32 src/gui_main.cpp src/gui_update.cpp src/gui_services.cpp src/gui_finds.cpp src/gui_btfiles.cpp src/gui_nabts.cpp src/gui_teletext.cpp src/gui_lines.cpp src/gui_capture.cpp src/gui_repair.cpp src/gui_split.cpp src/gui_vps.cpp src/gui_bbc.cpp src/capture.cpp src/ui/gui_widgets.cpp src/app.rc)
+  target_link_libraries(TeletextRescue ${LIBS} bcrypt)
   add_executable(trcli src/cli.cpp src/capture.cpp src/app.rc)
   target_link_libraries(trcli ${LIBS})
   if(MINGW)
@@ -91,7 +94,7 @@ else()
   file(WRITE ${GEN} "${OUT}${TABLE}")
   set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${CMAKE_SOURCE_DIR}/src/app.rc ${DEPS})
 
-  add_library(trcore STATIC ${CORE} ${GEN})
+  add_library(trcore STATIC ${CORE} ${LEGACY} ${GEN})
   if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     target_sources(trcore PRIVATE src/linux_live.cpp)
   endif()
@@ -138,6 +141,6 @@ if(NOT WIN32 OR TR_XGUI)
   endif()
   if(APPLE)
     set_target_properties(${XNAME} PROPERTIES MACOSX_BUNDLE TRUE MACOSX_BUNDLE_BUNDLE_NAME "Teletext Rescue"
-      MACOSX_BUNDLE_GUI_IDENTIFIER "io.github.assunayuuki.teletextrescue" MACOSX_BUNDLE_BUNDLE_VERSION "1.7.3" MACOSX_BUNDLE_SHORT_VERSION_STRING "1.7.3")
+      MACOSX_BUNDLE_GUI_IDENTIFIER "io.github.assunayuuki.teletextrescue" MACOSX_BUNDLE_BUNDLE_VERSION "1.7.4" MACOSX_BUNDLE_SHORT_VERSION_STRING "1.7.4")
   endif()
 endif()

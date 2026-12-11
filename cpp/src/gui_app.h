@@ -1,5 +1,6 @@
 // Windows of the program: one per step and one per decoded service.
 #pragma once
+struct ReleaseUpdate;
 #include "ui/gui.h"
 #include "decoder.h"
 #include "services.h"
@@ -81,6 +82,7 @@ bool is_bbc_file(const std::string &path);   // .bbc or .ssd
 void bbc_open_file(HWND owner, const std::string &path);
 // capture card: picture and VBI decoded live, recording (gui_capture.cpp)
 void capture_window(HWND owner, bool start = false, const std::string& testFile = "");
+void release_update_window(HWND owner, const ReleaseUpdate &release, bool installed);
 std::function<void(const std::string &)> &open_recording_hook();   // the main window opens a recording with it
 // a recording the repair window works on: measure, ranges of frames, line shifts, saving (none in live)
 struct RepairSource {

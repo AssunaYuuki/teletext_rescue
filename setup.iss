@@ -2,9 +2,8 @@
 ; Сначала: ninja в cppuild, затем strip TeletextRescue.exe и trcli.exe в dist\Teletext Rescue <версия>\n; Потом:   ISCC.exe setup.iss  -> dist\TeletextRescue-Setup-<версия>.exe
 
 #define AppName "Teletext Rescue"
-#define AppVersion "1.7.3 fix"
-#define AppVersionTag "1.7.3-fix"
-; ISCC /DArch=x86 setup.iss: the 32-bit build (dist\Teletext Rescue 1.7.3 fix x86)
+#define AppVersion "1.7.4"
+; ISCC /DArch=x86 setup.iss: the 32-bit build
 #ifndef Arch
 #define Arch "x64"
 #endif
@@ -19,7 +18,7 @@ AppVersion={#AppVersion}
 AppPublisher={#AppPublisher}
 AppPublisherURL={#AppURL}
 AppSupportURL={#AppURL}
-AppUpdatesURL={#AppURL}
+AppUpdatesURL={#AppURL}/releases
 ; для текущего пользователя, без прав администратора (можно выбрать «для всех»)
 PrivilegesRequired=lowest
 PrivilegesRequiredOverridesAllowed=dialog
@@ -29,9 +28,9 @@ DisableProgramGroupPage=yes
 LicenseFile=LICENSE
 OutputDir=dist
 #if Arch == "x86"
-OutputBaseFilename=TeletextRescue-Setup-v{#AppVersionTag}-x86
+OutputBaseFilename=TeletextRescue-Setup-v{#AppVersion}-x86
 #else
-OutputBaseFilename=TeletextRescue-Setup-v{#AppVersionTag}
+OutputBaseFilename=TeletextRescue-Setup-v{#AppVersion}
 #endif
 SetupIconFile=icon.ico
 UninstallDisplayIcon={app}\{#AppExe}
@@ -60,10 +59,18 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 
 [Files]
 #if Arch == "x86"
-Source: "dist\{#AppName} {#AppVersion} x86\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+#define Stage "dist\" + AppName + " " + AppVersion + " x86"
 #else
-Source: "dist\{#AppName} {#AppVersion}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+#define Stage "dist\" + AppName + " " + AppVersion
 #endif
+Source: "{#Stage}\{#AppExe}"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#Stage}\trcli.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#Stage}\liblegacy.a"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#Stage}\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#Stage}\README.txt"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#Stage}\unifont-LICENSE.txt"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#Stage}\roms\os12.rom"; DestDir: "{app}\roms"; Flags: ignoreversion
+Source: "{#Stage}\roms\basic2.rom"; DestDir: "{app}\roms"; Flags: ignoreversion
 
 [Icons]
 Name: "{group}\{#AppName}"; Filename: "{app}\{#AppExe}"

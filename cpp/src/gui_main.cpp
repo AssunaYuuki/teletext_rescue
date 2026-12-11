@@ -10,11 +10,13 @@
 #include "slicer.h"
 #include "ssjson.h"
 #include "export.h"
+#include "release_update.h"
 #include <shellapi.h>
 #include <windowsx.h>
 #include <winhttp.h>
 #include <atomic>
 #include <cstdio>
+#include <filesystem>
 #include <map>
 #include <mutex>
 #include <set>
@@ -693,14 +695,58 @@ void recording_window(HWND owner, const ResultPtr &r)
 // ================================================================ main window
 namespace {
 enum {
-    M_OPEN_VBI = 1000, M_OPEN_PK = 1010, M_CAPTURE = 1011, M_VIEW_LINES = 1012, M_OPEN_TS = 1013, M_BBC = 1014, M_BBC_OPEN = 1015, M_SPLIT = 1016, M_SPLIT_AUTO = 1017, M_CHANNELS = 1018, M_EXIT = 1001, M_DEVICE, M_UNVERIFIED, M_ABOUT, M_RECENT0 = 1100, M_FORMAT0 = 1200,
+    M_OPEN_VBI = 1000, M_OPEN_PK = 1010, M_CAPTURE = 1011, M_VIEW_LINES = 1012, M_OPEN_TS = 1013, M_BBC = 1014, M_BBC_OPEN = 1015, M_SPLIT = 1016, M_SPLIT_AUTO = 1017, M_CHANNELS = 1018, M_EXIT = 1001, M_DEVICE, M_UNVERIFIED, M_ABOUT, M_UPDATE, M_RECENT0 = 1100, M_FORMAT0 = 1200,
 };
+constexpr UINT kReleaseChecked = WM_APP + 90;
+constexpr UINT_PTR kReleaseStartup = 700;
+
+bool installedBySetup()
+{
+    wchar_t module[32768];
+    const DWORD size = GetModuleFileNameW(nullptr, module, DWORD(std::size(module)));
+    if (size == 0 || size >= std::size(module)) return false;
+    const auto directory = std::filesystem::path(module).parent_path();
+    WIN32_FIND_DATAW item{};
+    HANDLE search = FindFirstFileW((directory / L"unins???.exe").c_str(), &item);
+    if (search == INVALID_HANDLE_VALUE) return false;
+    FindClose(search);
+    return true;
+}
 
 struct App : Window {
     HMENU menu = nullptr, rmenu = nullptr, fmenu = nullptr;
     HWND start = nullptr;
     VbiFormat format = VbiFormat::Unknown;
     bool unverified = false;
+    bool checkingRelease = false, showReleaseStatus = false;
+    bool setupInstall = false;
+
+    void check_updates(bool manual)
+    {
+        if (manual) KillTimer(hwnd, kReleaseStartup);
+        showReleaseStatus |= manual;
+        if (checkingRelease) return;
+        checkingRelease = true;
+        setupInstall = installedBySetup();
+        std::thread([owner = hwnd, installed = setupInstall] {
+            auto result = std::make_unique<ReleaseUpdate>(checkReleaseUpdate(installed));
+            if (PostMessageW(owner, kReleaseChecked, 0, reinterpret_cast<LPARAM>(result.get())))
+                result.release();
+        }).detach();
+    }
+
+    void release_checked(const ReleaseUpdate &update)
+    {
+        checkingRelease = false;
+        const bool manual = std::exchange(showReleaseStatus, false);
+        if (update.status != UpdateStatus::Available) {
+            if (manual) ask(hwnd, "Updates", update.status == UpdateStatus::Current
+                            ? "Teletext Rescue " TR_VERSION " is up to date."
+                            : "Could not check GitHub Releases. Try again when GitHub is reachable.", MB_ICONINFORMATION);
+            return;
+        }
+        release_update_window(hwnd, update, setupInstall);
+    }
 
     void build_menu()
     {
@@ -713,7 +759,7 @@ struct App : Window {
         AppendMenuW(fm, MF_STRING, M_VIEW_LINES, L"View VBI lines (no decoding), set line types by hand\x2026");
         AppendMenuW(fm, MF_STRING, M_SPLIT, L"Split a long recording into parts (channels one after another)\x2026");
         AppendMenuW(fm, MF_STRING, M_SPLIT_AUTO, L"Split a long recording into parts automatically\x2026");
-        AppendMenuW(fm, MF_STRING, M_CHANNELS, L"Cut recordings into channels, glue the same channel and date, decode (all automatic)\x2026");
+        AppendMenuW(fm, MF_STRING, M_CHANNELS, L"Identify and split recordings by channel\x2026");
         AppendMenuW(fm, MF_STRING, M_CAPTURE,L"Capture card (live)\x2026");
         rmenu = CreatePopupMenu();
         AppendMenuW(fm, MF_POPUP, (UINT_PTR)rmenu, L"Recent");
@@ -731,6 +777,7 @@ struct App : Window {
         AppendMenuW(tm, MF_STRING, M_BBC, L"BBC Micro (runs telesoftware programs)\x2026");
         AppendMenuW(menu, MF_POPUP, (UINT_PTR)tm, L"Tools");
         HMENU hm = CreatePopupMenu();
+        AppendMenuW(hm, MF_STRING, M_UPDATE, L"Check for updates\x2026");
         AppendMenuW(hm, MF_STRING, M_ABOUT, L"About Teletext Rescue");
         AppendMenuW(menu, MF_POPUP, (UINT_PTR)hm, L"Help");
         SetMenu(hwnd, menu);
@@ -923,7 +970,20 @@ struct App : Window {
             decode_lines_hook() = [this](const std::string &f, VbiFormat fm, const std::map<int, LineForce> &lf) { open_vbi(f, &lf, fm); };
             build_menu(); show_start();
             DragAcceptFiles(hwnd, TRUE);
+            SetTimer(hwnd, kReleaseStartup, 3000, nullptr);
             return 0;
+        case WM_TIMER:
+            if (w == kReleaseStartup) {
+                KillTimer(hwnd, kReleaseStartup);
+                check_updates(false);
+                return 0;
+            }
+            break;
+        case kReleaseChecked: {
+            std::unique_ptr<ReleaseUpdate> update(reinterpret_cast<ReleaseUpdate *>(l));
+            if (update) release_checked(*update);
+            return 0;
+        }
         case WM_SIZE: if (start) { RECT rc; GetClientRect(hwnd, &rc); MoveWindow(start, 0, 0, rc.right, rc.bottom, TRUE); } return 0;
         case WM_GETMINMAXINFO: { auto *mm = (MINMAXINFO *)l; mm->ptMinTrackSize = {S(hwnd, 900), S(hwnd, 640)}; return 0; }
         case WM_DPICHANGED: { RECT *r = (RECT *)l; SetWindowPos(hwnd, nullptr, r->left, r->top, r->right - r->left, r->bottom - r->top, SWP_NOZORDER); return 0; }
@@ -961,6 +1021,7 @@ struct App : Window {
             case M_DEVICE: pick_device(true); break;
             case M_UNVERIFIED: unverified = !unverified; update_menu(); break;
             case M_EXIT: PostMessageW(hwnd, WM_CLOSE, 0, 0); break;
+            case M_UPDATE: check_updates(true); break;
             case M_ABOUT:
                 ask(hwnd, "About", "Teletext Rescue " TR_VERSION "\n\nRecovers data hidden in the vertical blanking interval of VBI recordings:\n"
                                    "WST teletext (625 and 525 lines, DVB), Japanese teletext (JTES), NABTS / NAPLPS,\n"

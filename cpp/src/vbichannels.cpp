@@ -342,14 +342,12 @@ struct WstQuick {
     double spb = 0;
     std::vector<int> pos;
     int pre[24], pack[336], prefix[24];
-    int maxOff = 0;
     void init(double fs)
     {
         spb = fs / 6937500.0;
         static const uint8_t RUN[3] = {0x55, 0x55, 0x27};
         for (int k = 0; k < 24; k++) { prefix[k] = (RUN[k / 8] >> (k % 8)) & 1; pre[k] = (int)std::lround(k * spb); }
         for (int k = 0; k < 336; k++) pack[k] = (int)std::lround((k + 24) * spb);
-        maxOff = pack[335];
         double sc = fs / 35468950.0;
         int last = (int)std::lround(210 * sc), step = std::max(1, (int)std::lround(2 * sc));
         for (int p = 0; p <= last; p += step) pos.push_back(p);
@@ -358,11 +356,14 @@ struct WstQuick {
     // page address, 8/30
     bool read(const uint8_t *y, int n, uint8_t out[42]) const
     {
+        // The end of a CAPTURE window can cut off part of the clock in a page
+        // header. Its station name and the 8/30 network code arrive earlier.
+        constexpr int minBytes = 38;
         struct C { float c; int p; };
         C best[8];
         int nb = 0;
         for (int p : pos) {
-            if (p + maxOff >= n) break;
+            if (p + pack[minBytes * 8 - 1] >= n) break;
             int s = 0;
             for (int k = 0; k < 24; k++) s += prefix[k] ? y[p + pre[k]] : -(int)y[p + pre[k]];
             float c = s / 24.0f;
@@ -392,10 +393,11 @@ struct WstQuick {
             auto pct = [](const float *v, double q) { double x = q * 11; int a = (int)x; double f = x - a; return a >= 11 ? v[11] : (float)(v[a] + f * (v[a + 1] - v[a])); };
             float thr = (pct(lo, 0.65) + pct(hi, 0.35)) / 2;
             if (thr <= 0) continue;
-            for (int j = 0; j < 42; j++) {
+            int captured = 0;
+            for (; captured < 42 && p + pack[captured * 8 + 7] < n; ++captured) {
                 int v = 0;
-                for (int b = 0; b < 8; b++) v |= (y[p + pack[j * 8 + b]] > thr) << b;
-                out[j] = (uint8_t)v;
+                for (int b = 0; b < 8; b++) v |= (y[p + pack[captured * 8 + b]] > thr) << b;
+                out[captured] = (uint8_t)v;
             }
             int a = ham::fix[out[0]], b = ham::fix[out[1]];
             if (a < 0 || b < 0) continue;
@@ -404,13 +406,17 @@ struct WstQuick {
             if (row == 0) {
                 int badh = 0;
                 for (int k = 2; k < 10; k++) badh += ham::fix[out[k]] < 0;
-                for (int k = 10; k < 42; k++) par += oddPar(out[k]);
-                if (badh > 1 || par < 25) continue;
+                for (int k = 10; k < captured; k++) par += oddPar(out[k]);
+                if (badh > 1 || captured - 10 - par > 7) continue;
             } else {
                 if (row > 25 && !(row == 30 && (a & 7) == 0)) continue;
-                for (int k = 2; k < 42; k++) par += oddPar(out[k]);
-                if (row <= 25 && par < 33) continue;
+                if (row <= 25) {
+                    if (captured != 42) continue;
+                    for (int k = 2; k < 42; k++) par += oddPar(out[k]);
+                    if (par < 33) continue;
+                }
             }
+            std::fill(out + captured, out + 42, 0x20);   // missing status/header characters
             out[0] = ham::enc[a];   // the address as read (mended)
             out[1] = ham::enc[b];
             return true;
@@ -418,6 +424,43 @@ struct WstQuick {
         return false;
     }
 };
+
+// A short probe on a multi-channel tape can land on blank or noisy frames.
+// Score valid WST packets in bursts across the file. With the right frame
+// size, packets keep coming on the same stored rows throughout each burst.
+double channelLayoutScore(const std::string &path, VbiFormat format, const ChanOptions &o)
+{
+    VbiFile file;
+    std::string error;
+    if (!file.open(path, error, format)) return 0;
+    const auto &g = file.geom();
+    WstQuick wst;
+    wst.init(g.lineSamples * g.lineRate);
+    std::vector<uint8_t> frames, samples(g.validSamples);
+    constexpr int burst = 12;
+    const int windows = static_cast<int>(std::clamp<int64_t>(g.frames / burst, 1, 12));
+    double score = 0;
+    for (int window = 0; window < windows; ++window) {
+        if (o.cancel && *o.cancel) return 0;
+        const int64_t first = (g.frames - std::min<int64_t>(g.frames, burst)) * window / std::max(1, windows - 1);
+        const int count = static_cast<int>(file.read(first, burst, frames));
+        std::vector<int> hits(g.linesPerFrame);
+        for (int f = 0; f < count; ++f) {
+            for (int l = 0; l < g.linesPerFrame; ++l) {
+                const uint8_t *line = frames.data() + static_cast<size_t>(f) * g.frameBytes() + static_cast<size_t>(l) * g.lineBytes;
+                if (g.fmt) {
+                    for (int i = 0; i < g.validSamples; ++i) samples[i] = line[2 * i + 1];
+                    line = samples.data();
+                }
+                uint8_t packet[42];
+                if (wst.read(line, g.validSamples, packet) && ham::dec[packet[1]] < 13) hits[l]++;
+            }
+        }
+        for (int n : hits)
+            if (n >= 4) score += n * n / static_cast<double>(count);
+    }
+    return score;
+}
 
 struct Pk { int64_t frame; uint8_t b[42]; };
 
@@ -491,7 +534,7 @@ bool featurePass(const std::string &path, VbiFormat format, SplitFeatures &f, st
                     const uint8_t *z = p;
                     if (u16) { for (int x = 0; x < samples; x++) y8[x] = p[2 * x + 1]; z = y8.data(); }
                     Pk pk;
-                    if (wst.read(z, samples, pk.b)) {
+                    if (wst.read(z, n, pk.b)) {
                         int a = ham::dec[pk.b[0]], b = ham::dec[pk.b[1]];
                         int row = (a >> 3) | (b << 1);
                         pk.frame = fr;
@@ -552,7 +595,30 @@ bool chanScan(const std::string &rec, const ChanOptions &o, std::vector<ChanPart
         po.cancel = o.cancel;
         DecodeResult pr;
         std::string perr;
-        if (decodeFile(rec, po, pr, perr) && pr.geom.format != VbiFormat::Unknown) format = pr.geom.format;
+        if (decodeFile(rec, po, pr, perr)) {
+            format = pr.geom.format;
+            if (formatFromRecordingInfo(pr.captureNotes) == VbiFormat::Unknown) {
+                std::error_code ec;
+                const auto size = std::filesystem::file_size(std::filesystem::u8path(rec), ec);
+                if (!ec && size <= INT64_MAX) {
+                    VbiFormat chosen = format;
+                    const double baseScore = pr.geom.pal ? channelLayoutScore(rec, format, o) : 0.0;
+                    double bestScore = std::max(6.0, baseScore * 1.5);
+                    for (const auto candidate : candidateFormats(static_cast<int64_t>(size))) {
+                        if (candidate == format || !formatGeometry(candidate).pal) continue;
+                        const double score = channelLayoutScore(rec, candidate, o);
+                        if (score > bestScore) {
+                            bestScore = score;
+                            chosen = candidate;
+                        }
+                    }
+                    if (chosen != format) {
+                        say(o, fmt("  WST in several parts of the recording: %s instead of %s", formatKey(chosen), formatKey(format)));
+                        format = chosen;
+                    }
+                }
+            }
+        }
     }
     SplitFeatures f;
     std::vector<uint16_t> cniF;
@@ -1051,11 +1117,35 @@ std::vector<ChanGroup> chanGroups(std::vector<ChanPart> parts)
         double a0 = std::max(x.start / x.fps, y.start / y.fps), a1 = std::min(x.end / x.fps, y.end / y.fps);
         return std::max(0.0, a1 - a0) / std::max(1e-9, (x.end - x.start) / x.fps);
     };
-    auto similar = [](const std::string &x, const std::string &y) {
-        if (x.empty() || y.empty()) return false;
-        std::string a = squeeze(x), b = squeeze(y);
-        return a.find(b) != std::string::npos || b.find(a) != std::string::npos || editDist(a, b) <= 2;
-    };
+    // A short stretch can carry only the first word of the station name.
+    // Require the full name on both sides in this capture, plus the same
+    // station overlapping it in another capture. A shared prefix alone can
+    // belong to two stations (for example, Euro News and Eurosport).
+    const auto identified = parts;
+    for (auto &p : parts) {
+        if (p.confirmed || p.key.rfind("H:", 0) != 0 || p.hdr.size() < 4 || (p.end - p.start) / p.fps > 8.0) continue;
+        const std::string prefix = p.hdr + " ";
+        const ChanPart *before = nullptr, *after = nullptr;
+        for (const auto &q : identified) {
+            if (q.rec != p.rec || q.key == p.key || q.key.rfind("U", 0) == 0) continue;
+            if (q.end <= p.start && (!before || q.end > before->end)) before = &q;
+            if (q.start >= p.end && (!after || q.start < after->start)) after = &q;
+        }
+        if (!before || !after || before->key != after->key || !before->hdr.starts_with(prefix) ||
+            (p.start - before->end) / p.fps > 8.0 || (after->start - p.end) / p.fps > 8.0)
+            continue;
+        const auto other = std::find_if(identified.begin(), identified.end(), [&](const ChanPart &q) {
+            return q.rec != p.rec && q.key == before->key && overlap(p, q) >= 0.9 &&
+                   (p.date.empty() || q.date.empty() || p.date == q.date);
+        });
+        if (other == identified.end()) continue;
+        p.key = before->key;
+        p.channel = before->channel;
+        p.country = before->country;
+        p.hdr = before->hdr;
+        if (p.date.empty()) p.date = other->date;
+        p.why += "; shorter name of " + p.channel + " between its parts, confirmed by " + basename(other->rec);
+    }
     auto sameStretch = [&](bool dateOnly) {
     for (auto &p : parts) {
         if (dateOnly && !p.date.empty()) continue;
@@ -1063,6 +1153,16 @@ std::vector<ChanGroup> chanGroups(std::vector<ChanPart> parts)
         double bo = 0;
         for (auto &q : parts) {
             if (q.rec == p.rec || q.key.empty() || q.key[0] == 'U') continue;
+            if (!p.date.empty() && !q.date.empty() && p.date != q.date) continue;
+            if (p.key != q.key) {
+                if (p.confirmed || dateOnly || !q.confirmed) continue;
+                if (p.key == "U") {
+                    if (sigDist(p.sig, q.sig) >= 1.5) continue;
+                } else {
+                    const std::string header = squeeze(p.hdr);
+                    if (header.empty() || header != squeeze(q.hdr)) continue;
+                }
+            }
             double ov = overlap(p, q);
             if (ov > bo) { bo = ov; best = &q; }
         }
@@ -1071,9 +1171,15 @@ std::vector<ChanGroup> chanGroups(std::vector<ChanPart> parts)
             if (p.date.empty() && !best->date.empty()) { p.date = best->date; p.why += "; date: the same stretch in " + basename(best->rec); }
             continue;
         }
-        if (p.confirmed || dateOnly) continue;
-        bool take = p.key[0] == 'U' ? sigDist(p.sig, best->sig) < 1.5 : p.key[0] == 'H' ? similar(p.hdr, best->hdr) : best->confirmed;
-        if (!take) continue;
+        // Overlap alone cannot choose between competing networks that use the
+        // same header or have similar VBI lines in independently timed files.
+        bool competing = false;
+        for (const auto &q : parts) {
+            if (q.rec == p.rec || !q.confirmed || q.key == best->key || overlap(p, q) < 0.5) continue;
+            if (!p.date.empty() && !q.date.empty() && p.date != q.date) continue;
+            competing |= p.key == "U" ? sigDist(p.sig, q.sig) < 1.5 : squeeze(p.hdr) == squeeze(q.hdr);
+        }
+        if (competing) continue;
         bool wasU = p.key[0] == 'U';
         p.key = best->key;
         p.channel = best->channel;

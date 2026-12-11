@@ -24,6 +24,7 @@ using Charset = std::array<char32_t, 96>;
 extern const std::vector<std::pair<std::string, std::string>> CHARSET_NAMES;   // ключ -> название
 const Charset &charset_table(const std::string &cs, int national);
 std::string wst_service_charset(const std::string &label);
+std::string wst_page_charset(const std::string &charset, int national);
 bool is_arabic(char32_t c);
 int national_of(int ctrl);              // 10-й байт заголовка (C11..C14) -> вариант C12C13C14
 std::string guess_charset(const std::vector<const u8 *> &rows, int national = 1);

@@ -1,10 +1,10 @@
-Teletext Rescue 1.7.3 fix — recovers teletext, programme guides, captions and other data hidden in VBI recordings
+Teletext Rescue 1.7.4 — recovers teletext, programme guides, captions and other data hidden in VBI recordings
 
 Author: AssunaYuuki
 Teletext Rescue — Copyright (c) 2026 AssunaYuuki.
 Licensed under the GNU General Public License v3.0 (see LICENSE).
 
-Start: "Teletext Rescue" in the Start menu (or Teletext Rescue.exe). Windows 10/11, 64-bit.
+Start: "Teletext Rescue" in the Start menu (or Teletext Rescue.exe).
 File > Open .vbi recording...: the recording is examined and decoded; the results are kept in the
 folder <name>_vbi next to the recording (the recording itself is never changed), so it opens again
 at once. The start screen lists what was found; every service opens in its own window;
