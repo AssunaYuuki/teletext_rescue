@@ -170,8 +170,9 @@ static int norpak26Cli(const std::vector<std::string>& args)
 #include <thread>
 
 static constexpr char captureUsage[] =
-    "trcli --capture <out.vbi> [--seconds N] [--device /dev/vbiN|N]\n"
-    "  Record raw VBI and companion .t42 streams (defaults: 60 seconds, /dev/vbi0).\n";
+    "trcli --capture <out.vbi> [--seconds N] [--device /dev/vbiN|N|/dev/dvb/adapterN/demux0:PID]\n"
+    "trcli --capture-list\n"
+    "  Record raw VBI (V4L2 read/MMAP) or DVB teletext PES, and companion .t42 streams (defaults: 60 s, /dev/vbi0).\n";
 
 static int captureCli(const std::vector<std::string>& args)
 {

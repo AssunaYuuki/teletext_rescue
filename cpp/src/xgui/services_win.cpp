@@ -400,7 +400,7 @@ struct CapWin : Win {
                     Rc cr{x0 + c * cellW, y0 + r * cellH, x0 + (c + 1) * cellW, y0 + (r + 1) * cellH};
                     fillr(cr, toCol(cell.bg, (cell.attr & kCcSemiBg) != 0));
                     if (cell.ch != U' ' && cell.ch != 0) {
-                        std::string ch = to_utf8(std::u32string(1, cell.ch));
+                        std::string ch = from_cp(cell.ch);
                         ImU32 fg = toCol(cell.fg, false);
                         text(cr.l + cellW * 0.5f, cr.t + (cellH - fs) * 0.4f, ch, fg, MONO, fs / px(1), CENTER);
                         if (cell.attr & kCcUnderline)

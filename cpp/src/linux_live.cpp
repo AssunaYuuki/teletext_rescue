@@ -3,9 +3,11 @@
 #include <linux/videodev2.h>
 #include <cerrno>
 #include <cmath>
+#include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <system_error>
 #include <fcntl.h>
 #include <poll.h>
 #include <sys/ioctl.h>
