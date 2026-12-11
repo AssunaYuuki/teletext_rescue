@@ -19,7 +19,11 @@ struct Image {
 Bytes png_encode(const Image &im);
 void png_save(const std::string &path, const Image &im);
 
-struct RenderOpts { bool reveal = false, flash_on = true, tv = false, codes = false; int cursor_r = -1, cursor_c = 0; };   // codes: show control codes
+struct RenderOpts {
+    bool reveal = false, flash_on = true, tv = false, codes = false;
+    int cursor_r = -1, cursor_c = 0;
+    const L25Packets *l25 = nullptr;
+};   // codes: show control codes
 // 480 × 500 (клетка 12 × 20)
 Image render_teletext(const Rows &rows, const Charset &t, const Charset *t2, const Over *over, const RenderOpts &o,
                       bool *has_flash = nullptr, bool *has_box = nullptr);

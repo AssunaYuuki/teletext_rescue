@@ -16,7 +16,7 @@ struct Project {
     // the set a row of the page starts in and the one ESC switches to: a page that starts its rows in the second set
     // (swapped) has them the other way round
     const Charset &table(const Page *pg = nullptr) const;
-    const Charset &table(const Page *pg, const Version *v) const;
+    const Charset &table(const Page *pg, const Version *v) const;   // the version's own national option when it has one
     const Charset *table2() const;
     const Charset *table2(const Page *pg) const;
     bool swapped(const Page *pg) const;
@@ -30,6 +30,11 @@ struct Project {
 
     Over fitted(const Rows &rows, const std::map<std::string, std::string> *over, const Charset &t) const;
     const std::map<std::string, std::string> *overlay(const Page &pg, const Version *s) const;
+    const L25Packets *l25(const Page &pg, const Version *s) const;
+    int page_level_code(const Page &pg, const Version *s = nullptr) const;
+    std::string page_level(const Page &pg, const Version *s = nullptr) const;
+    int detected_level_code() const;
+    std::string detected_level() const;
     std::string row_text(const Row &b, const std::map<std::string, std::string> *over, int r, const Charset &t) const;
     std::string page_title(const Page &pg, const std::string &pid = "") const;     // раздел: середина заголовка (без номера, даты, часов)
     std::string header_middle(const Page &pg, const std::string &pid = "") const;

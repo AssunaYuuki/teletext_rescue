@@ -101,14 +101,108 @@ Image Image::scaled(int W, int H) const {
 // ---------------------------------------------------------------- страница телетекста -> картинка
 static const uint32_t COL[8] = {0x000000, 0xFF0000, 0x00FF00, 0xFFFF00, 0x0000FF, 0xFF00FF, 0x00FFFF, 0xFFFFFF};
 
+// G3 Smooth Mosaic & Line Drawing renderer (ETSI EN 300 706 §15.7.2, 0x20..0x7F)
+static void draw_g3(Image &im, int x, int y, int w, int h, int ch, uint32_t fg) {
+    // 0x40..0x5F: box drawing / line graphics
+    if (ch >= 0x40 && ch <= 0x5F) {
+        int mx = x + w / 2, my = y + h / 2;
+        int lw = std::max(2, w / 6), lh = std::max(2, h / 10);
+        auto hline = [&](int x0, int x1, int yy) { im.fill(x0, yy - lh / 2, x1 - x0, lh, fg); };
+        auto vline = [&](int xx, int y0, int y1) { im.fill(xx - lw / 2, y0, lw, y1 - y0, fg); };
+        switch (ch) {
+            case 0x40: hline(x, x + w, y + lh / 2); break;
+            case 0x41: hline(x, x + w, y + h / 3); break;
+            case 0x42: hline(x, x + w, y + 2 * h / 3); break;
+            case 0x43: hline(x, x + w, y + h - lh / 2); break;
+            case 0x44: vline(x + lw / 2, y, y + h); break;
+            case 0x45: vline(x + w / 3, y, y + h); break;
+            case 0x46: vline(x + 2 * w / 3, y, y + h); break;
+            case 0x47: vline(x + w - lw / 2, y, y + h); break;
+            case 0x48: hline(x, x + w, my); break;
+            case 0x49: vline(mx, y, y + h); break;
+            case 0x4A: hline(mx, x + w, my); vline(mx, my, y + h); break;
+            case 0x4B: hline(x, mx + lw / 2, my); vline(mx, my, y + h); break;
+            case 0x4C: hline(mx, x + w, my); vline(mx, y, my + lh / 2); break;
+            case 0x4D: hline(x, mx + lw / 2, my); vline(mx, y, my + lh / 2); break;
+            case 0x4E: hline(mx, x + w, my); vline(mx, y, y + h); break;
+            case 0x4F: hline(x, mx + lw / 2, my); vline(mx, y, y + h); break;
+            case 0x50: hline(x, x + w, my); vline(mx, my, y + h); break;
+            case 0x51: hline(x, x + w, my); vline(mx, y, my + lh / 2); break;
+            case 0x52: hline(x, x + w, my); vline(mx, y, y + h); break;
+            case 0x53: im.fill(x, y, w, h, fg); break;
+            default:   im.fill(x + w / 4, y + h / 4, w / 2, h / 2, fg); break;
+        }
+        return;
+    }
+    // 0x20..0x3F and 0x60..0x7F: smoothed mosaics (diagonal / triangular shapes per EN 300 706 Table 48)
+    for (int yy = 0; yy < h; yy++) {
+        double v = (yy + 0.5) / h;   // 0..1 top to bottom
+        for (int xx = 0; xx < w; xx++) {
+            double u = (xx + 0.5) / w;   // 0..1 left to right
+            bool on = false;
+            switch (ch) {
+                case 0x20: on = false; break;
+                case 0x21: on = (v >= 0.5 && u >= 0.5 && (v - 0.5) >= (1.0 - u)); break;
+                case 0x22: on = (v >= 0.5 && (v - 0.5) >= 0.5 * (1.0 - u)); break;
+                case 0x23: on = (v >= 0.5 && (v - 0.5) <= 0.5 * u); break;
+                case 0x24: on = (u >= 0.5 && v >= (1.0 - 2.0 * (u - 0.5))); break;
+                case 0x25: on = (u >= 0.5 || v >= 1.0 - u); break;
+                case 0x26: on = (v >= 1.0 - u); break;
+                case 0x27: on = (v >= 0.5 * (1.0 - u)); break;
+                case 0x28: on = (v >= 0.5 && u <= 0.5 && (v - 0.5) >= u); break;
+                case 0x29: on = (v >= 0.5 && (v - 0.5) >= 0.5 * u); break;
+                case 0x2A: on = (u <= 0.5 && v >= 2.0 * u); break;
+                case 0x2B: on = (v >= u); break;
+                case 0x2C: on = (v >= 0.5 * u); break;
+                case 0x2D: on = (v >= 0.5); break;
+                case 0x2E: on = (u >= 0.5); break;
+                case 0x2F: on = (u <= 0.5); break;
+                case 0x30: on = (v <= 0.5 && u <= 0.5 && v <= 0.5 - u); break;
+                case 0x31: on = (v <= 0.5 && v <= 0.5 * (1.0 - u)); break;
+                case 0x32: on = (u <= 0.5 && v <= 1.0 - 2.0 * u); break;
+                case 0x33: on = (v <= 1.0 - u); break;
+                case 0x34: on = (v <= 0.5 + 0.5 * (1.0 - u)); break;
+                case 0x35: on = (v <= 0.5 && u >= 0.5 && v <= u - 0.5); break;
+                case 0x36: on = (v <= 0.5 && v <= 0.5 * u); break;
+                case 0x37: on = (u >= 0.5 && v <= 2.0 * (u - 0.5)); break;
+                case 0x38: on = (v <= u); break;
+                case 0x39: on = (v <= 0.5 + 0.5 * u); break;
+                case 0x3A: on = (v <= 0.5); break;
+                case 0x3B: on = (v >= 0.5 && u >= 0.5); break;
+                case 0x3C: on = (v >= 0.5 && u <= 0.5); break;
+                case 0x3D: on = (v <= 0.5 && u <= 0.5); break;
+                case 0x3E: on = (v <= 0.5 && u >= 0.5); break;
+                case 0x3F: on = true; break;
+                default:   on = (ch >= 0x60) ? ((ch & 1) ? (v >= u) : (v >= 1.0 - u)) : false; break;
+            }
+            if (on) im.set(x + xx, y + yy, fg);
+        }
+    }
+}
+
 Image render_teletext(const Rows &rows, const Charset &t, const Charset *t2, const Over *over, const RenderOpts &o,
                       bool *has_flash, bool *has_box) {
     const int CW = 12, CH = 20;
-    Image im(40 * CW, 25 * CH, o.tv ? 0x3C3C3C : 0);
-    auto cs = level1_cells(rows, t, t2, over, has_flash, has_box);
+    L25Palette pal;
+    auto cs = level25_cells(rows, t, t2, over, o.l25, &pal, has_flash, has_box);
+    int leftC = (pal.active && !o.tv) ? pal.left_cols : 0;
+    int rightC = (pal.active && !o.tv) ? pal.right_cols : 0;
+    int totalC = leftC + 40 + rightC;
+    uint32_t bg0 = o.tv ? 0x3C3C3C : (pal.active ? pal.clut[pal.screen_col & 31] : 0);
+    Image im(totalC * CW, 25 * CH, bg0);
+    // Map logical column (0..39 main, 40..40+rightC-1 right panel, 56-leftC..55 left panel) to visual X column
+    auto vis_col = [&](int c) -> int {
+        if (c < 40) return leftC + c;
+        if (rightC > 0 && c >= 40 && c < 40 + rightC) return leftC + c;
+        if (leftC > 0 && c >= 56 - leftC && c < 56) return c - (56 - leftC);
+        return -1;
+    };
     // Непринятые строки остаются без ячеек и рисовались чёрным — на цветной странице это чёрные полосы.
-    // Заливаем их фоном ближайшей принятой строки, чтобы страница выглядела целой.
-    {
+    // Заливаем их фоном ближайшей принятой строки (или Full Row Colour в Level 2.5), чтобы страница выглядела целой.
+    if (pal.active && !o.tv) {
+        for (int r = 0; r < 25; r++)
+            if (!rows.count(r)) im.fill(0, r * CH, totalC * CW, CH, pal.clut[pal.row_col[r] & 31]);
+    } else if (!o.tv) {
         // фон страницы — самый частый цвет фона на принятых строках
         int page_bg = 0, best = -1;
         {
@@ -118,21 +212,49 @@ Image render_teletext(const Rows &rows, const Charset &t, const Charset *t2, con
         }
         if (page_bg > 0)
             for (int r = 0; r < 25; r++)
-                if (!rows.count(r)) im.fill(0, r * CH, 40 * CW, CH, COL[page_bg]);
+                if (!rows.count(r)) im.fill(0, r * CH, totalC * CW, CH, pal.clut[page_bg & 31]);
     }
     for (auto &cell : cs) {
-        int x = cell.c * CW, y = cell.r * CH;
+        int vc = vis_col(cell.c);
+        if (vc < 0) continue;
+        int x = vc * CW, y = cell.r * CH;
         if (o.tv && !cell.box) continue;
         int w = cell.w * CW, h = cell.h * CH;
-        im.fill(x, y, std::max(w, CW), std::max(h, cell.bh * CH), COL[cell.bg]);
+        uint32_t c_fg = pal.clut[cell.fg & 31];
+        uint32_t c_bg = pal.clut[cell.bg & 31];
+        im.fill(x, y, std::max(w, CW), std::max(h, cell.bh * CH), c_bg);
         if ((cell.conceal && !o.reveal) || (cell.flash && !o.flash_on)) continue;
-        if (cell.mosaic) {
+        if (cell.drcs >= 0 && o.l25) {
+            auto dit = o.l25->drcs.find(cell.drcs);
+            if (dit != o.l25->drcs.end()) {
+                const L25DrcsChar &dc = dit->second;
+                bool is_norm = (cell.drcs & 64) != 0;
+                for (int yy = 0; yy < h; yy++) {
+                    int sy = yy * 10 / h;
+                    for (int xx = 0; xx < w; xx++) {
+                        int sx = xx * 12 / w;
+                        uint8_t pv = dc.px[sy * 12 + sx];
+                        if (dc.mode == 0) {
+                            if (pv) im.set(x + xx, y + yy, c_fg);
+                        } else if (dc.mode == 1 || dc.mode == 3) {
+                            int ci = is_norm ? pal.dclut4_n[pv & 3] : pal.dclut4_g[pv & 3];
+                            im.set(x + xx, y + yy, pal.clut[ci & 31]);
+                        } else if (dc.mode == 2) {
+                            int ci = is_norm ? pal.dclut16_n[pv & 15] : pal.dclut16_g[pv & 15];
+                            im.set(x + xx, y + yy, pal.clut[ci & 31]);
+                        }
+                    }
+                }
+            }
+        } else if (cell.g3) {
+            draw_g3(im, x, y, w, h, cell.g3, c_fg);
+        } else if (cell.mosaic) {
             int ch = cell.mosaic; int bits[6] = {ch & 1, ch & 2, ch & 4, ch & 8, ch & 16, ch & 64};
             double cw = w / 2.0, chh = h / 3.0; int g = cell.sep ? 1 : 0;
             for (int i = 0; i < 6; i++) if (bits[i]) {
                 double cx = x + (i % 2) * cw, cy = y + (i / 2) * chh;
                 int x0 = (int)cx + g, y0 = (int)cy + g, x1 = (int)(cx + cw) - 1 - g, y1 = (int)(cy + chh) - 1 - g;
-                im.fill(x0, y0, x1 - x0 + 1, y1 - y0 + 1, COL[cell.fg]);
+                im.fill(x0, y0, x1 - x0 + 1, y1 - y0 + 1, c_fg);
             }
         } else if (!cell.text.empty() && cell.text != " ") {
             std::u32string u = to_u32(cell.text);
@@ -141,13 +263,16 @@ Image render_teletext(const Rows &rows, const Charset &t, const Charset *t2, con
             if (g) {
                 for (int yy = 0; yy < h; yy++) {
                     int sy = yy * 20 / h;
-                    for (int xx = 0; xx < w; xx++) if ((*g)[sy][xx * 12 / w]) im.set(x + xx, y + yy, COL[cell.fg]);
+                    for (int xx = 0; xx < w; xx++) if ((*g)[sy][xx * 12 / w]) im.set(x + xx, y + yy, c_fg);
                 }
             } else {
                 // нет в знакогенераторе — рамка-заглушка
-                im.fill(x + 3, y + 4, w - 6, 1, COL[cell.fg]); im.fill(x + 3, y + h - 5, w - 6, 1, COL[cell.fg]);
-                im.fill(x + 3, y + 4, 1, h - 8, COL[cell.fg]); im.fill(x + w - 4, y + 4, 1, h - 8, COL[cell.fg]);
+                im.fill(x + 3, y + 4, w - 6, 1, c_fg); im.fill(x + 3, y + h - 5, w - 6, 1, c_fg);
+                im.fill(x + 3, y + 4, 1, h - 8, c_fg); im.fill(x + w - 4, y + 4, 1, h - 8, c_fg);
             }
+            if (cell.underline) im.fill(x, y + h - 2, w, 2, c_fg);
+        } else if (cell.underline) {
+            im.fill(x, y + h - 2, w, 2, c_fg);
         }
     }
     if (o.codes) {

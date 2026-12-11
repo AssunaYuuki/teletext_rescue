@@ -617,6 +617,85 @@ static double wst_cri_share(const Rec &R, int row, const std::vector<int> &uu, d
     return (double)ok / uu.size();
 }
 
+// Strict WST PAL packet check (CRI + framing code 0x27 + exact Hamming 8/4 address + odd parity text).
+// Used for lines that barely change from frame to frame (e.g. a channel carrying only a time-filling
+// header P1FF like MCM 1996), where static > 0.9 made classify() call them VITS: a multiburst or VITS
+// never passes Hamming 8/4 + 32-byte odd parity.
+static int ham84_exact(uint8_t b) {
+    int p1 = b & 1, d1 = (b >> 1) & 1, p2 = (b >> 2) & 1, d2 = (b >> 3) & 1;
+    int p3 = (b >> 4) & 1, d3 = (b >> 5) & 1, p4 = (b >> 6) & 1, d4 = (b >> 7) & 1;
+    if ((p1 ^ d1 ^ d3 ^ d4) != 1 || (d1 ^ p2 ^ d2 ^ d4) != 1 ||
+        (d1 ^ d2 ^ p3 ^ d3) != 1 || (p1 ^ d1 ^ p2 ^ d2 ^ p3 ^ d3 ^ p4 ^ d4) != 1) return -1;
+    return d1 | (d2 << 1) | (d3 << 2) | (d4 << 3);
+}
+
+static double wst_pal_packet_share(const Rec &R, int row, const std::vector<int> &uu) {
+    if (uu.empty()) return 0;
+    double spb = R.fs / 6.9375e6;
+    if (R.ns < (int)(spb * 360)) return 0;
+    static const int pat[24] = {1,0,1,0,1,0,1,0, 1,0,1,0,1,0,1,0, 1,1,1,0,0,1,0,0};
+    int hi = std::min(R.ns - (int)(spb * 360), (int)(500 * R.fs / 35468950.0));
+    if (hi <= 0) return 0;
+    int ok = 0;
+    for (int u : uu) {
+        auto y = R.line(u, row);
+        std::vector<double> s(y.begin() + std::min(R.ns, (int)(R.ns * 0.05)), y.begin() + std::min(R.ns, (int)(R.ns * 0.95)));
+        if (s.size() < 64) continue;
+        double lo = percentile(s, 10), hi_v = percentile(s, 90);
+        if (hi_v - lo < 25) continue;
+        double mid = 0.5 * (lo + hi_v);
+        double best = -1e18, best_pos = 0;
+        for (double p = 0; p < hi; p += 0.5) {
+            double c = 0;
+            for (int k = 0; k < 24; k++) {
+                int idx = (int)llround(p + k * spb);
+                double v = (y[idx] - mid) / (0.5 * (hi_v - lo));
+                if (v > 1.5) v = 1.5; else if (v < -1.5) v = -1.5;
+                c += pat[k] ? v : -v;
+            }
+            if (c > best) { best = c; best_pos = p; }
+        }
+        if (best < 12.0) continue;
+        double pos = best_pos + 24.0 * spb;
+        uint8_t pkt[42];
+        int prev = 0;
+        bool in_range = true;
+        for (int bi = 0; bi < 42; bi++) {
+            uint8_t val = 0;
+            for (int bit = 0; bit < 8; bit++) {
+                int idx = (int)llround(pos);
+                if (idx < 0 || idx >= R.ns) { in_range = false; break; }
+                int b = y[idx] > mid ? 1 : 0;
+                if (b != prev && idx >= 2 && idx < R.ns - 2) {
+                    int s0 = std::max(0, (int)floor(pos - spb));
+                    for (int z = idx - 1; z >= s0; z--) {
+                        if ((y[z] > mid) != (y[z + 1] > mid)) {
+                            double err = (z + 0.5) - (pos - 0.5 * spb);
+                            if (fabs(err) < 1.5) pos += 0.25 * err;
+                            break;
+                        }
+                    }
+                }
+                prev = b;
+                val |= (uint8_t)(b << bit);
+                pos += spb;
+            }
+            if (!in_range) break;
+            pkt[bi] = val;
+        }
+        if (!in_range) continue;
+        int a0 = ham84_exact(pkt[0]), a1 = ham84_exact(pkt[1]);
+        if (a0 < 0 || a1 < 0) continue;
+        int prow = (a0 >> 3) | (a1 << 1);
+        if (prow > 25) continue;
+        if (prow == 0 && (ham84_exact(pkt[2]) < 0 || ham84_exact(pkt[3]) < 0)) continue;
+        int t0 = prow == 0 ? 10 : 2, badp = 0;
+        for (int i = t0; i < 42; i++) if (!odd_parity(pkt[i])) badp++;
+        if (badp <= 2) ok++;
+    }
+    return (double)ok / uu.size();
+}
+
 static void confirm(const Rec &R, Json &res, Progress &pr) {
     for (auto &L : res["lines"].a) {
         std::string k = L["kind"].str();
@@ -637,6 +716,22 @@ static void confirm(const Rec &R, Json &res, Progress &pr) {
             for (size_t i = 0; i < uu.size() && u60.size() < 60; i += std::max<size_t>(1, uu.size() / 60)) u60.push_back(uu[i]);
             double sh = wst_cri_share(R, row, u60);
             if (sh >= 0.25) { k = "WST PAL teletext"; L["kind"] = k; L["rate"] = k; L["signal"] = round(sh * 1000) / 1000; }
+        }
+        // Static WST PAL teletext (e.g. a channel sending only a time-filling header P1FF like MCM 1996):
+        // static > 0.9 made classify() call it VITS and wst_cri_share() skips unchanged frames.
+        // Verify with strict Hamming 8/4 + odd-parity packet decoding so VITS/multiburst can never match.
+        if (!R.ntsc() && L.get_num("signal") >= 0.05 &&
+            ((k != "WST PAL teletext" && (k.rfind("test signal (VITS)", 0) == 0 || k.rfind("picture", 0) == 0 || k.rfind("unknown", 0) == 0)) ||
+             (k == "WST PAL teletext" && L.get_num("static") >= 0.5 && L.get_num("signal") < 0.4))) {
+            std::vector<int> u40;
+            for (size_t i = 0; i < uu.size() && u40.size() < 40; i += std::max<size_t>(1, uu.size() / 40)) u40.push_back(uu[i]);
+            double sh = wst_pal_packet_share(R, row, u40);
+            if (sh >= 0.15) {
+                k = "WST PAL teletext";
+                L["kind"] = k;
+                L["rate"] = k;
+                L["signal"] = std::max(L["signal"].num(0), round(sh * 1000) / 1000);
+            }
         }
         // Nagravision (Syster): данные доступа в строках гашения PAL (NRZ 284 fH, синхро 55 D0 18 6C)
         if (!R.ntsc() && k != "WST PAL teletext" && k != "empty" && k != "VPS" && L.get_num("signal") > 0.3) {

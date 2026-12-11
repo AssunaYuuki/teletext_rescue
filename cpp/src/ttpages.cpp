@@ -76,6 +76,7 @@ bool ttBuild(const Bytes& stream, bool is525, const std::string& dir0, const std
         for (auto& kv : pages) out.subpages += (int)kv.second.versions.size();
         out.service = P.service_line();
         out.system = is525 ? "525-line WST" : "625-line WST (DVB)";
+        out.level = P.detected_level();
         return true;
     } catch (std::exception& e) {
         err = e.what();

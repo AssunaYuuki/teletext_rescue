@@ -409,6 +409,8 @@ static bool runLegacy(DecodeResult& res, const DecodeOptions& opt, const std::st
         if (r.kind == "teletext_project") {
             res.teletext.project = r.path;
             res.teletext.system = "625-line WST";
+            Project P;
+            if (P.open(r.path)) res.teletext.level = P.detected_level();
         }
     }
     note("results folder: " + L.dir);
@@ -2378,7 +2380,8 @@ std::vector<std::string> headline(const DecodeResult& r)
             if (l.find("teletext (EN 300 472)") != std::string::npos && tt.empty()) tt = l.substr(l.find("PID"), l.find(')') - l.find("PID") + 1);
         }
         if (!prog.empty()) h.push_back(prog.substr(0, prog.find(';')));
-        h.push_back(r.teletext.pages ? "Teletext: yes" + (tt.empty() ? std::string() : ", " + tt) + ", " + std::to_string(r.teletext.pages) + " pages"
+        h.push_back(r.teletext.pages ? "Teletext: yes" + (tt.empty() ? std::string() : ", " + tt) +
+                    (r.teletext.level.empty() ? std::string() : ", " + r.teletext.level) + ", " + std::to_string(r.teletext.pages) + " pages"
                                      : std::string("Teletext: none in this stream"));
         // the subtitles drawn as pictures (index.txt, a line a picture)
         int subs = 0;
@@ -2435,6 +2438,7 @@ std::vector<std::string> headline(const DecodeResult& r)
         h.push_back("WST data broadcast (files, no teletext pages)" + (tt.empty() ? std::string() : ", lines " + tt));
     else if (!tt.empty() || !r.teletext.project.empty())
         h.push_back("Teletext: yes" + (tt.empty() ? std::string() : ", lines " + tt) +
+                    (r.teletext.level.empty() ? std::string() : ", " + r.teletext.level) +
                     (r.teletext.pages ? ", " + std::to_string(r.teletext.pages) + " pages" : ""));
     else
         h.push_back("Teletext: none");

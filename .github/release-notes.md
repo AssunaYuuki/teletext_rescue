@@ -1,13 +1,14 @@
-**Windows 10/11:** `TeletextRescue-Setup-v1.7.5.exe` (64-bit) or `TeletextRescue-Setup-v1.7.5-x86.exe` (32-bit). Portable builds are available in `TeletextRescue-windows-x64.zip` and `TeletextRescue-windows-x86.zip`.
+**Windows 10/11:** `TeletextRescue-Setup-v1.7.6.exe` (64-bit) or `TeletextRescue-Setup-v1.7.6-x86.exe` (32-bit). Portable builds are available in `TeletextRescue-windows-x64.zip` and `TeletextRescue-windows-x86.zip`.
 **Linux** (x86_64, ARM64, x86) and **macOS** (Apple Silicon and Intel in one app): the program with windows (`TeletextRescue`, `Teletext Rescue.app`) and `trcli`. On macOS the first time: right click → Open, or `xattr -dr com.apple.quarantine "Teletext Rescue.app" trcli`.
 
-### What is new in 1.7.5
+### What is new in 1.7.6
 
-- **European WST data services (Live and VBI recordings)**:
-  - **VBI Web-Push (Page 3DA)**: decodes broadcast websites (HTML, JPEG, GIF, MIDI, TXT) and Win32 `SYSTEMTIME` clock sync (`3DA/0078`), including partially received files (leading fragments before the first header, truncated trailing files, and header-only entries).
-  - **Inline Web Audio MIDI playback**: opening an extracted HTML website page plays referenced `.mid` soundtracks directly in the browser via an embedded polyphonic Web Audio synthesizer instead of downloading `.mid` files.
-  - **RAI 1 / RAI 3 Televideo**: decodes RAI Telesoftware pages `880–899` (XOR `0xAA`, `TESSARC` and ARJ archives), legacy pages `800–809`, ITALCOM page `878` (CRC-16/XMODEM), `X/31` mag 3 **CED BORSA MILANO**, `X/31` mag 1 **skydata**, and `1/30` test packets.
-  - **EuroNews / BBC World / Teletext Unlimited**: extracts active Reuters Forex `X/31` mag 8 packets, BBC Intelfax test packets, and Teletext Unlimited `X/31` mag 3 binary datacasts.
-- **Pure 8-bit WST data broadcasts**: recordings carrying 8-bit binary WST data without odd parity are decoded with unconstrained MLSE (with an extra trailing byte so end-of-line pulses on PAL lines 21/334 do not corrupt byte 39), without forcing odd parity or creating fake teletext pages. In Live capture (GPU and CPU), 8-bit WST data lines lock cleanly as `WST teletext` and feed the Live file extractor.
-- **Channel splitting & auto-merging**: recognizes Page `3DA` Web-Push broadcasts with exact `SYSTEMTIME` dates, matches undated VITC segments, and merges same-channel/date captures into an `Объединено` subfolder.
-- **Windows Live / Found files Folder button**: normalizes Windows path separators so clicking **Folder** opens the actual extracted files directory with the file selected instead of the Desktop.
+- **Teletext Level 2.5 support (ETSI EN 300 706 / TR 100 287)**:
+  - Full decoding and rendering of Level 2.5 pages in the Teletext viewer, PNG export, `.t42` round-trip export, and interactive HTML export: 32-colour CLUT (`X/28/0`, `X/28/4`, `M/29/0`, `M/29/4`), early pre-standard `X/28/2` CLUT fallback (EuroNews 1996 `P389`), Full Screen / Full Row colour, Black Background Substitution, Colour Remap Table 4, G3 smooth mosaics & line drawing, DRCS (`12×10` 1/2-bit and `6×5` 2/4-bit glyphs with DCLUT4/16), Active / Adaptive / Passive objects (Local, POP, GPOP via MOT `xFE` and `X/27/4–5`), and Side Panels (up to 16 extra columns, 672×500).
+  - Single-page Level 2.5 `.t42` files (40+ packets per page) open directly without being rejected by header-density heuristics.
+- **Teletext Level detection in VBI recordings and Live capture**:
+  - Automatically detects and displays the Teletext Level (**Level 1**, **Level 1.5**, **Level 2.5**, **Level 3.5**) in the VBI recording summary, Teletext viewer title/status/page bar, and Live capture status & page bars.
+- **In-app self-updater for Windows portable `.zip` builds**:
+  - Users running unpacked `TeletextRescue-windows-x64.zip` or `TeletextRescue-windows-x86.zip` builds now get the same in-app updater as Setup installs: downloads the matching `.zip` with progress bar, verifies SHA-256 and per-file CRC-32, unpacks and replaces files in place with automatic rollback protection, cleans up the old executable, and restarts directly into the new version.
+- **Static WST teletext header recovery on VBI recordings (e.g. MCM 1996)**:
+  - Lines carrying static WST teletext headers (which previously scored as static VITS test lines or fell below packet share thresholds) are verified by strict CRI + framing code `0x27` + exact Hamming 8/4 + odd parity and decoded cleanly as WST PAL teletext.

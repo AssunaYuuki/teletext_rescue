@@ -22,4 +22,8 @@ ReleaseUpdate checkReleaseUpdate(bool windowsInstaller = false);
 #ifdef _WIN32
 bool saveReleaseInstaller(const ReleaseUpdate &release, std::wstring &path,
                           const std::function<bool(size_t)> &progress = {});
+bool saveReleasePackage(const ReleaseUpdate &release, bool installer, std::wstring &path,
+                        const std::function<bool(size_t)> &progress = {});
+bool applyPortableUpdate(const std::wstring &zipPath, std::string &error);
+void cleanupOldExecutable();
 #endif

@@ -1190,7 +1190,10 @@ struct CaptureWin : Window {
             size_t nsub = snap.pages.count(page) ? snap.pages[page].size() : 0;
             if (snap.pages.count(page) && snap.pages[page].count(kLiveReceiving) && nsub > 1) nsub--;
             std::string sp = pg->counter ? fmt("  subpage %02d/%02d", pg->counter, pg->of) : pg->sub ? fmt("  subpage %04X", pg->sub) : std::string("  subpage");
-            pinfo = (page > kLiveUnnumbered ? fmt("page #%d (number not captured)", page - kLiveUnnumbered) : fmt("page %03X", page)) + (nsub > 1 ? sp + fmt("  (%zu)", nsub) : std::string()) + (shownKey == kLiveReceiving ? "  receiving" : "") +
+            pinfo = (page > kLiveUnnumbered ? fmt("page #%d (number not captured)", page - kLiveUnnumbered) : fmt("page %03X", page)) +
+                    (nsub > 1 ? sp + fmt("  (%zu)", nsub) : std::string()) +
+                    (pg->level > 10 ? std::string("  \xC2\xB7  ") + teletext_level_name(pg->level) : std::string()) +
+                    (shownKey == kLiveReceiving ? "  receiving" : "") +
                     fmt("  \xC2\xB7  %.0f s ago", std::max(0.0, (snap.frames - pg->frame) / (g.pal ? 25.0 : 29.97)));
         } else pinfo = cap.running() ? fmt("waiting for page %03X\xE2\x80\xA6", page) : "";
         text_out(dc, rPage.left, rPage.bottom + S(hwnd, 6), pinfo, MUTED, f);
@@ -1245,6 +1248,8 @@ struct CaptureWin : Window {
         if (!on_air().empty()) s += "   \xC2\xB7   on air " + on_air();
         s += fmt("   \xC2\xB7   %lld frames", (long long)snap.frames);
         s += fmt("   \xC2\xB7   teletext %.0f packets/s", snap.packetsPerSecond);
+        if (snap.packets > 0 || snap.packetsPerSecond > 0)
+            s += std::string("   \xC2\xB7   ") + teletext_level_name(snap.teletextLevel);
         // who reads the teletext lines: the graphics card once its channel model is learnt (seconds after the first
         // teletext lines), the processor before that or without a card
         if (snap.packetsPerSecond > 0 || dec.gpuActive())

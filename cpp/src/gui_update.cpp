@@ -26,14 +26,14 @@ struct ReleaseWin : Window {
     std::shared_ptr<SetupDownload> download;
     HWND notes = nullptr, install = nullptr, later = nullptr;
     ULONGLONG opened = 0;
-    bool portable = false, ready = false;
+    bool portable = false, ready = false, installing = false;
 
     void start_download()
     {
         download = std::make_shared<SetupDownload>();
-        std::thread([state = download, update = release] {
+        std::thread([state = download, update = release, installer = !portable] {
             std::wstring path;
-            if (saveReleaseInstaller(update, path, [state](size_t bytes) {
+            if (saveReleasePackage(update, installer, path, [state](size_t bytes) {
                 state->bytes = bytes;
                 return !state->cancelled;
             })) state->path = std::move(path);
@@ -43,6 +43,7 @@ struct ReleaseWin : Window {
 
     void launch()
     {
+        if (installing) return;
         if (!download || (download->done && download->path.empty())) {
             const auto &url = portable && !release.assetUrl.empty() ? release.assetUrl : release.page;
             if (reinterpret_cast<INT_PTR>(ShellExecuteW(hwnd, L"open", W(url).c_str(), nullptr, nullptr, SW_SHOWNORMAL)) <= 32) {
@@ -51,6 +52,29 @@ struct ReleaseWin : Window {
             }
         } else {
             if (!ready) return;
+            if (portable) {
+                installing = true;
+                EnableWindow(install, FALSE);
+                EnableWindow(later, FALSE);
+                InvalidateRect(hwnd, nullptr, FALSE);
+                UpdateWindow(hwnd);
+                HCURSOR prevCursor = SetCursor(LoadCursorW(nullptr, IDC_WAIT));
+                std::string error;
+                const bool ok = applyPortableUpdate(download->path, error);
+                SetCursor(prevCursor);
+                if (!ok) {
+                    installing = false;
+                    EnableWindow(install, TRUE);
+                    EnableWindow(later, TRUE);
+                    InvalidateRect(hwnd, nullptr, FALSE);
+                    ask(hwnd, "Updates", error.empty() ? "Could not apply the portable update." : error, MB_ICONERROR);
+                    return;
+                }
+                HWND ownerWnd = GetWindow(hwnd, GW_OWNER);
+                DestroyWindow(hwnd);
+                if (ownerWnd) PostMessageW(ownerWnd, WM_CLOSE, 0, 0);
+                return;
+            }
             SHELLEXECUTEINFOW info{};
             info.cbSize = sizeof info;
             info.fMask = SEE_MASK_NOCLOSEPROCESS;
@@ -83,12 +107,15 @@ struct ReleaseWin : Window {
 
         std::string status = portable ? "Download the package for this computer" : "Open the release on GitHub";
         const bool active = download && !download->done;
-        if (download) {
+        if (installing) {
+            status = "Unpacking and installing update\xE2\x80\xA6";
+        } else if (download) {
             const auto bytes = download->bytes.load();
             if (active) {
-                status = bytes == release.assetSize ? "Verifying the installer…" :
-                    fmt("Downloading  ·  %.1f of %.1f MiB", bytes / 1048576.0, release.assetSize / 1048576.0);
-            } else status = ready ? "Download complete  ·  SHA-256 verified" : "The download failed. Open the release on GitHub.";
+                status = bytes == release.assetSize
+                    ? (portable ? "Verifying the package\xE2\x80\xA6" : "Verifying the installer\xE2\x80\xA6")
+                    : fmt("Downloading  \xC2\xB7  %.1f of %.1f MiB", bytes / 1048576.0, release.assetSize / 1048576.0);
+            } else status = ready ? "Download complete  \xC2\xB7  SHA-256 verified" : "The download failed. Open the release on GitHub.";
         }
         text_out(dc, p, S(hwnd, 116), status, ready ? ACCENT2 : MUTED, font(hwnd, 10));
 
@@ -122,8 +149,8 @@ struct ReleaseWin : Window {
             set_text(notes, release.notes.empty() ? "No release notes were published." : replace_all(release.notes, "\n", "\r\n"));
             install = button(hwnd, kInstall, portable && !release.assetUrl.empty() ? "Download package" : "Open release", BTN_ACCENT);
             later = button(hwnd, kLater, "Later");
-            if (!portable && !release.sha256.empty()) {
-                set_text(install, "Install update");
+            if (!release.sha256.empty() && !release.assetUrl.empty()) {
+                set_text(install, portable ? "Update && restart" : "Install update");
                 EnableWindow(install, FALSE);
                 start_download();
                 SetTimer(hwnd, kAnimation, 40, nullptr);
@@ -167,7 +194,7 @@ struct ReleaseWin : Window {
             if (w == kAnimation && download) {
                 if (download->done) {
                     ready = !download->path.empty();
-                    set_text(install, ready ? "Install update" : "Open release");
+                    set_text(install, ready ? (portable ? "Update && restart" : "Install update") : "Open release");
                     EnableWindow(install, TRUE);
                     KillTimer(hwnd, kAnimation);
                 }

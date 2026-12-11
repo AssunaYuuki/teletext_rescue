@@ -100,11 +100,15 @@ std::vector<Service> services_of(const DecodeResult &r)
         } else if (k == "Teletext stream") {
             s.name = "Teletext pages"; s.kind = "WST teletext"; s.window = ServiceWindow::Teletext;
             s.where = "packet stream";
-            s.note = fmt("%d pages, %d versions", r.teletext.pages, r.teletext.subpages) + (r.teletext.service.empty() ? "" : " \xC2\xB7 " + r.teletext.service);
+            s.note = fmt("%d pages, %d versions", r.teletext.pages, r.teletext.subpages) +
+                     (r.teletext.level.empty() ? "" : " \xC2\xB7 " + r.teletext.level) +
+                     (r.teletext.service.empty() ? "" : " \xC2\xB7 " + r.teletext.service);
         } else if (k == "DVB teletext") {
             s.name = "DVB teletext pages"; s.kind = "WST teletext"; s.window = ServiceWindow::Teletext;
             s.where = "transport stream";
-            s.note = fmt("%d pages, %d versions", r.teletext.pages, r.teletext.subpages) + (r.teletext.service.empty() ? "" : " \xC2\xB7 " + r.teletext.service);
+            s.note = fmt("%d pages, %d versions", r.teletext.pages, r.teletext.subpages) +
+                     (r.teletext.level.empty() ? "" : " \xC2\xB7 " + r.teletext.level) +
+                     (r.teletext.service.empty() ? "" : " \xC2\xB7 " + r.teletext.service);
         } else if (k.rfind("AMOL", 0) == 0) {
             size_t n = 0; for (auto &a : r.amol) n += a.stamps.size();
             s.name = "AMOL (Nielsen)"; s.kind = "AMOL"; s.window = ServiceWindow::Amol;
@@ -141,7 +145,8 @@ std::vector<Service> services_of(const DecodeResult &r)
             s.note = fmt("%zu packets at 5.73 Mbit/s", n);
             if (want == 'W' && r.teletext.pages > 0) {
                 s.name = "WST teletext pages"; s.window = ServiceWindow::Teletext;
-                s.note = fmt("%d pages, %d versions", r.teletext.pages, r.teletext.subpages);
+                s.note = fmt("%d pages, %d versions", r.teletext.pages, r.teletext.subpages) +
+                         (r.teletext.level.empty() ? "" : " \xC2\xB7 " + r.teletext.level);
             }
             if (want == 'N' && !r.nabtsRecords.empty()) {
                 int pages = 0; for (auto &x : r.nabtsRecords) pages += x.page != nullptr;
@@ -154,7 +159,7 @@ std::vector<Service> services_of(const DecodeResult &r)
                 if (x.kind == "teletext_project" && x.note.find("no teletext pages") != std::string::npos) dataOnly = true;
             if (dataOnly && r.teletext.pages == 0) continue;
             s.name = "Teletext pages"; s.kind = "WST teletext"; s.window = ServiceWindow::Teletext;
-            s.note = "625-line WST";
+            s.note = "625-line WST" + (r.teletext.level.empty() ? std::string() : " \xC2\xB7 " + r.teletext.level);
             for (auto &x : r.legacy.results) if (x.kind == "teletext_project" && !x.note.empty()) s.note += " \xC2\xB7 " + x.note;
         } else {
             continue;   // unreadable 8-bit data: shown in the line map and the report only

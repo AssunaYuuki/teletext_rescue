@@ -33,7 +33,7 @@ let cur=ids.includes('100')?'100':ids[0],ver=0,links=[];
 function snap(){const v=P[cur].v;return v[Math.min(ver,v.length-1)]}
 function paint(on){
   const s=snap(),rows={};for(const k in s.rows)rows[+k]=s.rows[k];
-  const l=TT.render(g,rows,{reveal:document.getElementById('reveal').checked,over:s.x,cs:P[cur].cs,cs2:P[cur].cs2,
+  const l=TT.render(g,rows,{reveal:document.getElementById('reveal').checked,over:s.x,l25:s.l25,cs:P[cur].cs,cs2:P[cur].cs2,
                             flashOn:on,tv:document.getElementById('tv').checked});
   links=l.filter(l=>P[l.p]);
   document.getElementById('pg').value=cur;document.getElementById('note').textContent=P[cur].note||'';

@@ -282,11 +282,12 @@ struct TeletextWin : Window {
         P = np; has_project = true; pages = pg; edited = ed; dirty = false; undo.clear(); full_cache.clear();
         ids.clear(); for (auto &kv : pages) ids.push_back(kv.first);
         cur = pages.count("100") ? "100" : ids[0]; ver = 0; cursor_r = 1; cursor_c = 0; kpage.clear();
-        SetWindowTextW(hwnd, W("Teletext \xE2\x80\x94 " + file_name(*R) + "  \xC2\xB7  " + P.system + (path != R->teletext.project ? "  \xC2\xB7  cleaned" : "")).c_str());
+        std::string lvl = P.detected_level();
+        SetWindowTextW(hwnd, W("Teletext \xE2\x80\x94 " + file_name(*R) + "  \xC2\xB7  " + P.system + "  \xC2\xB7  " + lvl + (path != R->teletext.project ? "  \xC2\xB7  cleaned" : "")).c_str());
         update_charset_menu();
         fill_list(); open_page(cur); build_quality();
         std::string sl = P.service_line();
-        status(fmt("%zu pages \xC2\xB7 ", ids.size()) + P.system + (sl.empty() ? "" : " \xC2\xB7 " + sl));
+        status(fmt("%zu pages \xC2\xB7 ", ids.size()) + P.system + " \xC2\xB7 " + lvl + (sl.empty() ? "" : " \xC2\xB7 " + sl));
         return true;
     }
     void update_charset_menu()
@@ -386,7 +387,7 @@ struct TeletextWin : Window {
         const Version &s = snap(); Page &pg = page();
         const Charset &t = P.table(&pg, &s);
         Over x = P.fitted(s.rows, P.overlay(pg, &s), t);
-        RenderOpts o; o.reveal = checked(c_reveal); o.flash_on = flash_on; o.tv = checked(c_tv); o.codes = checked(c_codes); o.cursor_r = cursor_r; o.cursor_c = cursor_c;
+        RenderOpts o; o.reveal = checked(c_reveal); o.flash_on = flash_on; o.tv = checked(c_tv); o.codes = checked(c_codes); o.cursor_r = cursor_r; o.cursor_c = cursor_c; o.l25 = P.l25(pg, &s);
         return render_teletext(s.rows, t, P.table2(&pg), &x, o, &last_flash, &last_box);
     }
     void draw(bool keep_flash = false)
@@ -412,6 +413,7 @@ struct TeletextWin : Window {
         const Version &s = snap();
         auto r = s.rows.find(cursor_r);
         set_text(stat, fmt("row %d, column %d", cursor_r, cursor_c) + (r != s.rows.end() ? fmt(", code 0x%02x", r->second[cursor_c]) : ", no row") +
+                           " \xC2\xB7 " + P.page_level(pg, &s) +
                            fmt(" \xC2\xB7 received %d times, subpages %d", pg.ex.tx, pg.ex.subpages) +
                            (s.t > 0 ? "  \xC2\xB7  " + rec_time(s.t) + " into the recording" : ""));
     }

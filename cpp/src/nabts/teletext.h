@@ -42,17 +42,54 @@ char32_t cc_special(int c);              // EIA-608 особые символы 
 using Row = std::array<u8, 40>;
 using Rows = std::map<int, Row>;           // ряд 0..24 -> 40 кодов
 struct Cell {
-    int r = 0, c = 0;
-    std::string text = " ";   // символ (для мозаики — пусто)
+    int r = 0, c = 0;         // c: 0..39 main page, 40..55 side panels (when enabled)
+    std::string text = " ";   // символ (для мозаики/G3/DRCS — пусто)
     int mosaic = 0; bool sep = false;
-    int fg = 7, bg = 0;
+    int g3 = 0;               // G3 smoothed mosaic / line drawing (EN 300 706 §15.7.2, 0 = none)
+    int drcs = -1;            // DRCS character key: (normal<<6)|idx (0..47), -1 = none
+    int fg = 7, bg = 0;       // 0..7 (Level 1) or 0..31 (Level 2.5 CLUT 0..3)
     bool flash = false, conceal = false;
+    bool underline = false, invert = false;
     int w = 1, h = 1, bh = 1;
     bool box = false;
+};
+struct L25ObjectDef {
+    int type = 1;                 // 1=Active, 2=Adaptive, 3=Passive
+    std::vector<int> triplets;    // raw 18-bit triplets of object body
+};
+struct L25DrcsChar {
+    int mode = 0;                 // 0=12x10x1b, 1=12x10x2b, 2=6x5x4b, 3=6x5x2b
+    std::array<uint8_t, 120> px{}; // 12x10 pixel colour indices (0..15)
+};
+struct L25Packets {
+    std::map<int, std::array<int, 13>> x26, x28;
+    // Resolved POP/GPOP objects: key = (src<<12)|(sub<<8)|ptr_idx (src: 2=POP, 3=GPOP)
+    std::map<int, L25ObjectDef> objects;
+    // Resolved DRCS glyphs: key = (normal<<6)|char_idx (normal: 0=Global, 1=Normal; char_idx: 0..47)
+    std::map<int, L25DrcsChar> drcs;
+    // DCLUT4 & DCLUT16 tables (Global & Normal) from X/28/1 or M/29/1 (EN 300 706 §9.4.2.3)
+    std::array<uint8_t, 4> dclut4_g = {0, 1, 2, 3}, dclut4_n = {0, 1, 2, 3};
+    std::array<uint8_t, 16> dclut16_g = {0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15};
+    std::array<uint8_t, 16> dclut16_n = {0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15};
+};
+struct L25Palette {
+    uint32_t clut[32];
+    int screen_col = 0;
+    int row_col[25];
+    bool black_bg_sub = false;
+    int fg_remap = 0, bg_remap = 0;
+    int left_cols = 0, right_cols = 0;   // Side panels width in columns (0..16, left+right <= 16)
+    std::array<uint8_t, 4> dclut4_g = {0, 1, 2, 3}, dclut4_n = {0, 1, 2, 3};
+    std::array<uint8_t, 16> dclut16_g = {0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15};
+    std::array<uint8_t, 16> dclut16_n = {0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15};
+    bool active = false;
 };
 using Over = std::map<std::pair<int, int>, std::string>;   // поправки X/26 (ряд, столбец) -> символ
 std::vector<Cell> level1_cells(const Rows &rows, const Charset &t, const Charset *t2, const Over *over,
                                bool *has_flash = nullptr, bool *has_box = nullptr);
+std::vector<Cell> level25_cells(const Rows &rows, const Charset &t, const Charset *t2, const Over *over,
+                                const L25Packets *l25, L25Palette *pal_out = nullptr,
+                                bool *has_flash = nullptr, bool *has_box = nullptr);
 std::map<int, std::string> row_texts(const Rows &rows, const Charset &t, const Charset *t2, const Over *over);
 // words of the rows that a short dictionary knows, read with set t at the start of each row and ESC switching to t2:
 // tells which of the two sets a page starts its rows in (Ostankino 1993: pages with national option 0 start in Latin)
@@ -71,3 +108,8 @@ bool rows_start_latin(const std::vector<const Rows *> &versions, const Charset &
 // of its letter pairs, abc_pairs.inc), -99 when the Russian dictionary knows it or a letter is outside
 // both alphabets; enKnown: the English / German dictionary knows the Latin reading (words.cpp)
 double latin_score(const std::u32string &cyr, const std::u32string &lat, bool *enKnown);
+
+// Teletext level detection (ETSI EN 300 706): 10 = Level 1, 15 = Level 1.5, 25 = Level 2.5, 35 = Level 3.5
+int l25_triplet_level(int tr);
+int l25_level_of(const L25Packets *l25, bool has_over = false);
+const char *teletext_level_name(int lvl);

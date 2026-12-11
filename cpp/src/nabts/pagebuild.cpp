@@ -273,7 +273,15 @@ Json extract_extras(const std::vector<Packet42> &st, Progress &pr) {
     std::map<std::string, std::map<int, Counter<std::string>>> flof;
     std::map<std::string, std::map<std::string, Counter<std::string>>> x26;
     std::map<std::string, std::map<std::string, std::map<std::string, Counter<std::string>>>> x26s;
-    std::map<int, std::string> cursub, cur;
+    // Level 2.5: per-(pid, subpage, dc) majority vote over 13 triplets for X/26/0..15 and X/28/0,1,3,4, plus magazine M/29/0,1,4
+    using TripletVotes = std::array<Counter<int>, 13>;
+    std::map<std::string, std::map<std::string, std::map<int, TripletVotes>>> l25_x26, l25_x28;
+    std::map<int, std::map<int, TripletVotes>> l25_m29;
+    // X/27/4..5 compositional links: pid -> sub -> link_func (0=GPOP,1=POP,2=GDRCS,3=DRCS) -> target pid
+    std::map<std::string, std::map<std::string, std::map<int, Counter<std::string>>>> l25_links;
+    // Hex service pages (POP/GPOP, DRCS, MOT xFE): (pid, sub) -> row (1..25) -> raw 40 bytes
+    std::map<std::string, std::map<std::string, std::map<int, std::array<u8, 40>>>> hex_rows;
+    std::map<int, std::string> cursub, cur, cur_any;
     std::map<std::string, Counter<int>> nat;
     Counter<std::string> g0, tx, c6;
     std::map<std::string, Counter<std::string>> subs;
@@ -288,7 +296,9 @@ Json extract_extras(const std::vector<Packet42> &st, Progress &pr) {
         if (row == 0) {
             int u = H(p[2]), t = H(p[3]);
             std::string pid = (u >= 0 && t >= 0 && t <= 9 && u <= 9) ? pid_of(mag, t, u) : "";
+            std::string any_pid = (u >= 0 && t >= 0 && !(t == 15 && u == 15)) ? fmt("%d%X%X", mag, t, u) : "";
             cur[mag] = pid;
+            cur_any[mag] = any_pid;
             int sc[4]; bool ok = true;
             for (int i = 0; i < 4; i++) { sc[i] = H(p[4 + i]); if (sc[i] < 0) ok = false; }
             cursub[mag] = ok ? sub_code(sc) : "";
@@ -309,13 +319,33 @@ Json extract_extras(const std::vector<Packet42> &st, Progress &pr) {
             }
             continue;
         }
-        if ((row == 28 || row == 29) && (H(p[2]) == 0 || H(p[2]) == 4)) {
-            int tr[13]; bool ok = true;
-            for (int i = 0; i < 13; i++) { tr[i] = ham::h2418(p[3 + 3 * i], p[4 + 3 * i], p[5 + 3 * i]); if (tr[i] < 0) ok = false; }
+        if ((row == 28 || row == 29) && (H(p[2]) == 0 || H(p[2]) == 1 || (row == 28 && H(p[2]) == 2) || H(p[2]) == 3 || H(p[2]) == 4)) {
+            int dc = H(p[2]);
+            int tr[13]; bool ok = true; int good_cnt = 0;
+            for (int i = 0; i < 13; i++) {
+                tr[i] = ham::h2418(p[3 + 3 * i], p[4 + 3 * i], p[5 + 3 * i]);
+                if (tr[i] < 0) ok = false; else good_cnt++;
+            }
+            bool accept = (dc == 2) ? (good_cnt >= 10 && tr[0] == 0) : (good_cnt > 0);
+            if (accept) {
+                if (row == 29) {
+                    auto &tv = l25_m29[mag][dc];
+                    for (int i = 0; i < 13; i++) if (tr[i] >= 0) tv[i].add(tr[i]);
+                } else {
+                    auto it28 = cur_any.find(mag);
+                    if (it28 != cur_any.end() && !it28->second.empty()) {
+                        const std::string &pid28 = it28->second;
+                        std::string sub28 = cursub[mag].empty() ? "0000" : cursub[mag];
+                        if (!cur[mag].empty()) seen(pid28);
+                        auto &tv = l25_x28[pid28][sub28][dc];
+                        for (int i = 0; i < 13; i++) if (tr[i] >= 0) tv[i].add(tr[i]);
+                    }
+                }
+            }
             int val = ok ? (tr[0] >> 7) & 0x7F : 0;
             // X/28 with 0 there sets the other things (colours) and leaves the set as the receiver has it:
             // Polsat 2012 sends 143 of those against M/29 "group 1 (Eastern Europe), Polish"
-            if (ok && (row == 29 || ((tr[0] & 0xF) == 0 && val != 0))) {
+            if (ok && (dc == 0 || dc == 4) && (row == 29 || ((tr[0] & 0xF) == 0 && val != 0))) {
                 std::string cs = "latin";
                 int grp = (val >> 3) & 0xF, nb = val & 7;   // the G0 set and national option sent in X/28 / M/29
                 if (grp == 4) cs = nb == 0 ? "cyr1" : nb == 4 ? "cyr2" : nb == 5 ? "cyr3" : nb == 2 || nb == 3 ? "latin_bal" : "latin";
@@ -327,10 +357,34 @@ Json extract_extras(const std::vector<Packet42> &st, Progress &pr) {
                 g0.add(cs);
             }
         }
+        // Collect raw rows for hex service pages (POP/GPOP, DRCS, MOT xFE)
+        if (row >= 1 && row <= 25) {
+            auto ita = cur_any.find(mag);
+            if (ita != cur_any.end() && !ita->second.empty() && cur[mag].empty()) {
+                std::string subh = cursub[mag].empty() ? "0000" : cursub[mag];
+                std::array<u8, 40> rbuf;
+                for (int q = 0; q < 40; q++) rbuf[q] = p[2 + q];
+                hex_rows[ita->second][subh][row] = rbuf;
+            }
+        }
         auto it = cur.find(mag);
         if (it == cur.end() || it->second.empty()) continue;
         const std::string &pid = it->second;
-        if (row == 27 && H(p[2]) == 0) {
+        if (row == 27 && (H(p[2]) == 4 || H(p[2]) == 5)) {
+            int dc27 = H(p[2]);
+            std::string sub27 = cursub[mag].empty() ? "0000" : cursub[mag];
+            int tr[13];
+            for (int i = 0; i < 13; i++) tr[i] = ham::h2418(p[3 + 3 * i], p[4 + 3 * i], p[5 + 3 * i]);
+            for (int li = 0; li < 6; li++) {
+                int tA = tr[li * 2];
+                if (tA < 0) continue;
+                int lfn = (dc27 == 4 && li < 4) ? li : (tA & 3);
+                int pu = (tA >> 4) & 0xF, pt = (tA >> 8) & 0xF, rmag = (tA >> 12) & 7;
+                if (pt == 0xF && pu == 0xF) continue;
+                int tmag = (mag ^ rmag) ? (mag ^ rmag) : 8;
+                l25_links[pid][sub27][lfn].add(fmt("%d%X%X", tmag, pt, pu));
+            }
+        } else if (row == 27 && H(p[2]) == 0) {
             for (int i = 0; i < 6; i++) {
                 int d[6]; bool ok = true;
                 for (int q = 0; q < 6; q++) { d[q] = H(p[3 + 6 * i + q]); if (d[q] < 0) ok = false; }
@@ -342,9 +396,15 @@ Json extract_extras(const std::vector<Packet42> &st, Progress &pr) {
                 flof[pid][i].add(fmt("%d%d%d", m ? m : 8, pt, pu));
             }
         } else if (row == 26) {
+            int dc = H(p[2]);
+            std::string sub26 = cursub[mag].empty() ? "0000" : cursub[mag];
             int r_ = -1;
             for (int i = 0; i < 13; i++) {
                 int t = ham::h2418(p[3 + 3 * i], p[4 + 3 * i], p[5 + 3 * i]);
+                if (t >= 0 && dc >= 0) {
+                    seen(pid);
+                    l25_x26[pid][sub26][dc][i].add(t);
+                }
                 // a triplet the tape spoilt (two bit errors): skipped, the rest of the packet still read (it used to
                 // end the packet: from a VBI capture most X/26 accents were lost, issue 5). A spoilt one may have been
                 // a row address: the characters after it wait for the next row address
@@ -407,6 +467,246 @@ Json extract_extras(const std::vector<Packet42> &st, Progress &pr) {
                 if (o.size()) per[sk.first] = o;
             }
             if (per.size() > 1 || (per.size() == 1 && per.o[0].first != "0000")) e["x26s"] = per;
+        }
+        {
+            int pmag = (!pid.empty() && pid[0] >= '1' && pid[0] <= '8') ? (pid[0] - '0') : 0;
+            bool has_m29 = pmag > 0 && l25_m29.count(pmag) && !l25_m29[pmag].empty();
+            if (l25_x26.count(pid) || l25_x28.count(pid) || l25_links.count(pid) || has_m29) {
+                std::set<std::string> subkeys;
+                if (l25_x26.count(pid)) for (auto &sk : l25_x26[pid]) subkeys.insert(sk.first);
+                if (l25_x28.count(pid)) for (auto &sk : l25_x28[pid]) subkeys.insert(sk.first);
+                if (l25_links.count(pid)) for (auto &sk : l25_links[pid]) subkeys.insert(sk.first);
+                if (subkeys.empty()) subkeys.insert("0000");
+                auto tv_to_arr = [](const TripletVotes &tv) {
+                    std::array<int, 13> a;
+                    for (int i = 0; i < 13; i++) a[i] = tv[i].empty() ? -1 : tv[i].top().first;
+                    return a;
+                };
+                auto encode_arr = [](const std::array<int, 13> &a) {
+                    Json ja = Json::array();
+                    for (int v : a) ja.push(v);
+                    return ja;
+                };
+                auto bits_of = [](const std::array<int, 13> &tr, int lo1, int hi1) {
+                    int val = 0;
+                    for (int b = lo1; b <= hi1; b++) {
+                        int idx = (b - 1) / 18, bit = (b - 1) % 18;
+                        int t = (idx >= 0 && idx < 13 && tr[idx] >= 0) ? tr[idx] : 0;
+                        if ((t >> bit) & 1) val |= (1 << (b - lo1));
+                    }
+                    return val;
+                };
+                // Helper: parse a POP/GPOP hex page's object by (src, type, N9)
+                auto resolve_pop_obj = [&](const std::string &pop_pid, int type, int N9, L25ObjectDef &out_def) -> bool {
+                    auto hip = hex_rows.find(pop_pid);
+                    if (hip == hex_rows.end() || hip->second.empty()) return false;
+                    int sub_s1 = N9 & 0x0F;
+                    // Find matching subpage (S1 == sub_s1) or fallback to "0000" / single subpage
+                    const std::map<int, std::array<u8, 40>> *rmap = nullptr;
+                    for (auto &sv : hip->second) {
+                        if (sv.first.size() == 4) {
+                            int s1v = (sv.first[3] >= '0' && sv.first[3] <= '9') ? (sv.first[3] - '0') :
+                                      (sv.first[3] >= 'A' && sv.first[3] <= 'F') ? (sv.first[3] - 'A' + 10) : -1;
+                            if (s1v == sub_s1) { rmap = &sv.second; break; }
+                        }
+                    }
+                    if (!rmap) rmap = &hip->second.begin()->second;
+                    int ptr_row = 1 + ((N9 >> 7) & 3);
+                    int ptr_slot = (N9 >> 5) & 3;
+                    int ptr_half = (N9 >> 4) & 1;
+                    // EN 300 706 §10.5.1: pointer table has 4 pointers per type (Active: triplets 1..2, Adaptive: 3..4, Passive: 5..6, or triplet 0..12)
+                    auto rit = rmap->find(ptr_row);
+                    if (rit == rmap->end()) return false;
+                    int ti = std::min(12, (type - 1) * 4 + ptr_slot);
+                    const u8 *rb = rit->second.data();
+                    int pt = ham::h2418(rb[1 + 3 * ti], rb[2 + 3 * ti], rb[3 + 3 * ti]);
+                    if (pt < 0) return false;
+                    int t_off = ptr_half ? ((pt >> 9) & 0x1FF) : (pt & 0x1FF);
+                    if (t_off == 0x1FF) return false;
+                    // Collect triplet stream from rows 1..25 (13 triplets per row starting at row 1, byte 1)
+                    out_def.type = type;
+                    out_def.triplets.clear();
+                    int cur_t = t_off;
+                    for (int guard = 0; guard < 120; guard++, cur_t++) {
+                        int rr = 1 + cur_t / 13, kk = cur_t % 13;
+                        auto it_r = rmap->find(rr);
+                        if (it_r == rmap->end()) break;
+                        const u8 *b = it_r->second.data();
+                        int v = ham::h2418(b[1 + 3 * kk], b[2 + 3 * kk], b[3 + 3 * kk]);
+                        if (v < 0) break;
+                        int addr = v & 0x3F, mode = (v >> 6) & 0x1F;
+                        if (addr >= 40 && mode == 0x1F) break;
+                        if (guard == 0 && addr >= 40 && mode >= 0x15 && mode <= 0x17) continue;   // object definition header
+                        out_def.triplets.push_back(v);
+                    }
+                    return !out_def.triplets.empty();
+                };
+                // Helper: decode DRCS glyph idx (0..47) from a DRCS downloading hex page (EN 300 706 §14.1)
+                auto resolve_drcs_char = [&](const std::string &drcs_pid, int cidx, L25DrcsChar &out_ch) -> bool {
+                    if (cidx < 0 || cidx >= 48) return false;
+                    auto hip = hex_rows.find(drcs_pid);
+                    if (hip == hex_rows.end() || hip->second.empty()) return false;
+                    const auto &rmap = hip->second.begin()->second;
+                    int ptu_mode = 0;
+                    if (l25_x28.count(drcs_pid)) {
+                        const auto &subm = l25_x28[drcs_pid].begin()->second;
+                        auto it3 = subm.find(3);
+                        if (it3 != subm.end()) {
+                            auto tr3 = tv_to_arr(it3->second);
+                            ptu_mode = bits_of(tr3, 15 + cidx * 4, 18 + cidx * 4) & 0xF;
+                        }
+                    }
+                    if (ptu_mode == 14 || ptu_mode == 15) return false;
+                    auto get_ptu = [&](int ptu, uint8_t out20[20]) -> bool {
+                        int rr = 1 + ptu / 2;
+                        auto it_r = rmap.find(rr);
+                        if (it_r == rmap.end()) return false;
+                        const u8 *b = it_r->second.data() + (ptu % 2) * 20;
+                        for (int q = 0; q < 20; q++) out20[q] = b[q] & 0x3F;
+                        return true;
+                    };
+                    uint8_t p0[20], p1[20];
+                    if (!get_ptu(cidx, p0)) return false;
+                    out_ch.mode = ptu_mode;
+                    out_ch.px.fill(0);
+                    if (ptu_mode == 0) {   // 12x10 x 1-bit
+                        for (int y = 0; y < 10; y++)
+                            for (int x = 0; x < 12; x++)
+                                out_ch.px[y * 12 + x] = (p0[y * 2 + x / 6] >> (5 - (x % 6))) & 1;
+                    } else if (ptu_mode == 1) {   // 12x10 x 2-bit (2 PTUs)
+                        if (!get_ptu(cidx + 1, p1)) return false;
+                        for (int y = 0; y < 10; y++)
+                            for (int x = 0; x < 12; x++) {
+                                int b0 = (p0[y * 2 + x / 6] >> (5 - (x % 6))) & 1;
+                                int b1 = (p1[y * 2 + x / 6] >> (5 - (x % 6))) & 1;
+                                out_ch.px[y * 12 + x] = (uint8_t)(b0 | (b1 << 1));
+                            }
+                    } else if (ptu_mode == 2 || ptu_mode == 3) {   // 6x5 x 4-bit or 2-bit -> scaled 2x to 12x10
+                        int planes = (ptu_mode == 2) ? 4 : 2;
+                        for (int y = 0; y < 5; y++)
+                            for (int x = 0; x < 6; x++) {
+                                uint8_t v = 0;
+                                for (int pl = 0; pl < planes; pl++)
+                                    v |= (uint8_t)(((p0[pl * 5 + y] >> (5 - x)) & 1) << pl);
+                                out_ch.px[(y * 2) * 12 + x * 2] = v;
+                                out_ch.px[(y * 2) * 12 + x * 2 + 1] = v;
+                                out_ch.px[(y * 2 + 1) * 12 + x * 2] = v;
+                                out_ch.px[(y * 2 + 1) * 12 + x * 2 + 1] = v;
+                            }
+                    }
+                    return true;
+                };
+                // Check MOT (xFE) row 19 default object/DRCS page links for this magazine (EN 300 706 §10.6)
+                std::string mot_links[4];   // 0=GPOP, 1=POP, 2=GDRCS, 3=DRCS
+                if (pmag > 0) {
+                    std::string mot_pid = fmt("%dFE", pmag);
+                    auto mi = hex_rows.find(mot_pid);
+                    if (mi != hex_rows.end() && !mi->second.empty()) {
+                        auto r19 = mi->second.begin()->second.find(19);
+                        if (r19 != mi->second.begin()->second.end()) {
+                            const u8 *b = r19->second.data();
+                            for (int li = 0; li < 4; li++) {
+                                int m_ = H(b[li * 10]), pt_ = H(b[li * 10 + 1]), pu_ = H(b[li * 10 + 2]);
+                                if (m_ >= 0 && pt_ >= 0 && pu_ >= 0 && !(pt_ == 15 && pu_ == 15))
+                                    mot_links[li] = fmt("%d%X%X", (m_ & 7) ? (m_ & 7) : 8, pt_, pu_);
+                            }
+                        }
+                    }
+                }
+                Json l25j = Json::object();
+                for (auto &sk : subkeys) {
+                    Json o = Json::object();
+                    std::map<int, std::array<int, 13>> sub_x26, sub_x28;
+                    if (l25_x26.count(pid) && l25_x26[pid].count(sk)) {
+                        Json p26 = Json::object();
+                        for (auto &dk : l25_x26[pid][sk]) {
+                            auto arr = tv_to_arr(dk.second);
+                            sub_x26[dk.first] = arr;
+                            p26[std::to_string(dk.first)] = encode_arr(arr);
+                        }
+                        if (p26.size()) o["26"] = p26;
+                    }
+                    if (has_m29) {
+                        for (auto &dk : l25_m29[pmag]) sub_x28[dk.first] = tv_to_arr(dk.second);
+                    }
+                    if (l25_x28.count(pid) && l25_x28[pid].count(sk)) {
+                        for (auto &dk : l25_x28[pid][sk]) sub_x28[dk.first] = tv_to_arr(dk.second);
+                    }
+                    Json p28 = Json::object();
+                    for (auto &dk : sub_x28)
+                        if (dk.first == 0 || dk.first == 2 || dk.first == 3 || dk.first == 4) p28[std::to_string(dk.first)] = encode_arr(dk.second);
+                    if (p28.size()) o["28"] = p28;
+                    // DCLUT4 & DCLUT16 from X/28/1 or M/29/1 (EN 300 706 §9.4.2.3)
+                    auto it1 = sub_x28.find(1);
+                    if (it1 != sub_x28.end()) {
+                        auto save_dclut = [&](const char *k, int start_bit, int cnt) {
+                            Json a = Json::array();
+                            for (int q = 0; q < cnt; q++) a.push(bits_of(it1->second, start_bit + q * 5, start_bit + q * 5 + 4));
+                            o[k] = a;
+                        };
+                        save_dclut("dc4g", 5, 4);
+                        save_dclut("dc4n", 25, 4);
+                        save_dclut("dc16g", 45, 16);
+                        save_dclut("dc16n", 125, 16);
+                    }
+                    // Determine GPOP/POP/GDRCS/DRCS target pages (X/27/4 overrides MOT defaults)
+                    std::string lnk[4] = {mot_links[0], mot_links[1], mot_links[2], mot_links[3]};
+                    if (l25_links.count(pid) && l25_links[pid].count(sk)) {
+                        for (int li = 0; li < 4; li++) {
+                            auto itl = l25_links[pid][sk].find(li);
+                            if (itl != l25_links[pid][sk].end() && !itl->second.empty()) lnk[li] = itl->second.top().first;
+                        }
+                    }
+                    // Scan sub_x26 for invoked POP/GPOP objects & DRCS chars and resolve them
+                    Json oo = Json::object(), dd = Json::object();
+                    std::set<int> done_obj, done_drcs;
+                    for (auto &dk : sub_x26) {
+                        for (int v : dk.second) {
+                            if (v < 0) continue;
+                            int addr = v & 0x3F, mode = (v >> 6) & 0x1F, data = (v >> 11) & 0x7F;
+                            if (addr >= 40 && mode >= 0x11 && mode <= 0x13) {
+                                int src = (addr >> 3) & 3;   // 2=POP, 3=GPOP
+                                int otype = mode - 0x10;     // 1=Active, 2=Adaptive, 3=Passive
+                                int N9 = ((addr & 3) << 7) | data;
+                                int key = (src << 12) | (otype << 9) | N9;
+                                if ((src == 2 || src == 3) && !done_obj.count(key)) {
+                                    done_obj.insert(key);
+                                    const std::string &target = (src == 3) ? lnk[0] : lnk[1];
+                                    L25ObjectDef def;
+                                    if (!target.empty() && resolve_pop_obj(target, otype, N9, def)) {
+                                        Json a = Json::array();
+                                        a.push(def.type);
+                                        for (int tv : def.triplets) a.push(tv);
+                                        oo[std::to_string(key)] = a;
+                                    }
+                                }
+                            } else if (addr < 40 && mode == 0x0D) {
+                                int norm = (data >> 6) & 1;   // 0=GDRCS, 1=DRCS
+                                int cidx = data & 0x3F;
+                                int dkey = (norm << 6) | cidx;
+                                if (cidx < 48 && !done_drcs.count(dkey)) {
+                                    done_drcs.insert(dkey);
+                                    const std::string &target = norm ? lnk[3] : lnk[2];
+                                    L25DrcsChar ch;
+                                    if (!target.empty() && resolve_drcs_char(target, cidx, ch)) {
+                                        Json a = Json::array();
+                                        a.push(ch.mode);
+                                        std::string hex; hex.reserve(120);
+                                        static const char HEX[] = "0123456789ABCDEF";
+                                        for (uint8_t pxv : ch.px) hex.push_back(HEX[pxv & 15]);
+                                        a.push(hex);
+                                        dd[std::to_string(dkey)] = a;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if (oo.size()) o["obj"] = oo;
+                    if (dd.size()) o["drcs"] = dd;
+                    if (o.size()) l25j[sk] = o;
+                }
+                if (l25j.size()) e["l25"] = l25j;
+            }
         }
         if (e.size()) out[pid] = e;
     }
@@ -533,6 +833,23 @@ const int CONTENT_LO = 5, CONTENT_HI = 21;
 bool content_row(int r) { return r >= CONTENT_LO && r <= CONTENT_HI; }
 bool informative(const R40 &b) { int n = 0; for (u8 c : b) n += (c != 0x20 && c != 0xA0); return n >= 12; }
 int dist(const R40 &a, const R40 &b) { int d = 0; for (int k = 0; k < 40; k++) d += a[k] != b[k]; return d; }
+// characters that differ where either row shows text (not mosaic): a row with a mosaic logo and a headline after it
+// (Интер 2002 page 100: "j h||||||  ЗАСЛУГА ВИКТОРА ЮЩЕНКО 102") is told apart by its headline; a mosaic row by nothing
+// two texts of a row that are two pages, not a copy torn by the tape: each sent 3 times at least, the rarer at least a
+// quarter as often (a glued channel holds two captures of one tape, so a torn copy comes twice: BBC World 1996 310)
+static bool twoTexts(size_t a, size_t b) { return std::min(a, b) >= 3 && 4 * std::min(a, b) >= std::max(a, b); }
+static int textDist(const R40 &a, const R40 &b) {
+    bool ga = false, gb = false;
+    int d = 0;
+    for (int k = 0; k < 40; k++) {
+        int x = a[k] & 0x7F, y = b[k] & 0x7F;
+        bool ta = !ga, tb = !gb;   // cells in text mode only: mosaic pictures, blast-through capitals included, decide nothing
+        if (x > 0x20 && y > 0x20 && x != y && (ta || tb)) d++;   // as textDiff: a space against a letter is not counted
+        if (x < 0x20) { if (x <= 0x07) ga = false; else if (x >= 0x10 && x <= 0x17) ga = true; }
+        if (y < 0x20) { if (y <= 0x07) gb = false; else if (y >= 0x10 && y <= 0x17) gb = true; }
+    }
+    return d;
+}
 bool near4(const R40 &a, const R40 &b) { return dist(a, b) <= 4; }
 R40 vote(const std::vector<const R40 *> &mem) {
     R40 out;
@@ -580,7 +897,10 @@ std::vector<Version> cluster_rotations(const std::vector<Version> &in) {
         for (int r = 0; r <= 24; r++) {
             auto ia = a.rows.find(r), ib = b.rows.find(r);
             if (ia == a.rows.end() || ib == b.rows.end()) continue;
-            if (strict && r >= 1 && r <= 23 && !mosaic(ia->second) && !mosaic(ib->second) && textDiff(ia->second, ib->second) > 10)
+            // by the text cells: a mosaic logo before a headline (Интер 2002 page 100) no longer hides the headline
+            if (strict && r >= 1 && r <= 23 &&
+                ((!mosaic(ia->second) && !mosaic(ib->second) && textDiff(ia->second, ib->second) > 10) ||
+                 (twoTexts((size_t)a.n, (size_t)b.n) && textDist(ia->second, ib->second) > 10)))
                 return 0.0;
             for (int k = 0; k < 40; k++) eq += ia->second[k] == ib->second[k];
             tot += 40;
@@ -707,6 +1027,7 @@ PagesBuild export_pages(const std::vector<Packet42> &st, const ExportOpts &o, Pr
     std::vector<std::shared_ptr<Seg>> loose;
     std::map<int, std::string> lasthdr;
     std::map<std::string, Counter<std::string>> follow;
+    std::map<const SegRows *, int> txNat;   // a transmission's national option (C12-C14 of its header)
     const bool descending = wst_descending_rows(st, H);
     auto close = [&](int mag, const std::string &next_pid) {
         auto it = cur.find(mag);
@@ -759,6 +1080,7 @@ PagesBuild export_pages(const std::vector<Packet42> &st, const ExportOpts &o, Pr
             auto rows = std::make_shared<SegRows>();
             R40 h; for (int k = 0; k < 8; k++) h[k] = 0x20; memcpy(&h[8], p + 10, 32);
             rows->push_back({0, h});
+            { int c = H(p[9]); if (c >= 0) txNat[rows.get()] = national_of(c); }
             tx[pid].push_back({i, rows, ok ? sub_code(sc) : "", ok});
             auto s = std::make_shared<Seg>(); s->has_pid = true; s->pid = pid; s->rows = rows; s->i = i;
             cur[mag] = s; last[mag] = 0;
@@ -1171,6 +1493,22 @@ PagesBuild export_pages(const std::vector<Packet42> &st, const ExportOpts &o, Pr
                 int bestMM = 0, bn = 0;
                 for (auto &kv : byMM) { int s = 0; for (auto &x : kv.second) s += x.second; if (s > bn && kv.second.size() >= 2) { bn = s; bestMM = kv.first; } }
                 for (size_t k = 0; k < T.size(); k++) if (!bestMM || mms[k] != bestMM) ctr[k] = -1;
+                // two pages under one number and subcode in two languages: Gulfax 1996 601 is an Arabic page (C12-C14
+                // 111) and an English one (000) in turn, and their rows were mixed into one. With no counter of its
+                // own, a page whose transmissions say two national options (each at least minRow times) takes the
+                // option for its counter
+                if (!bestMM) {
+                    std::map<int, int> nats;
+                    std::vector<int> nk(T.size(), -1);
+                    for (size_t k = 0; k < T.size(); k++) {
+                        auto it = txNat.find(T[k].rows.get());
+                        if (it != txNat.end()) { nk[k] = it->second; nats[it->second]++; }
+                    }
+                    int big = 0;
+                    for (auto &kv : nats) big += kv.second >= std::max(minRow, 2);
+                    if (big >= 2)
+                        for (size_t k = 0; k < T.size(); k++) if (nk[k] >= 0 && nats[nk[k]] >= std::max(minRow, 2)) ctr[k] = 200 + nk[k];
+                }
             }
             // only a page that numbers its own pages is taken for a rotation: on a torn tape (tvinfoorm) a
             // transmission brings a few rows, and the snapshots below gather them, while groups of
@@ -1224,7 +1562,20 @@ PagesBuild export_pages(const std::vector<Packet42> &st, const ExportOpts &o, Pr
                     bool sameCtr = ctr[k] >= 0 && ctr[k] == gs[g].ctr;
                     if (ctr[k] >= 0 && gs[g].ctr >= 0 && !sameCtr) continue;
                     int same = 0, common = 0;
-                    for (auto &kv : sig) { auto it = gs[g].sig.find(kv.first); if (it == gs[g].sig.end()) continue; common++; same += it->second == kv.second; }
+                    bool textDiffers = false;
+                    for (auto &kv : sig) {
+                        auto it = gs[g].sig.find(kv.first);
+                        if (it == gs[g].sig.end()) continue;
+                        common++; same += it->second == kv.second;
+                        // a row of other text (more than 10 characters) is another page, however many rows agree: Интер 2002
+                        // page 100 turns 4 headline sets (rows 2-4) under 0000, and tape noise made 20 rows "varying",
+                        // so 17 of 20 agreed and the four pages were voted into one («МИДГИЛЬСКИЕ НЧЕАЫЕ»)
+                        if (it->second != kv.second && whole) {
+                                                        const auto &cp = reps[kv.first][kv.second], &cq = reps[kv.first][it->second];
+                            if (twoTexts(cp.mem.size(), cq.mem.size()) && textDist(*cp.rep, *cq.rep) > 10) textDiffers = true;
+                        }
+                    }
+                    if (textDiffers && !sameCtr) continue;
                     if (!common) { if (sameCtr && ba < 0.8) { ba = 0.8; best = (int)g; } continue; }
                     double a = (double)same / common;
                     if (a > ba) { ba = a; best = (int)g; }
@@ -1283,8 +1634,10 @@ PagesBuild export_pages(const std::vector<Packet42> &st, const ExportOpts &o, Pr
                         for (auto &kv : real[x]->sig) {
                             auto it = real[y]->sig.find(kv.first);
                             if (it == real[y]->sig.end()) continue;
-                            const R40 &p = *reps[kv.first][kv.second].rep, &q = *reps[kv.first][it->second].rep;
-                            if (!mosaic(p) && !mosaic(q) && dist(p, q) > 10) { differ = true; break; }
+                            const auto &cp = reps[kv.first][kv.second], &cq = reps[kv.first][it->second];
+                            const R40 &p = *cp.rep, &q = *cq.rep;
+                            if ((!mosaic(p) && !mosaic(q) && dist(p, q) > 10) ||
+                                (twoTexts(cp.mem.size(), cq.mem.size()) && textDist(p, q) > 10)) { differ = true; break; }
                         }
                         if (!differ) root[find((int)y)] = find((int)x);
                     }
@@ -1301,7 +1654,16 @@ PagesBuild export_pages(const std::vector<Packet42> &st, const ExportOpts &o, Pr
                 std::stable_sort(real.begin(), real.end(), [&](const G *x, const G *y) { return T[x->mem[0]].i < T[y->mem[0]].i; });
             }
             if (getenv("TR_PB_DEBUG"))
-                fprintf(stderr, "PB %s: T=%zu ctrs=%zu whole=%d rotation=%d real=%zu\n", curPid.c_str(), T.size(), ctrs.size(), (int)whole, (int)rotation, real.size());
+            {
+                fprintf(stderr, "PB %s: T=%zu ctrs=%zu whole=%d rotation=%d real=%zu gs=%zu varyAll=%zu\n", curPid.c_str(), T.size(), ctrs.size(), (int)whole,
+                        (int)rotation, real.size(), gs.size(), varyAll.size());
+                if (getenv("TR_PB_DEBUG")[0] == '2')
+                    for (auto &g : gs) {
+                        fprintf(stderr, "   group mem=%zu sig rows:", g.mem.size());
+                        for (auto &kv : g.sig) fprintf(stderr, " %d/%d", kv.first, kv.second);
+                        fprintf(stderr, "\n");
+                    }
+            }
             if (rotation && real.size() >= 2) {
                 R40 hdr0; hdr0.fill(32);
                 if (reps.count(0) && !reps[0].empty()) {
@@ -1313,6 +1675,7 @@ PagesBuild export_pages(const std::vector<Packet42> &st, const ExportOpts &o, Pr
                 int rk = 0;
                 for (auto *g : real) {
                     Version v; v.n = (int)g->mem.size(); v.rot = rk++;
+                    if (g->ctr >= 200 && g->ctr < 208) v.nat = g->ctr - 200;   // told apart by the national option
                     v.t = round(T[g->mem[0]].i / 650.0 * 10) / 10;
                     Row h; std::copy(hdr0.begin(), hdr0.end(), h.begin()); v.rows[0] = h;
                     std::map<int, std::map<int, int>> cnt;   // row -> cluster -> transmissions of this group
@@ -1630,6 +1993,16 @@ PagesBuild merge_pages(const PagesBuild &good, const PagesBuild &full, const Jso
     for (auto &pid : pids) {
         std::vector<Version> G = good.count(pid) ? good.at(pid) : std::vector<Version>();
         const std::vector<Version> F = full.count(pid) ? full.at(pid) : std::vector<Version>();
+        // a header sent again and again with no rows (Інтер 2002, 498: 3-4 bare headers before each subpage) gives a
+        // version of the header alone; the rows shared by the subpages then made it a page of rows 0-2 that the viewer
+        // showed in place of the text. Left out while the subpage has a version with rows of its own
+        {
+            auto bare = [](const Version &v) { if (!v.notSent.empty()) return false; for (auto &rb : v.rows) if (rb.first >= 1 && rb.first <= 24) return false; return true; };
+            std::set<std::string> withRows;
+            for (auto &s : G) if (!bare(s)) withRows.insert(s.s);
+            for (auto &s : F) if (!bare(s)) withRows.insert(s.s);
+            G.erase(std::remove_if(G.begin(), G.end(), [&](const Version &v) { return bare(v) && withRows.count(v.s); }), G.end());
+        }
         std::set<std::string> gs; for (auto &s : G) gs.insert(s.s);
         for (auto &s : F) if (!gs.count(s.s)) { Version v; v.t = s.t; v.n = s.n; v.s = s.s; v.notSent = s.notSent; G.push_back(v); }
         std::set<int> shared;
@@ -1698,9 +2071,15 @@ Json quality_map(const std::string &vbi, const std::vector<Packet42> &st, const 
     };
     std::vector<int> DATA;
     {
-        long step = std::max(1L, nfr / 300); std::vector<int> cnt(lpf, 0); int ns = 0;
-        for (long f = 0; f < nfr; f += step) { ns++; for (int l = 0; l < lpf; l++) cnt[l] += line_std(f, l) > 20; }
-        for (int l = 0; l < lpf; l++) if (ns && cnt[l] > 0.02 * ns) DATA.push_back(l);
+        long step = std::max(1L, nfr / 300); std::vector<int> cnt(lpf, 0), pk(lpf, 0); int ns = 0;
+        for (long f = 0; f < nfr; f += step) {
+            ns++;
+            for (int l = 0; l < lpf; l++) { cnt[l] += line_std(f, l) > 20; pk[l] += lp.at(f, l) >= 0; }
+        }
+        // teletext lines: those that gave packets. A line with a signal and never a packet is a test signal or picture
+        // (Интер 2002, SAA713x: lines 17 / 18 VITS and the picture lines made «unreadable 57%» of a clean recording)
+        for (int l = 0; l < lpf; l++) if (ns && pk[l] > 0.02 * ns) DATA.push_back(l);
+        if (DATA.empty()) for (int l = 0; l < lpf; l++) if (ns && cnt[l] > 0.02 * ns) DATA.push_back(l);
         if (DATA.empty()) for (int l = 0; l < lpf; l++) DATA.push_back(l);
     }
     std::vector<std::array<u8, 40>> badb(st.size());
@@ -1830,11 +2209,11 @@ void build_project(const std::string &t42_in, const std::string &out, const std:
         pr.log(fmt("row breaks: within a field %.1f%%, at boundaries %.1f%% -> %s", fsk.second.first * 100, fsk.second.second * 100,
                    skip ? "fields are skipped, building field-aware" : "continuous recording"));
     }
-    // a stream with almost no headers is noise; a file of one or two pages (25-26 packets each: a page saved alone,
-    // vhs-teletext's template.t42, TeletextRecoveReese's kyle_reese.t42) is those pages
+    // a stream with almost no headers is noise; a file of one or two pages (25-26 packets at Level 1,
+    // up to ~45+ packets at Level 2.5 with X/26/0..15 + X/27 + X/28) is those pages
     {
         const size_t h = headers(st);
-        if (h == 0 || (h < 3 && st.size() > 30 * h))
+        if (h == 0 || (h < 3 && st.size() > 80 * h))
             throw std::runtime_error("The stream has almost no page headers \xE2\x80\x94 there is nothing to build pages from.");
     }
     bool sparse = sparse_stream(st);

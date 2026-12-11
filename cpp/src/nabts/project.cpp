@@ -189,6 +189,68 @@ const std::map<std::string, std::string> *Project::overlay(const Page &pg, const
     return pg.ex.x26.empty() ? nullptr : &pg.ex.x26;
 }
 
+const L25Packets *Project::l25(const Page &pg, const Version *s) const {
+    if (pg.ex.l25.empty()) return nullptr;
+    if (s && !s->s.empty()) {
+        auto it = pg.ex.l25.find(s->s);
+        if (it != pg.ex.l25.end()) return &it->second;
+    }
+    auto it0 = pg.ex.l25.find("0000");
+    if (it0 != pg.ex.l25.end()) return &it0->second;
+    if (pg.ex.l25.size() == 1) return &pg.ex.l25.begin()->second;
+    return nullptr;
+}
+
+int Project::page_level_code(const Page &pg, const Version *s) const {
+    const auto *ov = overlay(pg, s);
+    return l25_level_of(l25(pg, s), ov && !ov->empty());
+}
+
+std::string Project::page_level(const Page &pg, const Version *s) const {
+    return teletext_level_name(page_level_code(pg, s));
+}
+
+int Project::detected_level_code() const {
+    int lvl = 10;
+    if (!extras.is_obj()) return lvl;
+    for (auto &kv : extras.o) {
+        if (kv.first == "_meta" || !kv.second.is_obj()) continue;
+        const Json &pe = kv.second;
+        if ((pe.has("x26") && pe["x26"].is_obj() && !pe["x26"].o.empty()) ||
+            (pe.has("x26s") && pe["x26s"].is_obj() && !pe["x26s"].o.empty())) {
+            if (lvl < 15) lvl = 15;
+        }
+        if (const Json *lj = pe.find("l25"); lj && lj->is_obj()) {
+            for (auto &sk : lj->o) {
+                if (!sk.second.is_obj()) continue;
+                const Json &o = sk.second;
+                if (const Json *p28 = o.find("28"); p28 && p28->is_obj()) {
+                    if (p28->has("3")) return 35;
+                    if (!p28->o.empty() && lvl < 25) lvl = 25;
+                }
+                if ((o.has("obj") && o["obj"].is_obj() && !o["obj"].o.empty()) ||
+                    (o.has("drcs") && o["drcs"].is_obj() && !o["drcs"].o.empty())) {
+                    if (lvl < 25) lvl = 25;
+                }
+                if (const Json *p26 = o.find("26"); p26 && p26->is_obj()) {
+                    for (auto &dk : p26->o) {
+                        if (!dk.second.is_arr()) continue;
+                        for (auto &v : dk.second.a) {
+                            int tl = l25_triplet_level((int)v.num());
+                            if (tl > lvl) lvl = tl;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return lvl;
+}
+
+std::string Project::detected_level() const {
+    return teletext_level_name(detected_level_code());
+}
+
 std::string Project::row_text(const Row &b, const std::map<std::string, std::string> *over, int r, const Charset &t) const {
     int key = r >= 0 ? r : 1;
     Rows rows; rows[key] = b;
@@ -621,8 +683,23 @@ Bytes Project::to_t42(const Pages &pages, int &n) const {
                 bool any = false; for (auto &f : pg.ex.flof) if (!f.empty()) any = true;
                 if (any) { Bytes x = x27_packet(mag, pg.ex.flof); out.insert(out.end(), x.begin(), x.end()); n++; }
             }
-            // the X/26 of this subpage (its subcode's accents when they differ between subpages, else the page's)
-            if (const auto *ov = overlay(pg, &s0); ov && !ov->empty())
+            // Level 2.5 packets (X/28 & X/26) if present, else Level 1.5 X/26 text accents
+            if (const L25Packets *lp = l25(pg, &s0); lp && (!lp->x28.empty() || !lp->x26.empty())) {
+                auto emit_triplets = [&](int row_no, const std::map<int, std::array<int, 13>> &mp) {
+                    for (auto &dk : mp) {
+                        put_mrag(out, mag, row_no);
+                        out.push_back(ham::enc[dk.first & 15]);
+                        for (int ti = 0; ti < 13; ti++) {
+                            u8 e[3];
+                            ham::enc2418(dk.second[ti] >= 0 ? dk.second[ti] : 0x3FFFF, e);
+                            out.insert(out.end(), e, e + 3);
+                        }
+                        n++;
+                    }
+                };
+                emit_triplets(28, lp->x28);
+                emit_triplets(26, lp->x26);
+            } else if (const auto *ov = overlay(pg, &s0); ov && !ov->empty())
                 for (auto &q : x26_packets(mag, *ov)) { out.insert(out.end(), q.begin(), q.end()); n++; }
             for (auto &rb : s.rows) {
                 if (rb.first < 1 || rb.first > 24) continue;
@@ -652,6 +729,44 @@ static Json versions_for_html(const Project &P, const Page &pg) {
             Json xo = Json::object();
             for (auto &kv : x) xo[fmt("%d,%d", kv.first.first, kv.first.second)] = kv.second;
             v["x"] = xo;
+        }
+        if (const L25Packets *lp = P.l25(pg, &s); lp && (!lp->x26.empty() || !lp->x28.empty())) {
+            Json lj = Json::object();
+            auto pack_t = [](const std::map<int, std::array<int, 13>> &m) {
+                Json o = Json::object();
+                for (auto &dk : m) { Json a = Json::array(); for (int tv : dk.second) a.push(tv); o[std::to_string(dk.first)] = a; }
+                return o;
+            };
+            if (!lp->x26.empty()) lj["26"] = pack_t(lp->x26);
+            if (!lp->x28.empty()) lj["28"] = pack_t(lp->x28);
+            if (!lp->objects.empty()) {
+                Json oo = Json::object();
+                for (auto &ok : lp->objects) {
+                    Json a = Json::array(); a.push(ok.second.type);
+                    for (int tv : ok.second.triplets) a.push(tv);
+                    oo[std::to_string(ok.first)] = a;
+                }
+                lj["obj"] = oo;
+            }
+            if (!lp->drcs.empty()) {
+                Json dd = Json::object();
+                static const char HEX[] = "0123456789ABCDEF";
+                for (auto &dk : lp->drcs) {
+                    Json a = Json::array(); a.push(dk.second.mode);
+                    std::string h; h.reserve(120);
+                    for (uint8_t pv : dk.second.px) h.push_back(HEX[pv & 15]);
+                    a.push(h); dd[std::to_string(dk.first)] = a;
+                }
+                lj["drcs"] = dd;
+            }
+            auto put_dcl = [&](const char *k, const uint8_t *p, int cnt) {
+                Json a = Json::array(); for (int q = 0; q < cnt; q++) a.push((int)p[q]); lj[k] = a;
+            };
+            if (!lp->drcs.empty()) {
+                put_dcl("dc4g", lp->dclut4_g.data(), 4); put_dcl("dc4n", lp->dclut4_n.data(), 4);
+                put_dcl("dc16g", lp->dclut16_g.data(), 16); put_dcl("dc16n", lp->dclut16_n.data(), 16);
+            }
+            v["l25"] = lj;
         }
         out.push(v);
     }

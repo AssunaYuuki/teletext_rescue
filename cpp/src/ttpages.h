@@ -13,6 +13,7 @@ struct TtResult {
     int pages = 0, subpages = 0;
     std::string service;     // channel / network / time from packet 8/30, if sent
     std::string system;      // "525-line WST" or "625-line WST (DVB)"
+    std::string level;       // detected teletext level ("Level 1", "Level 1.5", "Level 2.5", "Level 3.5")
 };
 
 // stream: .t34 bytes (34 per packet) when is525, otherwise .t42 bytes (42 per packet).

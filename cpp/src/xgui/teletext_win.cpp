@@ -65,7 +65,7 @@ struct TtWin : Win {
         open_page(cur);
         quality = load_json(P.quality_path);
         std::string sl = P.service_line();
-        status(fmt("%zu pages \xC2\xB7 ", ids.size()) + P.system + (sl.empty() ? "" : " \xC2\xB7 " + sl));
+        status(fmt("%zu pages \xC2\xB7 ", ids.size()) + P.system + " \xC2\xB7 " + P.detected_level() + (sl.empty() ? "" : " \xC2\xB7 " + sl));
         return true;
     }
     void fill_list()
@@ -138,7 +138,7 @@ struct TtWin : Win {
         const Charset &t = P.table(&pg, &s);
         Over x = P.fitted(s.rows, P.overlay(pg, &s), t);
         RenderOpts o;
-        o.reveal = reveal; o.flash_on = flash_on; o.tv = tv; o.codes = codes; o.cursor_r = cursor_r; o.cursor_c = cursor_c;
+        o.reveal = reveal; o.flash_on = flash_on; o.tv = tv; o.codes = codes; o.cursor_r = cursor_r; o.cursor_c = cursor_c; o.l25 = P.l25(pg, &s);
         return render_teletext(s.rows, t, P.table2(&pg), &x, o, &last_flash, &last_box);
     }
     void draw_page(bool keep_flash = false)
@@ -514,6 +514,7 @@ struct TtWin : Win {
             const Version &s = snap();
             auto r = s.rows.find(cursor_r);
             wrapped(MUTED, fmt("row %d, column %d", cursor_r, cursor_c) + (r != s.rows.end() ? fmt(", code 0x%02x", r->second[cursor_c]) : ", no row") +
+                               " \xC2\xB7 " + P.page_level(pg, &s) +
                                fmt(" \xC2\xB7 received %d times, subpages %d", pg.ex.tx, pg.ex.subpages) + (s.t > 0 ? "  \xC2\xB7  " + ui::rec_time(s.t) + " into the recording" : ""));
         }
         wrapped(DIM, "Click a character and type. Arrows \xE2\x80\x94 move, Backspace/Delete \xE2\x80\x94 erase, Enter \xE2\x80\x94 next row, PageUp/PageDown \xE2\x80\x94 neighbouring pages.");

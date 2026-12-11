@@ -682,8 +682,10 @@ struct LiveWin : Win {
             ImGui::PushStyleColor(ImGuiCol_Text, MUTED);
             ImGui::TextUnformatted(vbiInfoStr.empty() ? "VBI lines" : vbiInfoStr.c_str());
             ImGui::SameLine(0, px(14));
-            ImGui::Text("%lld frames  %lld dropped  %.0f packets/s  %zu pages",
-                (long long)snap.frames, (long long)snap.dropped, snap.packetsPerSecond, snap.list.size());
+            ImGui::Text("%lld frames  %lld dropped  %.0f packets/s  %zu pages%s%s",
+                (long long)snap.frames, (long long)snap.dropped, snap.packetsPerSecond, snap.list.size(),
+                (snap.packets > 0 || snap.packetsPerSecond > 0) ? "  \xC2\xB7  " : "",
+                (snap.packets > 0 || snap.packetsPerSecond > 0) ? teletext_level_name(snap.teletextLevel) : "");
             ImGui::PopStyleColor();
         }
         if (!statusMsg.empty()) { ImGui::PushStyleColor(ImGuiCol_Text,MUTED); ImGui::TextUnformatted(statusMsg.c_str()); ImGui::PopStyleColor(); }

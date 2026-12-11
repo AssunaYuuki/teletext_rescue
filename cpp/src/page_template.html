@@ -14,6 +14,6 @@ V.forEach((s,i)=>{
  if(V.length>1){const d=document.createElement('div');d.className='v';d.textContent=s.label||('Версия '+(i+1)+'/'+V.length);W.appendChild(d)}
  const cv=document.createElement('canvas');cv.width=480;cv.height=500;W.appendChild(cv);
  const rows={};for(const k in s.rows)rows[+k]=s.rows[k];
- TT.render(cv.getContext('2d'),rows,{reveal:false,over:s.x,cs:X.cs,cs2:X.cs2,flashOn:true});
+ TT.render(cv.getContext('2d'),rows,{reveal:false,over:s.x,l25:s.l25,cs:X.cs,cs2:X.cs2,flashOn:true});
 });
 </script></body></html>

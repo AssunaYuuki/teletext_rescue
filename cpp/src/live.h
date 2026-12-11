@@ -88,6 +88,7 @@ struct LivePage {
     int64_t frame = 0;       // last frame a row of it arrived
     int errors = 0;          // bytes that failed parity in the last transmission
     int counter = 0, of = 0; // the page's own "NN/MM" (a carousel under one subcode), 0 = none
+    int level = 10;          // teletext level: 10=Level 1, 15=Level 1.5, 25=Level 2.5, 35=Level 3.5
     int64_t tx = 0;          // the page's transmission (counted per page) that last went into this subpage
     std::map<int, uint64_t> bad;   // while received: columns of a row that failed parity (bit per column)
     // a subpage: up to 3 readings of every character with their votes (value, count); the row shows the
@@ -128,6 +129,7 @@ struct LiveSnapshot {
     std::string charset;                        // character set of the service, guessed from all its pages
     std::string channel;                        // name in the page headers (words every header carries)
     int ni = -1;                                // network identification code from packet 8/30 format 1
+    int teletextLevel = 10;                     // highest teletext level seen on this channel (10/15/25/35)
     size_t t42Packets = 0;                      // packets written to the .t42 of the recording
     std::string captions;                       // CC1 text, last lines
     std::string vps, wss;                       // the VPS label (line 16) and WSS (line 23) read, "" = none
@@ -351,7 +353,7 @@ private:
         bool hasClock = false;
         std::string service, charset;
         int64_t charsetAt = -1000;
-        int national = 0, ni = -1;
+        int national = 0, ni = -1, teletextLevel = 10;
         std::map<std::string, std::set<int>> headerWords;
         std::set<int> headerPages;
         std::string lastHeaderText;
@@ -427,6 +429,7 @@ private:
     FILE* raw_ = nullptr;
     size_t t42Packets_ = 0;
     int ni_ = -1;
+    int ttLevel_ = 10;
     std::map<std::string, std::set<int>> headerWords_;   // header word (raw codes) -> pages that carry it
     std::set<int> headerPages_;
     std::string lastHeaderText_;

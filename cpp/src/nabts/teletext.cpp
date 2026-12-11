@@ -510,6 +510,435 @@ std::vector<Cell> level1_cells(const Rows &rows, const Charset &t, const Charset
     return out;
 }
 
+// ================================================================ Level 2.5 (ETSI EN 300 706 §9.4.2, §12.3, §12.4)
+static const uint32_t DEFAULT_CLUT[32] = {
+    // CLUT 0: standard Level 1 colours
+    0x000000, 0xFF0000, 0x00FF00, 0xFFFF00, 0x0000FF, 0xFF00FF, 0x00FFFF, 0xFFFFFF,
+    // CLUT 1: half-intensity defaults (entry 8 = transparent/black)
+    0x000000, 0x770000, 0x007700, 0x777700, 0x000077, 0x770077, 0x007777, 0x777777,
+    // CLUT 2: EN 300 706 Table 30 defaults
+    0xFF0055, 0xFF7700, 0x00FF77, 0xFFFFBB, 0x00CCAA, 0x550000, 0x665522, 0xCC7777,
+    // CLUT 3: EN 300 706 Table 30 defaults
+    0x333333, 0xFF7777, 0x77FF77, 0xFFFF77, 0x7777FF, 0xFF77FF, 0x77FFFF, 0xDDDDDD,
+};
+
+static int l25_bits(const std::array<int, 13> &tr, int lo1, int hi1) {
+    int val = 0;
+    for (int b = lo1; b <= hi1; b++) {
+        int idx = (b - 1) / 18;
+        int bit = (b - 1) % 18;
+        int t = (idx >= 0 && idx < 13 && tr[idx] >= 0) ? tr[idx] : 0;
+        if ((t >> bit) & 1) val |= (1 << (b - lo1));
+    }
+    return val;
+}
+
+static uint32_t l25_rgb12(int c12) {
+    uint32_t r = (uint32_t)((c12 & 0xF) * 17);
+    uint32_t g = (uint32_t)(((c12 >> 4) & 0xF) * 17);
+    uint32_t b = (uint32_t)(((c12 >> 8) & 0xF) * 17);
+    return (r << 16) | (g << 8) | b;
+}
+
+std::vector<Cell> level25_cells(const Rows &rows, const Charset &t, const Charset *t2, const Over *over,
+                                const L25Packets *l25, L25Palette *pal_out,
+                                bool *has_flash_out, bool *has_box_out) {
+    L25Palette pal;
+    for (int i = 0; i < 32; i++) pal.clut[i] = DEFAULT_CLUT[i];
+    for (int r = 0; r < 25; r++) pal.row_col[r] = 0;
+
+    if (!l25 || (l25->x26.empty() && l25->x28.empty())) {
+        if (pal_out) *pal_out = pal;
+        return level1_cells(rows, t, t2, over, has_flash_out, has_box_out);
+    }
+    pal.dclut4_g = l25->dclut4_g;
+    pal.dclut4_n = l25->dclut4_n;
+    pal.dclut16_g = l25->dclut16_g;
+    pal.dclut16_n = l25->dclut16_n;
+
+    // 1. Parse X/28/0 and X/28/4 (EN 300 706 §9.4.2.1 & §9.4.2.2)
+    static const int REMAP_FG[8] = {0, 0, 0, 8, 8, 16, 16, 16};
+    static const int REMAP_BG[8] = {0, 8, 16, 8, 16, 8, 16, 24};
+    int def_row_col = 0;
+    auto apply_x28 = [&](const std::array<int, 13> &tr, int clut_base, bool apply_globals) {
+        if (tr[0] < 0) return;
+        int page_fn = l25_bits(tr, 1, 4);
+        if (page_fn != 0) return;   // only LOP (Level One Page) format 1
+        pal.active = true;
+        if (apply_globals) {
+            bool left_en = l25_bits(tr, 22, 22) != 0;
+            bool right_en = l25_bits(tr, 23, 23) != 0;
+            int lcols = l25_bits(tr, 25, 28);
+            if (left_en) {
+                pal.left_cols = (lcols == 0) ? 16 : lcols;
+                pal.right_cols = right_en ? std::max(0, 16 - pal.left_cols) : 0;
+            } else if (right_en) {
+                pal.left_cols = 0;
+                pal.right_cols = 16;
+            }
+        }
+        for (int ci = 0; ci < 16; ci++) {
+            int c12 = l25_bits(tr, 29 + ci * 12, 29 + ci * 12 + 11);
+            pal.clut[clut_base + ci] = l25_rgb12(c12);
+        }
+        if (apply_globals) {
+            pal.screen_col = l25_bits(tr, 221, 225);
+            def_row_col = l25_bits(tr, 226, 230);
+            // EN 300 706 §9.4.2.1 / §12.3.1: Row 0 (page header) defaults to black unless Address Display Row 0 (mode 0x07) sets it
+            pal.row_col[0] = 0;
+            for (int r = 1; r < 25; r++) pal.row_col[r] = def_row_col;
+            pal.black_bg_sub = l25_bits(tr, 231, 231) != 0;
+            int remap = l25_bits(tr, 232, 234) & 7;
+            pal.fg_remap = REMAP_FG[remap];
+            pal.bg_remap = REMAP_BG[remap];
+        }
+    };
+    auto it28_4 = l25->x28.find(4);
+    auto it28_0 = l25->x28.find(0);
+    if (it28_4 != l25->x28.end()) apply_x28(it28_4->second, 0, it28_0 == l25->x28.end());
+    if (it28_0 != l25->x28.end()) apply_x28(it28_0->second, 16, true);
+    else {
+        // Early pre-standard Softel Level 2.5 CLUT (X/28/2: 16x12-bit RGB starting at bit 19, e.g. EuroNews 1996 P389)
+        auto it28_2 = l25->x28.find(2);
+        if (it28_2 != l25->x28.end() && it28_2->second[0] == 0) {
+            pal.active = true;
+            for (int ci = 0; ci < 16; ci++) {
+                int c12 = l25_bits(it28_2->second, 19 + ci * 12, 19 + ci * 12 + 11);
+                pal.clut[16 + ci] = l25_rgb12(c12);
+            }
+            pal.black_bg_sub = true;
+        }
+    }
+
+    // 2. Parse X/26/0..15 triplets + Local / POP / GPOP Objects (EN 300 706 §12.3.1 & §13)
+    // Columns 0..39 = main page, columns 40..55 = side panels (right panel 40..40+right_cols-1, left panel 56-left_cols..55)
+    struct CellEnh {
+        int fg = -1, bg = -1;
+        int mosaic = 0, g3 = 0, drcs = -1;
+        std::string text;
+        bool has_attr = false;
+        bool dh = false, dw = false, box = false, conceal = false, invert = false, underline = false;
+        int flash_mode = -1;
+        bool passive = false;   // from Passive/Adaptive object: does not leak attributes rightwards
+    };
+    std::array<std::array<CellEnh, 56>, 25> enh;
+
+    // Helper: process a stream of triplets with origin offset (orig_r, orig_c) and object type (0=page, 1=Active, 2=Adaptive, 3=Passive)
+    std::function<void(const std::vector<int>&, int, int, int, int)> run_triplets;
+    run_triplets = [&](const std::vector<int> &stream, int orig_r, int orig_c, int otype, int depth) {
+        if (depth > 3) return;
+        int cur_row = (otype == 0) ? -1 : orig_r;
+        int cur_col = (otype == 0) ? 0 : orig_c;
+        int mod_r = 0, mod_c = 0;
+        bool has_mod = false;
+        // For Adaptive/Passive objects: track object-local attributes so they apply within the object without polluting the page
+        int obj_fg = (otype == 3) ? (pal.fg_remap + 7) : -1;
+        int obj_bg = (otype == 3) ? (pal.bg_remap + 0) : -1;
+        for (int v : stream) {
+            if (v < 0) { cur_row = -1; has_mod = false; continue; }
+            int addr = v & 0x3F;
+            int mode = (v >> 6) & 0x1F;
+            int data = (v >> 11) & 0x7F;
+            if (addr >= 40) {
+                if (mode == 0x1F) break;                          // Termination marker
+                else if (mode == 0x10) {                          // Origin Modifier (applies to next Invoke Object)
+                    mod_r = addr - 40;
+                    mod_c = data;
+                    has_mod = true;
+                    continue;
+                } else if (mode >= 0x11 && mode <= 0x13) {        // Invoke Active (0x11) / Adaptive (0x12) / Passive (0x13) Object
+                    int inv_type = mode - 0x10;
+                    int src = (addr >> 3) & 3;                    // 1=Local, 2=POP, 3=GPOP
+                    int N9 = ((addr & 3) << 7) | data;
+                    int base_r = (cur_row >= 0 ? cur_row : 0) + (has_mod ? mod_r : 0);
+                    int base_c = cur_col + (has_mod ? mod_c : 0);
+                    has_mod = false;
+                    if (src == 1) {                               // Local Object in this page's X/26 packets
+                        int dc0 = (N9 >> 4) & 0xF;
+                        int ti0 = N9 & 0xF;
+                        std::vector<int> sub_tr;
+                        for (auto it = l25->x26.find(dc0); it != l25->x26.end(); ++it) {
+                            int start_k = (it->first == dc0) ? ti0 : 0;
+                            bool stop = false;
+                            for (int k = start_k; k < 13; k++) {
+                                int tv = it->second[k];
+                                if (tv < 0) { stop = true; break; }
+                                int ta = tv & 0x3F, tm = (tv >> 6) & 0x1F;
+                                if (ta >= 40 && tm == 0x1F) { stop = true; break; }
+                                if (sub_tr.empty() && ta >= 40 && tm >= 0x15 && tm <= 0x17) continue;
+                                sub_tr.push_back(tv);
+                            }
+                            if (stop || sub_tr.size() > 120) break;
+                        }
+                        if (!sub_tr.empty()) {
+                            pal.active = true;
+                            run_triplets(sub_tr, base_r, base_c, inv_type, depth + 1);
+                        }
+                    } else if (src == 2 || src == 3) {            // POP / GPOP Object
+                        int key = (src << 12) | (inv_type << 9) | N9;
+                        auto oit = l25->objects.find(key);
+                        if (oit != l25->objects.end()) {
+                            pal.active = true;
+                            run_triplets(oit->second.triplets, base_r, base_c, inv_type, depth + 1);
+                        }
+                    }
+                    continue;
+                }
+                has_mod = false;
+                if (mode == 0x00) {                               // Full Screen Colour
+                    if (otype == 0 && (data & 0x60) == 0) { pal.screen_col = data & 0x1F; pal.active = true; }
+                } else if (mode == 0x01) {                        // Full Row Colour
+                    int rrel = (addr == 40) ? (otype == 0 ? 24 : 0) : (addr - 40);
+                    cur_row = orig_r + rrel;
+                    cur_col = orig_c;
+                    if (otype == 0 && cur_row >= 0 && cur_row < 25) {
+                        if ((data & 0x60) == 0x00) { pal.row_col[cur_row] = data & 0x1F; pal.active = true; }
+                        else if ((data & 0x60) == 0x60) {
+                            for (int rr = cur_row; rr < 25; rr++) pal.row_col[rr] = data & 0x1F;
+                            pal.active = true;
+                        }
+                    }
+                } else if (mode == 0x04) {                        // Set Active Position
+                    int rrel = (addr == 40) ? (otype == 0 ? 24 : 0) : (addr - 40);
+                    cur_row = orig_r + rrel;
+                    cur_col = orig_c + ((data < 56) ? data : 0);
+                } else if (mode == 0x07) {                        // Address Display Row 0
+                    cur_row = orig_r;
+                    cur_col = orig_c;
+                    if (otype == 0) {
+                        if ((data & 0x60) == 0x00) { pal.row_col[0] = data & 0x1F; pal.active = true; }
+                        else if ((data & 0x60) == 0x60) {
+                            for (int rr = 0; rr < 25; rr++) pal.row_col[rr] = data & 0x1F;
+                            pal.active = true;
+                        }
+                    }
+                }
+            } else {
+                has_mod = false;
+                int tr_col = orig_c + addr;
+                if (cur_row < 0 || cur_row >= 25 || tr_col < 0 || tr_col >= 56) continue;
+                cur_col = tr_col;
+                CellEnh &e = enh[cur_row][cur_col];
+                bool is_pass = (otype == 2 || otype == 3);
+                if (is_pass) e.passive = true;
+                if (mode == 0x00) {                               // Foreground Colour
+                    if ((data & 0x60) == 0) {
+                        if (is_pass) obj_fg = data & 0x1F;
+                        e.fg = data & 0x1F;
+                        pal.active = true;
+                    }
+                } else if (mode == 0x01) {                        // G1 Block Mosaic
+                    if (data >= 0x20) {
+                        e.mosaic = data; e.g3 = 0; e.drcs = -1; e.text.clear(); pal.active = true;
+                        if (is_pass) { if (e.fg < 0 && obj_fg >= 0) e.fg = obj_fg; if (e.bg < 0 && obj_bg >= 0) e.bg = obj_bg; }
+                    }
+                } else if (mode == 0x02 || mode == 0x0B) {        // G3 Line Drawing / Smoothed Mosaic
+                    if (data >= 0x20) {
+                        e.g3 = data; e.mosaic = 0; e.drcs = -1; e.text.clear(); pal.active = true;
+                        if (is_pass) { if (e.fg < 0 && obj_fg >= 0) e.fg = obj_fg; if (e.bg < 0 && obj_bg >= 0) e.bg = obj_bg; }
+                    }
+                } else if (mode == 0x03) {                        // Background Colour
+                    if ((data & 0x60) == 0) {
+                        if (is_pass) obj_bg = data & 0x1F;
+                        e.bg = data & 0x1F;
+                        pal.active = true;
+                    }
+                } else if (mode == 0x07) {                        // Additional Flash Functions
+                    e.flash_mode = data & 0x1F;
+                } else if (mode == 0x09) {                        // G0 Character
+                    if (data >= 0x20) {
+                        e.text = from_cp(t[data - 0x20]); e.mosaic = 0; e.g3 = 0; e.drcs = -1;
+                        if (is_pass) { if (e.fg < 0 && obj_fg >= 0) e.fg = obj_fg; if (e.bg < 0 && obj_bg >= 0) e.bg = obj_bg; }
+                    }
+                } else if (mode == 0x0C) {                        // Display Attributes
+                    e.has_attr = true;
+                    e.dh = (data & 0x01) != 0;
+                    e.box = (data & 0x02) != 0;
+                    e.conceal = (data & 0x04) != 0;
+                    e.invert = (data & 0x10) != 0;
+                    e.underline = (data & 0x20) != 0;
+                    e.dw = (data & 0x40) != 0;
+                    pal.active = true;
+                } else if (mode == 0x0D) {                        // DRCS Character Invocation
+                    int norm = (data >> 6) & 1;
+                    int cidx = data & 0x3F;
+                    if (cidx < 48) {
+                        e.drcs = (norm << 6) | cidx;
+                        e.mosaic = 0; e.g3 = 0; e.text.clear();
+                        pal.active = true;
+                        if (is_pass) { if (e.fg < 0 && obj_fg >= 0) e.fg = obj_fg; if (e.bg < 0 && obj_bg >= 0) e.bg = obj_bg; }
+                    }
+                } else if (mode == 0x0F) {                        // G2 Supplementary Character
+                    char32_t g = g2_extract(data);
+                    if (g) {
+                        e.text = from_cp(g); e.mosaic = 0; e.g3 = 0; e.drcs = -1;
+                        if (is_pass) { if (e.fg < 0 && obj_fg >= 0) e.fg = obj_fg; if (e.bg < 0 && obj_bg >= 0) e.bg = obj_bg; }
+                    }
+                } else if (mode >= 0x10) {                        // G0 + Diacritical Mark
+                    if (mode == 0x10 && data == 0x2A) { e.text = "@"; e.mosaic = 0; e.g3 = 0; e.drcs = -1; }
+                    else if (data >= 0x20) { e.text = compose_nfc(data, diacritic_mark(mode - 0x10)); e.mosaic = 0; e.g3 = 0; e.drcs = -1; }
+                    if (is_pass) { if (e.fg < 0 && obj_fg >= 0) e.fg = obj_fg; if (e.bg < 0 && obj_bg >= 0) e.bg = obj_bg; }
+                }
+            }
+        }
+    };
+
+    {
+        std::vector<int> main_stream;
+        for (auto &kv : l25->x26)
+            for (int v : kv.second) main_stream.push_back(v);
+        run_triplets(main_stream, 0, 0, 0, 0);
+    }
+
+    if (pal_out) *pal_out = pal;
+    if (!pal.active) return level1_cells(rows, t, t2, over, has_flash_out, has_box_out);
+
+    // 3. Build cells merging Level 1 spacing attributes with Level 2.5 non-spacing enhancements (0..39 + side panels 40..55)
+    int max_col = (pal.left_cols > 0 || pal.right_cols > 0) ? 56 : 40;
+    std::vector<Cell> out;
+    bool has_flash = false, has_box = false, skip_row = false;
+    for (int r = 0; r < 25; r++) {
+        if (skip_row) { skip_row = false; continue; }
+        auto it = rows.find(r);
+        Row empty_row; empty_row.fill(0x20);
+        const Row &b = (it != rows.end()) ? it->second : empty_row;
+        bool row_has_enh = false;
+        for (int c = 0; c < max_col; c++) {
+            const auto &e = enh[r][c];
+            if (e.fg >= 0 || e.bg >= 0 || e.mosaic || e.g3 || e.drcs >= 0 || !e.text.empty() || e.has_attr) { row_has_enh = true; break; }
+        }
+        if (it == rows.end() && !row_has_enh) continue;
+
+        int fg = pal.fg_remap + 7;
+        int bg = pal.black_bg_sub ? pal.row_col[r] : (pal.bg_remap + 0);
+        bool mos = false, sep = false;
+        bool flash = false, conceal = false, hold = false, box = false;
+        bool l25_underline = false, l25_invert = false;
+        int held = 0x20; bool held_sep = false;
+        int w = 1, h = 1; const Charset *cs = &t; int prev = -1; bool skip_col = false, row_dh = false;
+        std::vector<Cell> rc;
+
+        for (int c = 0; c < max_col; c++) {
+            // Side panels (40..55): reset running attributes at boundary 40 and at left-panel boundary
+            if (c == 40 || (pal.left_cols > 0 && c == 56 - pal.left_cols)) {
+                fg = pal.fg_remap + 7;
+                bg = pal.row_col[r];
+                mos = false; sep = false; flash = false; conceal = false; hold = false;
+                l25_underline = false; l25_invert = false; w = 1; h = 1; skip_col = false;
+            }
+            int ch = (c < 40) ? (b[c] & 0x7F) : 0x20;
+            const CellEnh &e = enh[r][c];
+
+            // Level 1 Set-At control codes
+            if (ch < 0x20) {
+                if (ch == 0x09) flash = false;
+                else if (ch == 0x0C) { if (w != 1 || h != 1) held = 0x20; w = 1; h = 1; }
+                else if (ch == 0x18) conceal = true;
+                else if (ch == 0x19) sep = false;
+                else if (ch == 0x1A) sep = true;
+                else if (ch == 0x1C) bg = pal.black_bg_sub ? pal.row_col[r] : (pal.bg_remap + 0);
+                else if (ch == 0x1D) bg = fg;
+                else if (ch == 0x1E) hold = true;
+            }
+
+            // Level 2.5 non-spacing attributes (Active/page persist rightwards; Passive/Adaptive apply to this cell only)
+            int cell_fg = fg, cell_bg = bg;
+            bool cell_ul = l25_underline, cell_inv = l25_invert, cell_sep = sep;
+            bool cell_flash = flash, cell_conc = conceal, cell_box = box;
+            int cell_w = w, cell_h = h;
+            if (!e.passive) {
+                if (e.fg >= 0) fg = e.fg;
+                if (e.bg >= 0) bg = e.bg;
+                if (e.flash_mode >= 0) { flash = (e.flash_mode & 3) != 0; if (flash) has_flash = true; }
+                if (e.has_attr) {
+                    w = e.dw ? 2 : 1;
+                    h = (e.dh && r < 23) ? 2 : 1;
+                    if (h == 2) row_dh = true;
+                    box = e.box; if (box) has_box = true;
+                    conceal = e.conceal;
+                    l25_invert = e.invert;
+                    l25_underline = e.underline;
+                    sep = e.underline;
+                }
+                cell_fg = fg; cell_bg = bg; cell_ul = l25_underline; cell_inv = l25_invert;
+                cell_sep = sep; cell_flash = flash; cell_conc = conceal; cell_box = box;
+                cell_w = w; cell_h = h;
+            } else {
+                if (e.fg >= 0) cell_fg = e.fg;
+                if (e.bg >= 0) cell_bg = e.bg;
+                if (e.flash_mode >= 0) { cell_flash = (e.flash_mode & 3) != 0; if (cell_flash) has_flash = true; }
+                if (e.has_attr) {
+                    cell_w = e.dw ? 2 : 1;
+                    cell_h = (e.dh && r < 23) ? 2 : 1;
+                    if (cell_h == 2) row_dh = true;
+                    cell_box = e.box; if (cell_box) has_box = true;
+                    cell_conc = e.conceal;
+                    cell_inv = e.invert;
+                    cell_ul = e.underline;
+                    cell_sep = e.underline;
+                }
+            }
+
+            if (!skip_col) {
+                Cell cell;
+                cell.r = r; cell.c = c;
+                cell.fg = cell_inv ? cell_bg : cell_fg;
+                cell.bg = cell_inv ? cell_fg : cell_bg;
+                cell.flash = cell_flash; cell.conceal = cell_conc;
+                cell.underline = cell_ul; cell.invert = cell_inv;
+                bool has_glyph = (e.mosaic || e.g3 || e.drcs >= 0 || !e.text.empty());
+                cell.w = (ch < 0x20 && !has_glyph) ? 1 : cell_w;
+                cell.h = cell_h; cell.box = cell_box; cell.sep = cell_sep;
+
+                if (e.drcs >= 0) {
+                    cell.drcs = e.drcs; cell.text = "";
+                } else if (e.mosaic) {
+                    cell.mosaic = e.mosaic; cell.text = "";
+                } else if (e.g3) {
+                    cell.g3 = e.g3; cell.text = "";
+                } else if (!e.text.empty()) {
+                    cell.text = e.text;
+                } else if (ch < 0x20) {
+                    if (hold && mos && held != 0x20) { cell.mosaic = held; cell.sep = held_sep; cell.text = ""; }
+                } else {
+                    const std::string *ov = nullptr;
+                    if (over && c < 40) { auto o = over->find({r, c}); if (o != over->end() && !o->second.empty()) ov = &o->second; }
+                    if (mos && (ch & 0x20) && !ov) { cell.mosaic = ch; cell.text = ""; held = ch; held_sep = sep; }
+                    else cell.text = ov ? *ov : from_cp((*cs)[ch - 0x20]);
+                }
+                rc.push_back(cell);
+                if (cell.w == 2) skip_col = true;
+            } else {
+                skip_col = false;
+            }
+
+            // Level 1 Set-After control codes (main page only)
+            if (c < 40 && ch < 0x20) {
+                if (ch <= 0x07) { fg = pal.fg_remap + ch; mos = false; conceal = false; held = 0x20; }
+                else if (ch == 0x08) { flash = true; has_flash = true; }
+                else if (ch == 0x0A && prev == 0x0A) box = false;
+                else if (ch == 0x0B && prev == 0x0B) { box = true; has_box = true; }
+                else if (ch == 0x0D || ch == 0x0E || ch == 0x0F) {
+                    int nw = ch == 0x0D ? 1 : 2, nh = ch == 0x0E ? 1 : 2;
+                    if (r >= 23 && nh == 2) nh = 1;
+                    if (nw != w || nh != h) held = 0x20;
+                    w = nw; h = nh;
+                    if (h == 2) row_dh = true;
+                }
+                else if (ch >= 0x10 && ch <= 0x17) { fg = pal.fg_remap + (ch - 0x10); mos = true; conceal = false; }
+                else if (ch == 0x1B && t2) cs = (cs == &t) ? t2 : &t;
+                else if (ch == 0x1F) hold = false;
+            }
+            prev = ch;
+        }
+        if (row_dh) { for (auto &cell : rc) cell.bh = 2; skip_row = true; }
+        out.insert(out.end(), rc.begin(), rc.end());
+    }
+    if (has_flash_out) *has_flash_out = has_flash;
+    if (has_box_out) *has_box_out = has_box;
+    return out;
+}
+
 std::map<int, std::string> row_texts(const Rows &rows, const Charset &t, const Charset *t2, const Over *over) {
     auto cs = level1_cells(rows, t, t2, over);
     std::map<int, std::vector<std::string>> grid;
@@ -524,4 +953,42 @@ std::map<int, std::string> row_texts(const Rows &rows, const Charset &t, const C
         out[kv.first] = rstrip(s);
     }
     return out;
+}
+
+int l25_triplet_level(int tr) {
+    if (tr < 0) return 10;
+    int addr = tr & 0x3F;
+    int mode = (tr >> 6) & 0x1F;
+    if (addr >= 40) {
+        if (mode == 0x1F) return 10;
+        if (mode == 0x00 || mode == 0x01 || mode == 0x04 || mode == 0x07 ||
+            mode == 0x10 || mode == 0x11 || mode == 0x12 || mode == 0x13) return 25;
+        return 10;
+    }
+    if (mode == 0x00 || mode == 0x01 || mode == 0x02 || mode == 0x03 ||
+        mode == 0x07 || mode == 0x08 || mode == 0x0B || mode == 0x0C ||
+        mode == 0x0D || mode == 0x0E) return 25;
+    if (mode >= 0x0F && mode <= 0x1F) return 15;
+    return 10;
+}
+
+int l25_level_of(const L25Packets *l25, bool has_over) {
+    int lvl = has_over ? 15 : 10;
+    if (!l25) return lvl;
+    if (l25->x28.count(3)) return 35;
+    if (!l25->x28.empty() || !l25->objects.empty() || !l25->drcs.empty()) lvl = 25;
+    for (auto &kv : l25->x26) {
+        for (int v : kv.second) {
+            int tl = l25_triplet_level(v);
+            if (tl > lvl) lvl = tl;
+        }
+    }
+    return lvl;
+}
+
+const char *teletext_level_name(int lvl) {
+    if (lvl >= 35) return "Level 3.5";
+    if (lvl >= 25) return "Level 2.5";
+    if (lvl >= 15) return "Level 1.5";
+    return "Level 1";
 }

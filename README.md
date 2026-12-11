@@ -11,7 +11,7 @@ readable is decoded and opened, each service in its own window.
 
 | Service | What you get |
 |---|---|
-| **WST teletext** (625 lines, 525-line NTSC, DVB `.ts`) | pages as on a TV (Level 1), page editor, clean pages, word restoration, export to `.t42` + HTML, subtitles `.srt` |
+| **WST teletext** (625 lines, 525-line NTSC, DVB `.ts`) | pages as on a TV (Levels 1, 1.5 and 2.5: 32-colour CLUT, G3 smooth mosaics, DRCS, POP/GPOP objects, side panels), page editor, clean pages, word restoration, export to `.t42` + HTML, subtitles `.srt` |
 | **Japanese teletext** (文字多重放送, JTES / BT.653 system D) | pages exactly as the tuner drew them: kanji and kana (TU-TX100 fonts), photographic pictures, smooth mosaics, DRCS, animations, and the tunes they play |
 | **NABTS / NAPLPS** (CBS ExtraVision, NBC Teletext) | NAPLPS pages drawn as the receiver drew them, in time; HTML export |
 | **StarSight** programme guide | the guide grid with titles and descriptions (Huffman-compressed text decoded) |
@@ -33,7 +33,7 @@ processor.
 
 ## Installing and running
 
-**Windows 10/11:** run `TeletextRescue-Setup-v1.7.5.exe` (64-bit) or `TeletextRescue-Setup-v1.7.5-x86.exe`
+**Windows 10/11:** run `TeletextRescue-Setup-v1.7.6.exe` (64-bit) or `TeletextRescue-Setup-v1.7.6-x86.exe`
 (32-bit), or unpack `TeletextRescue-windows-x64.zip` or `TeletextRescue-windows-x86.zip`.
 
 **File → Open .vbi recording…** — the recording is examined and decoded; the results are saved in one
@@ -46,10 +46,10 @@ and **Export everything decoded…** writes all results into a folder.
 the first time: right click → Open, or `xattr -dr com.apple.quarantine "Teletext Rescue.app" trcli`.
 
 The app checks GitHub Releases at startup. Use **Help → Check for updates** to check again. The update
-window displays the release notes. On Windows, an installed copy automatically downloads the matching
-Setup with an animated progress bar and verifies its SHA-256. Select **Install update** to open Setup.
-Portable builds open the matching package in the browser. On Linux and macOS the release check uses
-`curl`.
+window displays the release notes. On Windows, both installed builds and unpacked portable `.zip` builds
+automatically download the matching release package with an animated progress bar and verify its SHA-256:
+installed builds launch Setup, while portable builds unpack, replace their files in place, and restart
+automatically. On Linux and macOS the release check uses `curl`.
 
 **Command line** (all systems): `trcli`, the same decoders without windows:
 

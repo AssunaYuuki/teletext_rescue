@@ -133,6 +133,7 @@ static std::vector<Version> subpage_versions(const Project& P, const Page& pg)
         Version r;
         r.s = s;
         r.rot = last->rot;
+        r.nat = last->nat;
         r.t = last->t;
         r.n = 0;
         r.full = true;
@@ -435,10 +436,11 @@ std::string exportResult(const DecodeResult& r, const std::string& dir, Progress
                 auto vs = subpage_versions(P, kv.second);
                 if (vs.empty()) vs = kv.second.versions;
                 for (size_t k = 0; k < vs.size(); k++) {
-                    const Charset& t = P.table(&kv.second);
+                    const Charset& t = P.table(&kv.second, &vs[k]);
                     Over x = P.fitted(vs[k].rows, P.overlay(kv.second, &vs[k]), t);
                     RenderOpts o;
                     o.reveal = true;
+                    o.l25 = P.l25(kv.second, &vs[k]);
                     Image im = render_teletext(vs[k].rows, t, P.table2(&kv.second), &x, o);
                     png_save(path_join(png, kv.first + (vs.size() > 1 ? fmt("_%zu", k + 1) : "") + ".png"), im.scaled(im.w * 2, im.h * 2));
                 }
@@ -460,8 +462,8 @@ std::string exportResult(const DecodeResult& r, const std::string& dir, Progress
                 if (kv.second.deleted) continue;
                 auto vs = subpage_versions(P, kv.second);
                 if (vs.empty()) vs = kv.second.versions;
-                const Charset& t = P.table(&kv.second);
                 for (size_t k = 0; k < vs.size(); k++) {
+                    const Charset& t = P.table(&kv.second, &vs[k]);
                     std::string txt;
                     int rows = 0;
                     for (int r = 0; r < 25; r++) {
@@ -469,6 +471,8 @@ std::string exportResult(const DecodeResult& r, const std::string& dir, Progress
                         if (ri == vs[k].rows.end()) continue;
                         std::string line = P.row_text(ri->second, P.overlay(kv.second, &vs[k]), r, t);
                         if (line.empty()) continue;
+                        // Arabic is held in screen order: LRO ... PDF keeps a text viewer from turning it round again
+                        for (char32_t c : to_u32(line)) if (is_arabic(c)) { line = "\xE2\x80\xAD" + line + "\xE2\x80\xAC"; break; }
                         rows++;
                         txt += line + "\n";
                     }

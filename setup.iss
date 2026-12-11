@@ -2,7 +2,7 @@
 ; Сначала: ninja в cppuild, затем strip TeletextRescue.exe и trcli.exe в dist\Teletext Rescue <версия>\n; Потом:   ISCC.exe setup.iss  -> dist\TeletextRescue-Setup-<версия>.exe
 
 #define AppName "Teletext Rescue"
-#define AppVersion "1.7.5"
+#define AppVersion "1.7.6"
 ; ISCC /DArch=x86 setup.iss: the 32-bit build
 #ifndef Arch
 #define Arch "x64"

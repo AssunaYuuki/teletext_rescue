@@ -1045,6 +1045,7 @@ using namespace ui;
 
 int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR, int show)
 {
+    cleanupOldExecutable();
     ui::init(hi);
     App app;
     app.create(L"TRMain", "Teletext Rescue " TR_VERSION, WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, 1320, 920);

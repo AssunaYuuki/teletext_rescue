@@ -591,7 +591,7 @@ void LiveDecoder::reset(const VbiGeometry& g)
     for (int& o : open_) o = -1;
     rowOrder_ = {};
     hasHeader_ = false; service_.clear(); cc_.clear(); charset_.clear(); charsetAt_ = -1000;
-    ni_ = -1; headerWords_.clear(); headerPages_.clear(); lastHeaderText_.clear();
+    ni_ = -1; ttLevel_ = 10; headerWords_.clear(); headerPages_.clear(); lastHeaderText_.clear();
     stores_.clear(); chanKey_.clear(); viewKey_.clear(); chanPackets_.clear(); chanVpsName_.clear(); chanStation_.clear(); chanCountry_.clear();
     chanParent_.clear(); chanCodes_.clear(); chanAmbig_.clear(); for (auto& m : chanSec_) m.clear(); chanLink_.clear(); chanDom_.clear();
     chanHdrCount_.clear(); chanStationText_.clear(); vpsRun_ = 0; vpsRunCode_.clear(); lastStation_.clear(); hdrCode_.clear(); stationRun_ = 0; lastNi_ = -1; niRun_ = 0;
@@ -1650,6 +1650,41 @@ void LiveDecoder::packet(const uint8_t* p, bool identifyFromHeader)
         put(row, p);
         return;
     }
+    if ((row == 26 || row == 27 || row == 28 || row == 29) && ham::dec[p[0]] >= 0 && ham::dec[p[1]] >= 0 && ham::dec[p[2]] >= 0) {
+        int dc = ham::dec[p[2]];
+        int det = 10;
+        if (row == 28 || row == 29) {
+            if (dc == 0 || dc == 1 || (row == 28 && dc == 2) || dc == 3 || dc == 4) {
+                int ok = 0, t0 = -1;
+                for (int k = 0; k < 13; k++) {
+                    int v = ham::h2418(p[3 + 3 * k], p[4 + 3 * k], p[5 + 3 * k]);
+                    if (v >= 0) { ok++; if (k == 0) t0 = v; }
+                }
+                if (ok >= 10 && (dc != 2 || t0 == 0)) det = (dc == 3) ? 35 : 25;
+            }
+        } else if (row == 27) {
+            if (dc == 4 || dc == 5) {
+                int ok = 0;
+                for (int k = 0; k < 13; k++)
+                    if (ham::h2418(p[3 + 3 * k], p[4 + 3 * k], p[5 + 3 * k]) >= 0) ok++;
+                if (ok >= 10) det = 25;
+            }
+        } else if (row == 26) {
+            int ok = 0, maxl = 10;
+            for (int k = 0; k < 13; k++) {
+                int v = ham::h2418(p[3 + 3 * k], p[4 + 3 * k], p[5 + 3 * k]);
+                if (v >= 0) { ok++; maxl = std::max(maxl, l25_triplet_level(v)); }
+            }
+            if (ok >= 10) det = maxl;
+        }
+        if (det > 10) {
+            if (det > ttLevel_) ttLevel_ = det;
+            if (row != 29 && open_[m] >= 0) {
+                auto pit = pages_[open_[m]].find(kLiveReceiving);
+                if (pit != pages_[open_[m]].end() && det > pit->second.level) pit->second.level = det;
+            }
+        }
+    }
     if (m == 0 && row == 30) {   // 8/30 format 1: status display in bytes 22..41
         int dc = fix[p[2]];
         if (dc < 0 || dc > 1) return;
@@ -1882,6 +1917,7 @@ void LiveDecoder::closePage(int m)
     bool fresh = ex == subs.end();
     LivePage& p = fresh ? subs[key] : ex->second;
     if (fresh) { p = t; p.rows.clear(); p.votes.clear(); }
+    if (t.level > p.level) p.level = t.level;
     p.bad.clear();
     // every character read cleanly votes; the reading with the most votes is shown. A new reading pushes out
     // the weakest and weakens the others, so a changed page (a new edition) wins after 2 transmissions, a tape
@@ -2332,7 +2368,7 @@ void LiveDecoder::swapStore(Store& s)
     for (int k = 0; k < 8; k++) std::swap(clock_[k], s.clock[k]);
     std::swap(hasClock_, s.hasClock);
     std::swap(service_, s.service); std::swap(charset_, s.charset); std::swap(charsetAt_, s.charsetAt);
-    std::swap(national_, s.national); std::swap(ni_, s.ni);
+    std::swap(national_, s.national); std::swap(ni_, s.ni); std::swap(ttLevel_, s.teletextLevel);
     std::swap(headerWords_, s.headerWords); std::swap(headerPages_, s.headerPages); std::swap(lastHeaderText_, s.lastHeaderText);
     std::swap(chanPackets_, s.packets);
     std::swap(chanVpsName_, s.vpsName); std::swap(chanStation_, s.station); std::swap(chanCountry_, s.country);
@@ -2351,6 +2387,7 @@ void LiveDecoder::mergeStore(Store& d, Store& s)
     if (d.service.empty()) d.service = s.service;
     if (d.charset.empty()) d.charset = s.charset;
     if (d.vpsName.empty()) d.vpsName = s.vpsName;
+    if (s.teletextLevel > d.teletextLevel) d.teletextLevel = s.teletextLevel;
     if (d.station.empty()) d.station = s.station;
     if (d.country.empty()) d.country = s.country;
     if (d.lastHeaderText.empty()) d.lastHeaderText = s.lastHeaderText;
@@ -2627,6 +2664,7 @@ void LiveDecoder::snapshot(LiveSnapshot& s, int page, bool listAllPages)
                                       : wst_service_charset(service_ + " " + lastHeaderText_);
     if (!hint.empty()) s.charset = hint;
     s.ni = ni_;
+    s.teletextLevel = archived ? archived->teletextLevel : ttLevel_;
     s.t42Packets = t42Packets_;
     s.channel.clear();
     if (headerPages_.size() >= 5) {   // words in at least 60 % of the pages, in the order of the last header
