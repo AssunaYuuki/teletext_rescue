@@ -313,7 +313,9 @@ struct TeletextWin : Window {
         for (auto &p : ids) {
             Page &pg = pages[p]; std::string title = P.page_title(pg, p);
             if (!f.empty() && p.find(f) == std::string::npos && lower(title).find(f) == std::string::npos) continue;
-            std::string nt = pg.ex.boxed ? "service" : ""; if (pg.deleted) nt = "deleted";
+            std::string nt = P.page_level(pg, pg.versions.empty() ? nullptr : &pg.versions[0]);
+            if (pg.ex.boxed) nt += " \xC2\xB7 service";
+            if (pg.deleted) nt = "deleted";
             items.push_back({p, title, nt, pg.ex.tx, pg.versions.size()});
         }
         std::stable_sort(items.begin(), items.end(), [&](const It &a, const It &b) {
@@ -403,17 +405,20 @@ struct TeletextWin : Window {
         Page view = pg; view.versions = versions();
         set_text(vinfo, P.version_label(view, std::min(ver, view.versions.size() - 1)));
         if (!last_box && checked(c_tv)) status("this page has no boxes \xE2\x80\x94 on a TV screen its text is not shown");
-        std::string nt = P.service_note(pg);
+        const Version &s = snap();
+        std::string plvl = P.page_level(pg, &s);
+        std::string nt = plvl;
+        std::string sn = P.service_note(pg);
+        if (!sn.empty()) nt += "  \xC2\xB7  " + sn;
         if (pg.deleted) nt = "page deleted (will not be exported)";
         std::string sv = P.service_line();
         if (!sv.empty()) nt = nt.empty() ? sv : nt + "  \xC2\xB7  " + sv;
         set_text(note, nt);
         for (int i = 0; i < 5; i++) set_text(keys[i], i < (int)pg.ex.flof.size() ? pg.ex.flof[i] : "");
         kpage = cur;
-        const Version &s = snap();
         auto r = s.rows.find(cursor_r);
         set_text(stat, fmt("row %d, column %d", cursor_r, cursor_c) + (r != s.rows.end() ? fmt(", code 0x%02x", r->second[cursor_c]) : ", no row") +
-                           " \xC2\xB7 " + P.page_level(pg, &s) +
+                           " \xC2\xB7 " + plvl +
                            fmt(" \xC2\xB7 received %d times, subpages %d", pg.ex.tx, pg.ex.subpages) +
                            (s.t > 0 ? "  \xC2\xB7  " + rec_time(s.t) + " into the recording" : ""));
     }

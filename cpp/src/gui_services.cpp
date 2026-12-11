@@ -361,26 +361,38 @@ struct GuideWin : Window {
 // ================================================================ CC captions
 struct CapWin : Window {
     ResultPtr R;
-    struct Ln { std::string svc, text, time; };
+    struct Ln { std::string svc, text, time; int64_t frame = -1; };
     std::vector<Ln> all;
     std::vector<std::string> svcs; std::string cur;
     std::vector<int> shown;           // indexes into all for the current service
     int sel = 0;
     Header hd; HWND summary, lst; std::vector<HWND> sbtn;
     RECT screen{};
+    const CcScreenSnap* screenFor(const std::string& svc, int64_t frame) const
+    {
+        if (frame < 0 || R->ccScreens.empty()) return nullptr;
+        const CcScreenSnap* best = nullptr;
+        for (const auto& s : R->ccScreens) {
+            if (s.svc != svc || s.cells.size() != 15 * 32) continue;
+            if (s.frame <= frame) best = &s;
+            else if (!best) { best = &s; break; }
+            else break;
+        }
+        return best;
+    }
     void load()
     {
         std::map<std::string, int> n;
         if (!R->captionCues.empty())   // with times: the tape's VITC or the place in the recording
             for (auto &c : R->captionCues) {
-                all.push_back({c.svc, c.text, captionTime(*R, c.frame)});
+                all.push_back({c.svc, c.text, captionTime(*R, c.frame), c.frame});
                 if (!n[c.svc]++) svcs.push_back(c.svc);
             }
         else
             for (auto &l : R->captions) {
                 auto c = l.find(": ");
                 if (l.rfind("---", 0) == 0 || c == std::string::npos || c > 4) continue;
-                all.push_back({l.substr(0, c), l.substr(c + 2), ""});
+                all.push_back({l.substr(0, c), l.substr(c + 2), "", -1});
                 if (!n[l.substr(0, c)]++) svcs.push_back(l.substr(0, c));
             }
         std::sort(svcs.begin(), svcs.end(), [](const std::string &a, const std::string &b) { return (a[0] == 'C') != (b[0] == 'C') ? a[0] == 'C' : a < b; });
@@ -411,13 +423,73 @@ struct CapWin : Window {
     }
     void paint(HDC dc, RECT)
     {
-        // a TV screen with the caption box: the selected line and the ones before it
+        // Full 15x32 EIA-608-B CRT screen renderer (Pop-on / Roll-up / Paint-on / Text, PAC, colors, italic, underline)
         fill(dc, screen, RGB(0x11, 0x11, 0x11));
         RECT in{screen.left + S(hwnd, 10), screen.top + S(hwnd, 10), screen.right - S(hwnd, 10), screen.bottom - S(hwnd, 10)};
         fill(dc, in, RGB(0x1d, 0x22, 0x2c));
-        HFONT cf = font(hwnd, 16, true, L"Consolas"), small = font(hwnd, 9);
-        text_out(dc, in.right - S(hwnd, 12), in.top + S(hwnd, 8), cur.empty() ? "" : cur + fmt("  \xC2\xB7  line %d of %zu", sel + 1, shown.size()), MUTED, small, TA_RIGHT);
+        HFONT small = font(hwnd, 9);
+        const CcScreenSnap* snap = (!shown.empty()) ? screenFor(cur, all[shown[sel]].frame) : nullptr;
+        std::string badge = cur.empty() ? "" : cur;
+        if (snap && ccModeName(snap->mode)[0]) badge += std::string("  \xC2\xB7  ") + ccModeName(snap->mode);
+        if (!shown.empty()) badge += fmt("  \xC2\xB7  line %d of %zu", sel + 1, shown.size());
+        text_out(dc, in.right - S(hwnd, 12), in.top + S(hwnd, 6), badge, MUTED, small, TA_RIGHT);
         if (shown.empty()) return;
+
+        if (snap) {
+            int availH = std::max(60L, (in.bottom - in.top) - S(hwnd, 26));
+            int availW = std::max(120L, (in.right - in.left) - S(hwnd, 24));
+            int cellH = std::max(10, availH / 15);
+            int cellW = std::max(7, std::min(availW / 32, (cellH * 10) / 14));
+            int gridW = cellW * 32, gridH = cellH * 15;
+            int x0 = in.left + (in.right - in.left - gridW) / 2;
+            int y0 = in.top + S(hwnd, 20) + (availH - gridH) / 2;
+            RECT tv{x0 - S(hwnd, 6), y0 - S(hwnd, 4), x0 + gridW + S(hwnd, 6), y0 + gridH + S(hwnd, 4)};
+            fill(dc, tv, RGB(0x13, 0x17, 0x1f));
+
+            LOGFONTW lf{};
+            lf.lfHeight = -std::max(9, cellH - 2);
+            lf.lfWeight = FW_BOLD;
+            lf.lfQuality = CLEARTYPE_QUALITY;
+            wcscpy(lf.lfFaceName, L"Consolas");
+            HFONT fNorm = CreateFontIndirectW(&lf);
+            lf.lfItalic = TRUE;
+            HFONT fItal = CreateFontIndirectW(&lf);
+            lf.lfItalic = FALSE; lf.lfUnderline = TRUE;
+            HFONT fUnd = CreateFontIndirectW(&lf);
+            lf.lfItalic = TRUE;
+            HFONT fItUn = CreateFontIndirectW(&lf);
+
+            auto toCol = [](uint8_t idx, bool semi) -> COLORREF {
+                uint32_t c = ccColorRgb(idx);
+                int r = (c >> 16) & 255, g = (c >> 8) & 255, b = c & 255;
+                if (semi) { r = (r + 0x13) / 2; g = (g + 0x17) / 2; b = (b + 0x1f) / 2; }
+                return RGB(r, g, b);
+            };
+            SetBkMode(dc, TRANSPARENT);
+            for (int r = 0; r < 15; r++) {
+                for (int c = 0; c < 32; c++) {
+                    const CcCell& cell = snap->cells[(size_t)r * 32 + c];
+                    if (cell.attr & kCcEmpty) continue;
+                    RECT cr{x0 + c * cellW, y0 + r * cellH, x0 + (c + 1) * cellW, y0 + (r + 1) * cellH};
+                    fill(dc, cr, toCol(cell.bg, (cell.attr & kCcSemiBg) != 0));
+                    if (cell.ch != U' ' && cell.ch != 0) {
+                        bool it = (cell.attr & kCcItalic) != 0, un = (cell.attr & kCcUnderline) != 0;
+                        HGDIOBJ old = SelectObject(dc, it ? (un ? fItUn : fItal) : (un ? fUnd : fNorm));
+                        SetTextColor(dc, toCol(cell.fg, false));
+                        wchar_t wbuf[3]; int wlen = 0;
+                        if (cell.ch < 0x10000) wbuf[wlen++] = (wchar_t)cell.ch;
+                        else { uint32_t u = cell.ch - 0x10000; wbuf[wlen++] = (wchar_t)(0xD800 | (u >> 10)); wbuf[wlen++] = (wchar_t)(0xDC00 | (u & 0x3FF)); }
+                        DrawTextW(dc, wbuf, wlen, &cr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                        SelectObject(dc, old);
+                    }
+                }
+            }
+            DeleteObject(fNorm); DeleteObject(fItal); DeleteObject(fUnd); DeleteObject(fItUn);
+            return;
+        }
+
+        // Fallback preview when only plain cues are available
+        HFONT cf = font(hwnd, 16, true, L"Consolas");
         int lh = S(hwnd, 30), n = std::min(3, sel + 1);
         int y = in.bottom - S(hwnd, 18) - n * lh;
         for (int k = sel - n + 1; k <= sel; k++) {
@@ -455,7 +527,7 @@ struct CapWin : Window {
             int x = p;
             for (HWND b : sbtn) { MoveWindow(b, x, y, S(hwnd, 64), S(hwnd, 30), TRUE); x += S(hwnd, 70); }
             if (!sbtn.empty()) y += S(hwnd, 40);
-            screen = {p, y, rc.right - p, y + S(hwnd, 170)}; y = screen.bottom + S(hwnd, 10);
+            screen = {p, y, rc.right - p, y + S(hwnd, R->ccScreens.empty() ? 170 : 270)}; y = screen.bottom + S(hwnd, 10);
             MoveWindow(summary, p, y, rc.right - 2 * p, S(hwnd, 20), TRUE); y += S(hwnd, 26);
             MoveWindow(lst, p, y, rc.right - 2 * p, std::max(0L, rc.bottom - y - p), TRUE);
             ListView_Scroll(lst, 0, -(1 << 24));          // scrolled while the list was 10 px high: back to the top

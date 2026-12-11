@@ -258,18 +258,58 @@ static bool decodeTs(const std::string& path, const DecodeOptions& opt, DecodeRe
             note(fmt("DVB subtitles: %zu pictures written to ", idx.size()) + sd);
         }
     } catch (std::exception& e) { note(std::string("DVB tables not read: ") + e.what()); }
-    if (opt.progress) opt.progress(0, "Reading teletext from the transport stream");
+    if (opt.progress) opt.progress(0, "Reading VBI / teletext from the transport stream");
     Progress pr;
-    pr.on_progress = [&](long long a, long long b, const std::string&) { if (opt.progress && b) opt.progress((double)a / b, "Reading teletext from the transport stream"); };
-    std::vector<Packet42> pk;
+    pr.on_progress = [&](long long a, long long b, const std::string&) { if (opt.progress && b) opt.progress((double)a / b, "Reading VBI / teletext from the transport stream"); };
+    DvbVbiData vbi;
     try {
-        pk = ts_teletext_packets(path, pr);
+        vbi = ts_vbi_extract(path, pr);
     } catch (std::exception& e) {
         err = e.what();
         return false;
     }
-    note("DVB teletext (EN 300 472): " + std::to_string(pk.size()) + " packets");
-    if (pk.empty()) {   // no teletext: the stream's tables are still the result
+    const auto& pk = vbi.teletext;
+    note("DVB teletext (EN 300 472 / EN 301 775): " + std::to_string(pk.size()) + " packets" +
+         (vbi.invTeletext ? fmt(" (incl. %lld inverted 0xC0)", (long long)vbi.invTeletext) : ""));
+    if (vbi.vps.size() >= 3) {
+        std::vector<VpsReading> vr;
+        vr.reserve(vbi.vps.size());
+        for (const auto& p : vbi.vps) {
+            VpsReading x; x.frame = p.frame;
+            memcpy(x.b, p.b, 13);
+            vr.push_back(x);
+        }
+        VpsFile vf = vpsAnalyse(vr, std::max<int64_t>(vbi.pesFrames, (int64_t)vr.size()), 25.0, 16, 1);
+        res.vpsReport.clear();
+        res.vpsReport.push_back(vf.head);
+        for (auto& l : vf.report) res.vpsReport.push_back(l);
+        note("DVB VBI VPS (EN 301 775 0xC3): " + vf.head);
+    }
+    if (!vbi.wss625.empty()) {
+        std::map<int, int> wc;
+        for (auto& kv : vbi.wss625) wc[kv.second]++;
+        int bestBits = 0, bestN = 0;
+        for (auto& kv : wc) if (kv.second > bestN) { bestN = kv.second; bestBits = kv.first; }
+        std::string wt = wssText(bestBits);
+        res.dvbInfo.push_back(fmt("DVB VBI WSS (EN 301 775 0xC4): %s (%zu frames)", wt.c_str(), vbi.wss625.size()));
+        note("DVB VBI WSS (0xC4): " + wt);
+    }
+    if (vbi.ccField1.size() >= 4) {
+        res.captions.push_back("--- DVB VBI field 1: captions (0xC5) ---");
+        ccDecodeCaptions(vbi.ccField1, res.captions, 1, &vbi.ccFrame1, &res.captionCues, &res.ccScreens, &res.triggers);
+        LineInfo ci; ci.lineNo = 21; ci.field = 1; ci.mode = MODE_CC; ci.detectRate = 1; ci.kind = "Captions";
+        res.lines.push_back(ci);
+        note(fmt("DVB VBI Closed Captions F1 (0xC5): %zu pairs", vbi.ccFrame1.size()));
+    }
+    if (vbi.ccField2.size() >= 4) {
+        res.xds.push_back("--- DVB VBI field 2: XDS (0xC5) ---");
+        ccDecodeXds(vbi.ccField2, res.xds);
+        ccDecodeCaptions(vbi.ccField2, res.captions, 3, &vbi.ccFrame2, &res.captionCues, &res.ccScreens, &res.triggers);
+        LineInfo xi; xi.lineNo = 21; xi.field = 2; xi.mode = MODE_CC; xi.detectRate = 1; xi.kind = "XDS / CC3";
+        res.lines.push_back(xi);
+        note(fmt("DVB VBI Closed Captions / XDS F2 (0xC5): %zu pairs", vbi.ccFrame2.size()));
+    }
+    if (pk.empty()) {
         note("no DVB teletext in this transport stream");
         res.totalSeconds = now() - t0;
         return true;
@@ -2246,13 +2286,13 @@ bool decodeFile(const std::string& path, const DecodeOptions& opt, DecodeResult&
                 snprintf(hdr, sizeof hdr, "--- line %d field 2: XDS ---", s.lineNo);
                 res.xds.push_back(hdr);
                 ccDecodeXds(per[fl], res.xds);
-                ccDecodeCaptions(per[fl], res.captions, 3, &perFrame[fl], &res.captionCues);
+                ccDecodeCaptions(per[fl], res.captions, 3, &perFrame[fl], &res.captionCues, &res.ccScreens, &res.triggers);
                 setKind(fl, "XDS / CC3");
                 note("XDS, line " + std::to_string(s.lineNo) + " field 2");
             } else {
                 snprintf(hdr, sizeof hdr, "--- line %d field %d: captions ---", s.lineNo, logical);
                 res.captions.push_back(hdr);
-                ccDecodeCaptions(per[fl], res.captions, logical == 1 ? 1 : 3, &perFrame[fl], &res.captionCues);
+                ccDecodeCaptions(per[fl], res.captions, logical == 1 ? 1 : 3, &perFrame[fl], &res.captionCues, &res.ccScreens, &res.triggers);
                 setKind(fl, "Captions");
                 note("captions, line " + std::to_string(s.lineNo) + " field " + std::to_string(logical));
             }
@@ -2307,6 +2347,61 @@ bool decodeFile(const std::string& path, const DecodeOptions& opt, DecodeResult&
     for (auto& a : res.amol) amolBuildReport(a);
     gemstarGuide(res.gemstar);
     for (auto& a : res.gemstar) gemstarBuildReport(a);
+    // 525-line WSS / CGMS-A (IEC 61880 / EIA-J CPR-1204, typically line 20 / 283)
+    if (!g.pal && probeN >= 10) {
+        const double fs = g.lineSamples * g.lineRate;
+        std::vector<float> y(g.validSamples);
+        auto load = [&](const uint8_t* p) {
+            for (int i = 0; i < g.validSamples; i++)
+                y[i] = g.fmt == 1 ? (p[2 * i] | (p[2 * i + 1] << 8)) / 256.0f : (float)p[i];
+        };
+        for (int l = 0; l < g.linesPerFrame; l++) {
+            int ln = 0, fl = 1;
+            lineOf(g, l, ln, fl);
+            if (ln < 19 || ln > 21) continue;
+            bool used = false;
+            for (auto& li : res.lines)
+                if (li.index == l && li.mode != MODE_TEST && li.kind.rfind("8-bit data", 0) != 0 && li.kind.rfind("Test signal", 0) != 0)
+                    used = true;
+            if (used) continue;
+            int hits = 0;
+            for (int i = 0; i < probeN; i++) {
+                load(probe.data() + (size_t)i * g.frameBytes() + (size_t)l * g.lineBytes);
+                uint32_t b20 = 0;
+                if (wss525Read(y.data(), g.validSamples, fs, b20)) hits++;
+            }
+            if (hits * 5 < probeN || hits < 4) continue;
+            std::map<uint32_t, int> allCounts;
+            int totalChecked = 0, totalHits = 0;
+            int64_t step = std::max<int64_t>(1, frames / 600);
+            std::vector<uint8_t> fbuf;
+            for (int64_t f = 0; f < frames; f += step) {
+                if (opt.cancel && *opt.cancel) break;
+                if (vf.read(f, 1, fbuf) <= 0) break;
+                totalChecked++;
+                load(fbuf.data() + (size_t)l * g.lineBytes);
+                uint32_t b20 = 0;
+                if (wss525Read(y.data(), g.validSamples, fs, b20)) { totalHits++; allCounts[b20]++; }
+            }
+            if (allCounts.empty()) continue;
+            uint32_t bestVal = 0; int bestCnt = 0;
+            for (auto& kv : allCounts) if (kv.second > bestCnt) { bestCnt = kv.second; bestVal = kv.first; }
+            std::string desc = wss525Text(bestVal);
+            LineInfo* exist = nullptr;
+            for (auto& li : res.lines) if (li.index == l) { exist = &li; break; }
+            if (!exist) { res.lines.push_back(LineInfo{}); exist = &res.lines.back(); exist->index = l; exist->lineNo = ln; exist->field = fl; }
+            exist->mode = MODE_TEST + 1;
+            exist->detectRate = (double)totalHits / std::max(1, totalChecked);
+            exist->kind = "WSS / CGMS-A (525): " + desc;
+            res.wss525Report.push_back(fmt("Line %d field %d (IEC 61880 / EIA-J CPR-1204): %s  [%d/%d frames]",
+                                           ln, fl, desc.c_str(), totalHits, totalChecked));
+            if (allCounts.size() > 1) {
+                for (auto& kv : allCounts)
+                    res.wss525Report.push_back(fmt("  %s  (x%d)", wss525Text(kv.first).c_str(), kv.second));
+            }
+            note(fmt("WSS 525 / CGMS-A line %d field %d: %s", ln, fl, desc.c_str()));
+        }
+    }
     // a ТВ-информ guess that is the time code line (ORT 2001, sample.vbi line 6: sliced at fТ2 it passes)
     // ... or a line no service took (ORT 07.03.1999, test.vbi line 6: the 5 MHz symbols look like 5 Mbit/s data)
     if (g.pal)
@@ -2511,6 +2606,16 @@ std::string summarize(const DecodeResult& r)
     }
     if (r.vpsReport.size() > 1) {
         for (size_t i = 1; i < r.vpsReport.size(); i++) s += r.vpsReport[i] + "\r\n";
+        s += "\r\n";
+    }
+    if (!r.wss525Report.empty()) {
+        s += "WSS 525 / CGMS-A (IEC 61880 / CPR-1204):\r\n";
+        for (auto& l : r.wss525Report) s += "  " + l + "\r\n";
+        s += "\r\n";
+    }
+    if (!r.triggers.empty()) {
+        s += fmt("Interactive TV triggers (ATVEF / WebTV / EACEM): %zu found\r\n", r.triggers.size());
+        for (auto& t : r.triggers) s += "  " + triggerLine(t) + "\r\n";
         s += "\r\n";
     }
     if (r.videocrypt.size() > 1) {

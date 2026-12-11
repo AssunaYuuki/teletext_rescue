@@ -305,27 +305,39 @@ struct GuideWin : Win {
 // ================================================================ CC captions
 struct CapWin : Win {
     ResultPtr R;
-    struct Ln { std::string svc, text; };
+    struct Ln { std::string svc, text; int64_t frame = -1; };
     std::vector<Ln> all;
     std::vector<std::string> svcs;
     std::string cur, where, summary;
     std::vector<int> shown;
     int sel = 0;
     bool follow = false;
+    const CcScreenSnap *screenFor(const std::string &svc, int64_t frame) const
+    {
+        if (frame < 0 || R->ccScreens.empty()) return nullptr;
+        const CcScreenSnap *best = nullptr;
+        for (const auto &s : R->ccScreens) {
+            if (s.svc != svc || s.cells.size() != 15 * 32) continue;
+            if (s.frame <= frame) best = &s;
+            else if (!best) { best = &s; break; }
+            else break;
+        }
+        return best;
+    }
     void load()
     {
         for (auto &li : R->lines) if (li.kind == "Captions" || li.kind.rfind("XDS", 0) == 0) where += (where.empty() ? "" : ", ") + fmt("line %d field %d", li.lineNo, li.field);
         std::map<std::string, int> n;
         if (!R->captionCues.empty())   // with times: the tape's VITC or the place in the recording
             for (auto &c : R->captionCues) {
-                all.push_back({c.svc, "[" + captionTime(*R, c.frame) + "] " + c.text});
+                all.push_back({c.svc, "[" + captionTime(*R, c.frame) + "] " + c.text, c.frame});
                 if (!n[c.svc]++) svcs.push_back(c.svc);
             }
         else
             for (auto &l : R->captions) {
                 auto c = l.find(": ");
                 if (l.rfind("---", 0) == 0 || c == std::string::npos || c > 4) continue;
-                all.push_back({l.substr(0, c), l.substr(c + 2)});
+                all.push_back({l.substr(0, c), l.substr(c + 2), -1});
                 if (!n[l.substr(0, c)]++) svcs.push_back(l.substr(0, c));
             }
         std::sort(svcs.begin(), svcs.end(), [](const std::string &a, const std::string &b) { return (a[0] == 'C') != (b[0] == 'C') ? a[0] == 'C' : a < b; });
@@ -358,13 +370,45 @@ struct CapWin : Win {
             if (key(ImGuiKey_UpArrow)) { sel = std::max(0, sel - 1); follow = true; }
             if (key(ImGuiKey_DownArrow)) { sel = std::min((int)shown.size() - 1, sel + 1); follow = true; }
         }
-        // the TV screen with the caption box
-        Rc screen = take(px(170));
+        // Full 15x32 EIA-608-B CRT screen renderer (with fallback to 3-line preview)
+        const CcScreenSnap *snap = !shown.empty() ? screenFor(cur, all[shown[sel]].frame) : nullptr;
+        Rc screen = take(px(R->ccScreens.empty() ? 170 : 270));
         fillr(screen, rgb(0x11, 0x11, 0x11));
         Rc in = screen.inset(px(10));
         fillr(in, rgb(0x1d, 0x22, 0x2c));
-        if (!cur.empty()) text(in.r - px(12), in.t + px(8), cur + fmt("  \xC2\xB7  line %d of %zu", sel + 1, shown.size()), MUTED, NORM, 9, RIGHT);
-        if (!shown.empty()) {
+        std::string badge = cur;
+        if (snap && ccModeName(snap->mode)[0]) badge += std::string("  \xC2\xB7  ") + ccModeName(snap->mode);
+        if (!cur.empty()) text(in.r - px(12), in.t + px(6), badge + fmt("  \xC2\xB7  line %d of %zu", sel + 1, shown.size()), MUTED, NORM, 9, RIGHT);
+        if (!shown.empty() && snap) {
+            float availH = std::max(60.0f, (in.b - in.t) - px(26));
+            float availW = std::max(120.0f, (in.r - in.l) - px(24));
+            float cellH = std::max(10.0f, availH / 15.0f);
+            float cellW = std::max(7.0f, std::min(availW / 32.0f, cellH * 0.72f));
+            float gridW = cellW * 32.0f, gridH = cellH * 15.0f;
+            float x0 = in.l + (in.r - in.l - gridW) * 0.5f;
+            float y0 = in.t + px(20) + (availH - gridH) * 0.5f;
+            fillr({x0 - px(6), y0 - px(4), x0 + gridW + px(6), y0 + gridH + px(4)}, rgb(0x13, 0x17, 0x1f));
+            auto toCol = [](uint8_t idx, bool semi) -> ImU32 {
+                uint32_t c = ccColorRgb(idx);
+                return rgb((c >> 16) & 255, (c >> 8) & 255, c & 255, semi ? 160 : 255);
+            };
+            float fs = std::max(9.0f, cellH * 0.72f);
+            for (int r = 0; r < 15; r++) {
+                for (int c = 0; c < 32; c++) {
+                    const CcCell &cell = snap->cells[(size_t)r * 32 + c];
+                    if (cell.attr & kCcEmpty) continue;
+                    Rc cr{x0 + c * cellW, y0 + r * cellH, x0 + (c + 1) * cellW, y0 + (r + 1) * cellH};
+                    fillr(cr, toCol(cell.bg, (cell.attr & kCcSemiBg) != 0));
+                    if (cell.ch != U' ' && cell.ch != 0) {
+                        std::string ch = to_utf8(std::u32string(1, cell.ch));
+                        ImU32 fg = toCol(cell.fg, false);
+                        text(cr.l + cellW * 0.5f, cr.t + (cellH - fs) * 0.4f, ch, fg, MONO, fs / px(1), CENTER);
+                        if (cell.attr & kCcUnderline)
+                            fillr({cr.l, cr.b - px(2), cr.r, cr.b - px(1)}, fg);
+                    }
+                }
+            }
+        } else if (!shown.empty()) {
             float lh = px(30);
             int n = std::min(3, sel + 1);
             float y = in.b - px(18) - n * lh;

@@ -77,7 +77,8 @@ struct TtWin : Win {
             Page &pg = pages[p];
             std::string title = P.page_title(pg, p);
             if (!f.empty() && p.find(f) == std::string::npos && lower(title).find(f) == std::string::npos) continue;
-            std::string nt = pg.ex.boxed ? "service" : "";
+            std::string nt = P.page_level(pg, pg.versions.empty() ? nullptr : &pg.versions[0]);
+            if (pg.ex.boxed) nt += " \xC2\xB7 service";
             if (pg.deleted) nt = "deleted";
             items.push_back({p, title, nt, pg.ex.tx, pg.versions.size()});
         }
@@ -468,7 +469,10 @@ struct TtWin : Win {
         if (ImGui::Checkbox("show control codes", &codes)) draw_page();
         if (has_project && !cur.empty()) {
             Page &pg = page();
-            std::string nt = P.service_note(pg);
+            const Version &s = snap();
+            std::string nt = P.page_level(pg, &s);
+            std::string sn = P.service_note(pg);
+            if (!sn.empty()) nt += "  \xC2\xB7  " + sn;
             if (pg.deleted) nt = "page deleted (will not be exported)";
             std::string sv = P.service_line();
             if (!sv.empty()) nt = nt.empty() ? sv : nt + "  \xC2\xB7  " + sv;

@@ -12,15 +12,16 @@ at once. The start screen lists what was found; every service opens in its own w
 Decoding runs on the graphics card (OpenCL: NVIDIA, AMD or Intel) or on the processor.
 
 What it reads:
-  WST teletext (625 lines, 525-line NTSC, DVB .ts): pages as on a TV, page editor, clean pages,
-    word restoration, export .t42 + HTML, subtitles .srt
+  WST teletext (625 lines, 525-line NTSC, DVB .ts): Levels 1/1.5/2.5, page editor, clean pages,
+    word restoration, export .t42 + HTML + PNG, subtitles .srt, EN 300 708 IDL & PFC (NexTView EPG)
   Japanese teletext (JTES, BT.653 system D): pages as the tuner drew them — kanji and kana,
     photographic pictures, smooth mosaics, DRCS, animations, tunes (WAV)
-  NABTS / NAPLPS (CBS ExtraVision, NBC Teletext): pages drawn in time; HTML export
+  French Antiope (Didon); NABTS / NAPLPS (CBS ExtraVision, NBC Teletext); BBC Ceefax Telesoftware
   StarSight programme guide: grid with titles and descriptions
   Gemstar GUIDE Plus+: programme table
-  CC captions and XDS (line 21, NTSC and PAL); AMOL; Silent Radio LED sign
-  TV-Inform (Russia), Interactive Network, 5.73 Mbit/s datacasts; VITS, VPS, WSS
+  EIA-608-B captions (15x32 screen renderer, extended European charsets), XDS, ATVEF/WebTV/EACEM triggers
+  AMOL, VITC, Silent Radio LED sign, TV-Inform (Russia), Interactive Network, 5.73 Mbit/s datacasts
+  VPS & Packet 8/30-2 PDC (880+ European networks), WSS 625 & WSS 525 / CGMS-A, DVB EN 301 775 VBI, VITS
 
 What it opens:
   .vbi  — raw VBI capture (bt8x8, cx88, saa713x, cx23885, ivtv/cx18, em28xx; 16-bit 4fsc .tbc;

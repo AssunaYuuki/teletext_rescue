@@ -761,7 +761,7 @@ static std::string iso_of(long mjd, int hh, int mm, int ss) {
 }
 
 Json service_info(const std::vector<Packet42> &st) {
-    Counter<std::string> status, ni, offs;
+    Counter<std::string> status, ni, offs, pdcCni, pdcPil;
     std::string first, last;
     std::vector<std::array<u8, 24>> heads;
     for (auto &pk : st) {
@@ -780,7 +780,25 @@ Json service_info(const std::vector<Packet42> &st) {
         if (dc < 0 || dc > 3) continue;
         bool sok = true; for (int k = 22; k < 42; k++) if (!odd_parity(p[k])) sok = false;
         if (sok) status.add(hex_of(p + 22, 20));
-        if (dc >> 1) continue;                                // формат 2 (PDC): только строка состояния
+        if (dc >> 1) {                                        // формат 2 (PDC, EN 300 231)
+            int h6 = H(p[9]);
+            if (h6 >= 0) {
+                int pb[13] = {};
+                bool pok = true;
+                for (int i = 7; i <= 12; i++) {
+                    int lo = H(p[i * 2 - 4]), hi = H(p[i * 2 - 3]);
+                    if (lo < 0 || hi < 0) { pok = false; break; }
+                    pb[i] = rev8(lo | (hi << 4));
+                }
+                if (pok) {
+                    int cni = ((pb[7] & 0x0F) << 12) | ((pb[10] & 0x03) << 10) | ((pb[11] & 0xC0) << 2) | (pb[8] & 0xC0) | (pb[11] & 0x3F);
+                    int pil = ((pb[8] & 0x3F) << 14) | (pb[9] << 6) | (pb[10] >> 2);
+                    if (cni && cni != 0xFFFF) pdcCni.add(fmt("%04X", cni));
+                    pdcPil.add(fmt("%02d.%02d %02d:%02d", (pil >> 15) & 31, (pil >> 11) & 15, (pil >> 6) & 31, pil & 63));
+                }
+            }
+            continue;
+        }
         ni.add(fmt("%04X", rev8(p[9]) | (rev8(p[10]) << 8)));
         int to = p[11];
         offs.add(fmt("%d", ((to >> 6) & 1 ? -1 : 1) * ((to >> 1) & 0x1F) * 30));
@@ -799,6 +817,8 @@ Json service_info(const std::vector<Packet42> &st) {
     Json out = Json::object();
     if (!status.empty() && status.top().second >= 2) out["status"] = status.top().first;
     if (!ni.empty() && ni.top().second >= 2) out["ni"] = ni.top().first;
+    if (!pdcCni.empty() && pdcCni.top().second >= 2) out["pdc_cni"] = pdcCni.top().first;
+    if (!pdcPil.empty() && pdcPil.top().second >= 2) out["pdc_pil"] = pdcPil.top().first;
     if (!first.empty()) {
         Json u = Json::array(); u.push(first); u.push(last); out["utc"] = u;
         if (!offs.empty()) out["offset_min"] = (double)std::stoi(offs.top().first);

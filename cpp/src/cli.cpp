@@ -663,8 +663,12 @@ int main(int argc, char** argv)
 #elif defined(__linux__)
     if (args[0] == "--capture") return captureCli(args);
     if (args[0] == "--capture-list") {
-        fprintf(stderr, "--capture-list is Windows-only; on Linux use --device /dev/vbiN\n");
-        return 1;
+        auto devs = LinuxLiveCapture::listDevices();
+        if (devs.empty()) { printf("no V4L2 raw VBI (/dev/vbi*) or DVB (/dev/dvb/*) devices found\n"); return 0; }
+        for (size_t i = 0; i < devs.size(); i++)
+            printf("%zu  %s  %s%s\n", i, devs[i].path.c_str(), devs[i].name.c_str(),
+                   devs[i].dvb ? "  (DVB)" : devs[i].streaming ? "  (V4L2 MMAP)" : "  (V4L2 read)");
+        return 0;
     }
 #endif
     if (!args.empty() && args[0] == "--norpak26") return norpak26Cli(args);

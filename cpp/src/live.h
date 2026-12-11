@@ -354,6 +354,7 @@ private:
         std::string service, charset;
         int64_t charsetAt = -1000;
         int national = 0, ni = -1, teletextLevel = 10;
+        int magLevel[8] = {10, 10, 10, 10, 10, 10, 10, 10};
         std::map<std::string, std::set<int>> headerWords;
         std::set<int> headerPages;
         std::string lastHeaderText;
@@ -430,6 +431,7 @@ private:
     size_t t42Packets_ = 0;
     int ni_ = -1;
     int ttLevel_ = 10;
+    int magLevel_[8] = {10, 10, 10, 10, 10, 10, 10, 10};
     std::map<std::string, std::set<int>> headerWords_;   // header word (raw codes) -> pages that carry it
     std::set<int> headerPages_;
     std::string lastHeaderText_;

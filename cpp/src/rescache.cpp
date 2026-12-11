@@ -6,7 +6,7 @@
 namespace {
 
 constexpr uint32_t kMagic = 0x31435254;   // "TRC1"
-constexpr uint32_t kVersion = 39;          // bump when a saved structure changes (23: layout choice and captions of
+constexpr uint32_t kVersion = 40;          // bump when a saved structure changes (23: layout choice and captions of
                                             // channel-changing NTSC captures - results saved before are decoded again;
                                             // 24: the VPS report; 25: VPS text read through lost frames, time of the broadcast;
                                             // 26: ТВ-информ files from damaged blocks, their text;
@@ -16,7 +16,8 @@ constexpr uint32_t kVersion = 39;          // bump when a saved structure change
                                             // 30: Antiope pages drawn: colours, sizes, mosaics;
                                             // 31: Silent Radio read through lost lines, sign transitions;
                                             // 32: Silent Radio sprites in place, a window over a wider memory; 33: and a transition per text line;
-                                            // 38: subpages sent once or twice; 39: correct 38-line recordings and descending WST rows)
+                                            // 38: subpages sent once or twice; 39: correct 38-line recordings and descending WST rows;
+                                            // 40: EIA-608 15x32 screens, ATVEF/EACEM triggers, WSS 525 CGMS-A)
 
 // One archive type for both directions: R = reading.
 template <bool R> struct Ar {
@@ -132,6 +133,9 @@ template <bool R> void io(Ar<R>& a, LegacyResult& r) { all(a, r.service, r.kind,
 template <bool R> void io(Ar<R>& a, LegacyReport& r) { all(a, r.format, r.dir, r.lines, r.results, r.vits); }
 
 template <bool R> void io(Ar<R>& a, CaptionCue& c) { all(a, c.frame, c.end, c.svc, c.text); }
+template <bool R> void io(Ar<R>& a, CcCell& c) { all(a, c.ch, c.fg, c.bg, c.attr); }
+template <bool R> void io(Ar<R>& a, CcScreenSnap& s) { all(a, s.frame, s.end, s.svc, s.mode, s.cells); }
+template <bool R> void io(Ar<R>& a, VbiTrigger& t) { all(a, t.frame, t.source, t.url, t.name, t.expires, t.script, t.type, t.view, t.raw, t.checksumOk, t.copies); }
 template <bool R> void io(Ar<R>& a, VitcCode& c)
 {
     all(a, c.frame, c.hour, c.minute, c.second, c.fr, c.drop, c.colourFrame, c.fieldMark, c.user, c.lineNo, c.field);
@@ -153,7 +157,8 @@ template <bool R> void io(Ar<R>& a, DecodeResult& r)
 {
     all(a, r.path, r.source, r.captureNotes, r.geom, r.slicerName, r.sliceSeconds, r.totalSeconds, r.lines, r.db, r.captions,
         r.xds, r.silentRadio, r.amol, r.gemstar, r.tvinform, r.fieldsSwapped, r.fastPackets, r.fastReport, r.fastText,
-        r.nabtsT33, r.nabtsField, r.nabtsLine, r.legacy, r.teletext, r.colour, r.log, r.jtes, r.captionCues, r.vitc, r.vitcReport, r.lineForce, r.timeCode, r.vpsReport,
+        r.nabtsT33, r.nabtsField, r.nabtsLine, r.legacy, r.teletext, r.colour, r.log, r.jtes, r.captionCues, r.ccScreens,
+        r.triggers, r.vitc, r.vitcReport, r.lineForce, r.timeCode, r.vpsReport, r.wss525Report,
         r.videocrypt, r.antiope, r.antiopeData);
 }
 

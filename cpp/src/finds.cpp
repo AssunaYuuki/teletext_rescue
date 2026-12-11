@@ -7,6 +7,7 @@
 #include "decoder.h"
 #include "faxg4.h"
 #include "itsidl.h"
+#include "en300708.h"
 #include "pcxfix.h"
 #include "png.h"
 #include "rar.h"
@@ -725,6 +726,84 @@ std::vector<Find> findsCompute(const DecodeResult& r, const FindStatus& status)
             std::string idir = !r.teletext.project.empty() ? path_join(dirname(r.teletext.project), "intertvnet_files") : stem + "_intertvnet_files";
             addInterTvFinds(out, its, idir);
         }
+        // Generic ETSI EN 300 708 decoders (IDL Format A/B, Page Format Clear / NexTView EPG,
+        // Packet 8/30 Format 2 PDC, and EACEM Teletext triggers)
+        {
+            En300708Scanner sc = en300708ScanFile(t42);
+            if (!r.teletext.project.empty()) {
+                std::string decStream = path_join(r.teletext.project, "stream.t42");
+                if (decStream != t42 && exists(decStream)) {
+                    En300708Scanner sc2 = en300708ScanFile(decStream);
+                    if (sc2.pdc().packets + (int64_t)sc2.pfcStreams().size() * 10 > sc.pdc().packets + (int64_t)sc.pfcStreams().size() * 10)
+                        sc = std::move(sc2);
+                }
+            }
+            std::string whereStr = w.empty() ? "teletext lines" : w;
+            if (sc.hasPdc()) {
+                Find f;
+                f.kind = Find::Text;
+                f.name = "PDC programme delivery control (packet 8/30 format 2)";
+                f.type = "EN 300 231 PDC";
+                f.service = "Teletext 8/30-2 PDC";
+                f.where = whereStr;
+                f.status = fmt("%lld packets across %zu label channel(s)", (long long)sc.pdc().packets, sc.pdc().byLci.size());
+                f.text = sc.pdcReport();
+                out.push_back(std::move(f));
+            }
+            if (sc.hasPfc()) {
+                Find f;
+                f.kind = Find::Text;
+                int64_t totalBlk = 0;
+                bool hasNextView = false;
+                for (const auto& kv : sc.pfcStreams()) {
+                    totalBlk += kv.second.blocksTotal;
+                    if (kv.second.pgno == 0x1DF || kv.second.pgno == 0x3DF) hasNextView = true;
+                }
+                f.name = hasNextView ? "Page Format Clear / NexTView EPG (EN 300 708)" : "Page Format Clear data blocks (EN 300 708)";
+                f.type = "EN 300 708 PFC";
+                f.service = hasNextView ? "NexTView EPG / PFC" : "Teletext PFC";
+                f.where = whereStr;
+                f.status = fmt("%lld blocks across %zu stream(s)", (long long)totalBlk, sc.pfcStreams().size());
+                f.text = sc.pfcReport();
+                out.push_back(std::move(f));
+            }
+            if (sc.hasIdl() && !its.found() && !its.itvFound()) {
+                Find f;
+                f.kind = Find::Text;
+                int64_t okPkts = 0;
+                size_t nCh = 0;
+                for (const auto& kv : sc.idlStreams()) if (kv.second.crcOk >= 3) { okPkts += kv.second.crcOk; nCh++; }
+                f.name = fmt("Independent Data Lines — IDL (EN 300 708): %zu channel(s)", nCh);
+                f.type = "EN 300 708 IDL Format A/B";
+                f.service = "Teletext IDL (X/30-X/31)";
+                f.where = whereStr;
+                f.status = fmt("%lld CRC-verified packets", (long long)okPkts);
+                f.text = sc.idlReport();
+                out.push_back(std::move(f));
+            }
+            if (!sc.eacemTriggers().empty()) {
+                Find f;
+                f.kind = Find::Text;
+                f.name = fmt("EACEM Teletext interactive triggers (%zu)", sc.eacemTriggers().size());
+                f.type = "EACEM TP 14-99-16 triggers";
+                f.service = "EACEM Teletext";
+                f.where = whereStr;
+                f.status = fmt("%zu verified trigger(s)", sc.eacemTriggers().size());
+                for (const auto& tr : sc.eacemTriggers()) f.text.push_back(triggerLine(tr));
+                out.push_back(std::move(f));
+            }
+        }
+    }
+    if (!r.triggers.empty()) {
+        Find f;
+        f.kind = Find::Text;
+        f.name = fmt("ATVEF / WebTV interactive triggers (%zu)", r.triggers.size());
+        f.type = "EIA-746-A / ATVEF triggers";
+        f.service = "ATVEF / WebTV (line 21)";
+        f.where = "line 21 text mode (T2)";
+        f.status = fmt("%zu verified trigger(s)", r.triggers.size());
+        for (const auto& tr : r.triggers) f.text.push_back(triggerLine(tr));
+        out.push_back(std::move(f));
     }
     return out;
 }

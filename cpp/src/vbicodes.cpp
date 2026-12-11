@@ -12,6 +12,10 @@ const Cni kCni[] = {
 #include "vps_cni.inc"
 };
 
+const NetworkEntry kNetworks[] = {
+#include "networks.inc"
+};
+
 float at(const float* y, int n, double t)
 {
     int i = (int)t;
@@ -136,6 +140,7 @@ VpsLabel vpsLabel(const uint8_t b[13])
 std::string vpsCniName(int cni)
 {
     for (auto& c : kCni) if (c.code == cni) return c.name;
+    if (const NetworkEntry* e = networkByVps(cni)) return e->name;
     return "";
 }
 
@@ -171,6 +176,7 @@ std::string clockOf(int64_t frame, double fps)
 }
 std::string countryOf(int cni)
 {
+    if (const NetworkEntry* e = networkByVps(cni)) return e->country;
     switch (cni >> 8) {
     case 0xD: return "Germany";
     case 0xA: return "Austria";
@@ -741,5 +747,246 @@ std::string wssText(int bits)
     if (bits & (1 << 11)) s += " \xC2\xB7 surround sound";
     if (bits & (1 << 12)) s += " \xC2\xB7 copyright asserted";
     if (bits & (1 << 13)) s += " \xC2\xB7 copying restricted";
+    return s;
+}
+
+// ---------------------------------------------------------------- Network identification database (ETSI TS 101 231)
+const NetworkEntry* networkByVps(int cni)
+{
+    if (cni <= 0 || cni > 0xFFFF) return nullptr;
+    for (const auto& e : kNetworks) if (e.cniVps == (uint16_t)cni) return &e;
+    return nullptr;
+}
+
+const NetworkEntry* networkBy8301(int ni)
+{
+    if (ni <= 0 || ni > 0xFFFF) return nullptr;
+    for (const auto& e : kNetworks) if (e.ni8301 == (uint16_t)ni) return &e;
+    return nullptr;
+}
+
+const NetworkEntry* networkBy8302(int cni)
+{
+    if (cni <= 0 || cni > 0xFFFF) return nullptr;
+    for (const auto& e : kNetworks) if (e.cni8302 == (uint16_t)cni) return &e;
+    return nullptr;
+}
+
+const NetworkEntry* networkByPdc(int cni)
+{
+    if (cni <= 0 || cni > 0xFFFF) return nullptr;
+    for (const auto& e : kNetworks) if (e.cniPdc == (uint16_t)cni) return &e;
+    return nullptr;
+}
+
+std::string networkName8301(int ni)
+{
+    if (const NetworkEntry* e = networkBy8301(ni)) return e->name;
+    return "";
+}
+
+std::string networkName8302(int cni)
+{
+    if (const NetworkEntry* e = networkBy8302(cni)) return e->name;
+    if (const NetworkEntry* e = networkByPdc(cni)) return e->name;
+    return "";
+}
+
+std::string networkCountry8301(int ni)
+{
+    if (const NetworkEntry* e = networkBy8301(ni)) return e->country;
+    return "";
+}
+
+std::string networkCountry8302(int cni)
+{
+    if (const NetworkEntry* e = networkBy8302(cni)) return e->country;
+    if (const NetworkEntry* e = networkByPdc(cni)) return e->country;
+    return "";
+}
+
+std::string networkCountryVps(int cni)
+{
+    if (const NetworkEntry* e = networkByVps(cni)) return e->country;
+    return "";
+}
+
+// ---------------------------------------------------------------- Packet 8/30 format 2 (PDC, EN 300 231)
+namespace {
+int unham8Fix(uint8_t x)
+{
+    static const uint8_t cw[16] = {
+        0x15, 0x02, 0x49, 0x5E, 0x64, 0x73, 0x38, 0x2F,
+        0xD0, 0xC7, 0x8C, 0x9B, 0xA1, 0xB6, 0xFD, 0xEA
+    };
+    for (int v = 0; v < 16; v++) {
+        uint8_t d = x ^ cw[v];
+        if (!d || !(d & (d - 1))) return v;   // exact or 1-bit error
+    }
+    return -1;
+}
+int unham16Fix(const uint8_t p[2])
+{
+    int lo = unham8Fix(p[0]), hi = unham8Fix(p[1]);
+    return (lo < 0 || hi < 0) ? -1 : (lo | (hi << 4));
+}
+}
+
+bool pdc8302Decode(const uint8_t pkt42[42], Pdc8302& out)
+{
+    int m0 = unham8Fix(pkt42[0]), m1 = unham8Fix(pkt42[1]);
+    if (m0 < 0 || m1 < 0) return false;
+    int mag = m0 & 7;
+    int row = (m0 >> 3) | (m1 << 1);
+    if (mag != 0 || row != 30) return false;
+    int dc = unham8Fix(pkt42[2]);
+    if (dc != 2 && dc != 3) return false;
+
+    int b6raw = unham8Fix(pkt42[9]);
+    if (b6raw < 0) return false;
+    uint8_t b[13] = {};
+    b[6] = rev8((uint8_t)b6raw) >> 4;
+    for (int i = 7; i <= 12; i++) {
+        int t = unham16Fix(pkt42 + i * 2 - 4);
+        if (t < 0) return false;
+        b[i] = rev8((uint8_t)t);
+    }
+
+    out = Pdc8302{};
+    out.lci = (b[6] >> 2) & 3;
+    out.luf = ((b[6] >> 1) & 1) != 0;
+    out.prf = (b[6] & 1) != 0;
+    out.pcs = (b[7] >> 6) & 3;
+    out.mi  = ((b[7] >> 5) & 1) != 0;
+    out.cni = ((b[7] & 0x0F) << 12) | ((b[10] & 0x03) << 10) | ((b[11] & 0xC0) << 2) | (b[8] & 0xC0) | (b[11] & 0x3F);
+    int pil = ((b[8] & 0x3F) << 14) | (b[9] << 6) | (b[10] >> 2);
+    out.day    = (pil >> 15) & 31;
+    out.month  = (pil >> 11) & 15;
+    out.hour   = (pil >> 6) & 31;
+    out.minute = pil & 63;
+    out.pty    = b[12];
+
+    std::string st;
+    for (int k = 22; k < 42; k++) {
+        uint8_t c = pkt42[k];
+        if ((__builtin_popcount(c) & 1) && (c & 0x7F) >= 0x20 && (c & 0x7F) < 0x7F) st += (char)(c & 0x7F);
+        else st += ' ';
+    }
+    while (!st.empty() && st.back() == ' ') st.pop_back();
+    while (!st.empty() && st.front() == ' ') st.erase(0, 1);
+    out.status = std::move(st);
+    return true;
+}
+
+std::string pdcPilText(int day, int month, int hour, int minute)
+{
+    if (day == 0 && month == 15 && minute == 63 && hour >= 28 && hour <= 31) {
+        static const char* const sp[] = {
+            "continuation code",
+            "interruption code (pause)",
+            "record inhibit / terminate",
+            "timer control code (no programme label)"
+        };
+        return sp[hour - 28];
+    }
+    if (day == 15 && month == 15 && hour == 31 && minute == 63) return "NSPV (no specific PIL value)";
+    if (day >= 1 && day <= 31 && month >= 1 && month <= 12 && hour < 24 && minute < 60)
+        return fmt("%02d.%02d %02d:%02d", day, month, hour, minute);
+    return fmt("special %02d.%02d %02d:%02d", day, month, hour, minute);
+}
+
+std::string pdc8302Text(const Pdc8302& p)
+{
+    std::string name = networkName8302(p.cni);
+    std::string s = (name.empty() ? std::string("network") : name) + fmt(" (8/30-2 CNI %04X, LCI %d)", p.cni, p.lci);
+    s += " \xC2\xB7 PIL " + pdcPilText(p.day, p.month, p.hour, p.minute);
+    static const char* const snd[] = {"", "mono", "stereo", "dual sound"};
+    if (p.pcs > 0 && p.pcs < 4) s += std::string(" \xC2\xB7 ") + snd[p.pcs];
+    if (p.pty && p.pty != 0xFF) s += fmt(" \xC2\xB7 PTY %02X", p.pty);
+    if (p.luf) s += " \xC2\xB7 LUF";
+    if (p.prf) s += " \xC2\xB7 PRF";
+    if (p.mi)  s += " \xC2\xB7 MI";
+    if (!p.status.empty()) s += " \xC2\xB7 \"" + p.status + "\"";
+    return s;
+}
+
+// ---------------------------------------------------------------- WSS 525 / CGMS-A (IEC 61880 / EIA-J CPR-1204)
+// Line 20 / 283 of 525-line NTSC: reference pulse (1T high + 1T low at fsc/8 = 447.44318 kHz),
+// then 20 NRZ bits LSB-first: Word 0 (2b aspect), Word 1 (4b header), Word 2 (8b CGMS-A/APS), CRC-6 (6b).
+bool wss525CrcOk(uint32_t bits20)
+{
+    uint32_t reg = 0x3Fu;
+    for (int i = 0; i < 14; i++) {
+        uint32_t fb = ((bits20 >> i) ^ reg) & 1u;
+        reg >>= 1;
+        if (fb) reg ^= 0x30u;   // G(x) = x^6 + x + 1, preset 111111
+    }
+    return ((bits20 >> 14) & 0x3Fu) == reg;
+}
+
+bool wss525Read(const float* y, int n, double fs, uint32_t& bits20)
+{
+    if (n < 200 || fs < 5e6) return false;
+    const float sw = swingOf(y, n);
+    if (sw < 15.0f) return false;
+    const double T = fs / 447443.181818;   // samples per bit cell (2.235 us)
+    if (23.0 * T >= n) return false;
+    const double end = n - 22.0 * T;
+    int bestBad = 1 << 30;
+    uint32_t bestBits = 0;
+    auto avg = [&](double t0, double t1) {
+        float s = 0;
+        const int M = 5;
+        for (int k = 0; k < M; k++) s += at(y, n, t0 + (t1 - t0) * (k + 0.5) / M);
+        return s / M;
+    };
+    const double step = std::max(0.5, T / 16.0);
+    for (double s = T; s < end; s += step) {
+        // Reference pulse: blanking low [-0.8T..-0.2T], high [+0.2T..+0.8T], low [+1.2T..+1.8T]
+        float pre = avg(s - 0.8 * T, s - 0.2 * T);
+        float hi  = avg(s + 0.2 * T, s + 0.8 * T);
+        float lo  = avg(s + 1.2 * T, s + 1.8 * T);
+        float amp = hi - std::max(pre, lo);
+        if (amp < 0.35f * sw || std::fabs(pre - lo) > 0.35f * amp) continue;
+        float th = 0.5f * (hi + lo);
+        uint32_t v = 0;
+        int bad = 0;
+        for (int i = 0; i < 20; i++) {
+            float m = avg(s + (2.25 + i) * T, s + (2.75 + i) * T);
+            if (m > th) v |= (1u << i);
+            if (std::fabs(m - th) < 0.15f * amp) bad++;
+        }
+        if (bad > 2) continue;
+        if (!wss525CrcOk(v)) continue;
+        if (bad < bestBad) { bestBad = bad; bestBits = v; }
+        if (bad == 0) break;
+    }
+    if (bestBad > 2) return false;
+    bits20 = bestBits;
+    return true;
+}
+
+std::string wss525Text(uint32_t bits20)
+{
+    int w0 = bits20 & 3;
+    int w1 = (bits20 >> 2) & 0xF;
+    int w2 = (bits20 >> 6) & 0xFF;
+    static const char* const ar[] = {
+        "4:3 normal", "16:9 anamorphic (squeezed)", "4:3 letterbox", "aspect reserved (11)"
+    };
+    std::string s = ar[w0];
+    if (w1 == 0) {
+        int cgms = w2 & 3;
+        int aps  = (w2 >> 2) & 3;
+        int asb  = (w2 >> 4) & 1;
+        static const char* const cg[] = {"copying permitted", "no more copies (condition not used)", "one generation", "never copy"};
+        static const char* const ap[] = {"no APS", "APS PSP on (split burst off)", "APS PSP on (2-line split burst)", "APS PSP on (4-line split burst)"};
+        s += std::string(" \xC2\xB7 CGMS-A: ") + cg[cgms];
+        if (aps) s += std::string(" \xC2\xB7 ") + ap[aps];
+        if (asb) s += " \xC2\xB7 analog source";
+    } else {
+        s += fmt(" \xC2\xB7 header %X, word2 %02X", w1, w2);
+    }
+    s += fmt(" (raw %05X)", bits20 & 0xFFFFFu);
     return s;
 }

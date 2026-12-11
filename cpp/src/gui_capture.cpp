@@ -1193,10 +1193,8 @@ struct CaptureWin : Window {
             pinfo = (page > kLiveUnnumbered ? fmt("page #%d (number not captured)", page - kLiveUnnumbered) : fmt("page %03X", page)) +
                     (nsub > 1 ? sp + fmt("  (%zu)", nsub) : std::string()) +
                     (shownKey == kLiveReceiving ? "  receiving" : "") +
+                    "  \xC2\xB7  " + teletext_level_name(pg->level) +
                     fmt("  \xC2\xB7  %.0f s ago", std::max(0.0, (snap.frames - pg->frame) / (g.pal ? 25.0 : 29.97)));
-            std::string lvl = teletext_level_name(pg->level);
-            if (snap.teletextLevel > pg->level) lvl += std::string(" (") + teletext_level_name(snap.teletextLevel) + ")";
-            pinfo += "  \xC2\xB7  " + lvl;
         } else {
             pinfo = cap.running() ? fmt("waiting for page %03X\xE2\x80\xA6", page) : "";
             if (snap.packets > 0 || snap.packetsPerSecond > 0)

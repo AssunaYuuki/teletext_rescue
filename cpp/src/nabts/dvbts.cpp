@@ -28,27 +28,57 @@ int ts_packet_size(const std::string &path) {
 #include "tsinfo.inc"
 #include "dvbsub.inc"
 
-std::vector<Packet42> ts_teletext_packets(const std::string &ts, Progress &pr) {
+DvbVbiData ts_vbi_extract(const std::string &ts, Progress &pr) {
+    DvbVbiData out;
     MappedFile mf(ts);
     const u8 *d = mf.data(); uint64_t n = mf.size();
     uint64_t off = 0;
     int stride = ts_layout(d, std::min<uint64_t>(n, 1 << 16), off);
     if (!stride) { stride = 188; off = 0; while (off < 188 && off < n && !(d[off] == 0x47 && (off + 188 >= n || d[off + 188] == 0x47))) off++; }
     std::map<int, Bytes> pes;
-    std::vector<Packet42> pk;
     auto flush = [&](Bytes &b) {
         if (b.size() < 9 || b[0] != 0 || b[1] != 0 || b[2] != 1 || b[3] != 0xBD) { b.clear(); return; }
         size_t h = 9 + b[8];
         if (h >= b.size()) { b.clear(); return; }
-        if (b[h] < 0x10 || b[h] > 0x1F) { b.clear(); return; }
+        // EN 300 472 (0x10..0x1F) and EN 301 775 (0x99..0x9B) VBI data_identifier
+        u8 did = b[h];
+        if (!((did >= 0x10 && did <= 0x1F) || (did >= 0x99 && did <= 0x9B))) { b.clear(); return; }
+        int64_t frame = out.pesFrames++;
         size_t i = h + 1;
         while (i + 2 <= b.size()) {
             int id = b[i], len = b[i + 1];
             if (i + 2 + len > b.size()) break;
-            if ((id == 0x02 || id == 0x03) && len == 0x2C) {
+            if ((id == 0x02 || id == 0x03) && len >= 44) {
                 Packet42 p;
                 for (int k = 0; k < 42; k++) p[k] = (u8)rev8(b[i + 4 + k]);
-                pk.push_back(p);
+                out.teletext.push_back(p);
+            } else if (id == 0xC0 && len >= 44) {
+                // EN 301 775 §4.4: inverted EBU teletext
+                Packet42 p;
+                for (int k = 0; k < 42; k++) p[k] = (u8)(~rev8(b[i + 4 + k]));
+                out.teletext.push_back(p);
+                out.invTeletext++;
+            } else if (id == 0xC3 && len >= 14) {
+                // EN 301 775 §4.5: VPS (13 bytes, MSB first)
+                DvbVpsPkt v;
+                v.frame = frame;
+                for (int k = 0; k < 13; k++) v.b[k] = b[i + 3 + k];
+                out.vps.push_back(v);
+            } else if (id == 0xC4 && len >= 3) {
+                // EN 301 775 §4.6: WSS 625 (14 bits LSB first)
+                int bits = rev8(b[i + 3]) | ((rev8(b[i + 4]) & 0x3F) << 8);
+                out.wss625.push_back({frame, bits});
+            } else if (id == 0xC5 && len >= 3) {
+                // EN 301 775 §4.7: Closed Caption (field_parity bit 5: 1=field 1, 0=field 2)
+                bool f1 = (b[i + 2] & 0x20) != 0;
+                u8 c1 = (u8)rev8(b[i + 3]), c2 = (u8)rev8(b[i + 4]);
+                if (f1) {
+                    out.ccField1.push_back(c1); out.ccField1.push_back(c2);
+                    out.ccFrame1.push_back(frame);
+                } else {
+                    out.ccField2.push_back(c1); out.ccField2.push_back(c2);
+                    out.ccFrame2.push_back(frame);
+                }
             }
             i += 2 + len;
         }
@@ -70,7 +100,11 @@ std::vector<Packet42> ts_teletext_packets(const std::string &ts, Progress &pr) {
         if ((p / 188) % 200000 == 0) pr.progress(p, n);
     }
     for (auto &kv : pes) flush(kv.second);
-    return pk;
+    return out;
+}
+
+std::vector<Packet42> ts_teletext_packets(const std::string &ts, Progress &pr) {
+    return ts_vbi_extract(ts, pr).teletext;
 }
 
 size_t ts_to_t42(const std::string &ts, const std::string &out, Progress &pr) {

@@ -46,8 +46,13 @@ std::string full_report(const DecodeResult &r)
     auto join = [](const std::vector<std::string> &v) { std::string s; for (auto &l : v) s += l + "\n"; return s; };
     std::string s = replace_all(summarize(r), "\r\n", "\n");
     if (!r.vitcReport.empty()) s += "\n=== VITC time code ===\n" + join(r.vitcReport);
+    if (!r.wss525Report.empty()) s += "\n=== WSS 525 / CGMS-A (IEC 61880 / CPR-1204) ===\n" + join(r.wss525Report);
     s += "\n=== Closed captions ===\n" + join(captionsTimed(r));
     s += "\n=== XDS ===\n" + join(r.xds);
+    if (!r.triggers.empty()) {
+        s += "\n=== Interactive TV triggers (ATVEF / WebTV / EACEM) ===\n";
+        for (auto &t : r.triggers) s += "[" + rec_time(t.frame / frame_rate(r)) + "] " + triggerLine(t) + "\n";
+    }
     s += "\n=== Silent Radio ===\n";
     for (auto &m : r.silentRadio) s += "[" + rec_time(m.frame / frame_rate(r)) + "] " + (m.zone.empty() ? "" : "zone " + m.zone + ": ") + m.text + "\n";
     s += "\n=== AMOL (Nielsen) ===\n";

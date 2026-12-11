@@ -79,3 +79,45 @@ VpsDataFile vpsDataAnalyse(const std::vector<VpsReading>& r, int64_t frames, dou
 
 bool wssRead(const float* y, int n, double fs, int& bits);   // bits b0..b13 (b0 = bit 0)
 std::string wssText(int bits);
+
+// 525-line Wide Screen Signalling / CGMS-A (IEC 61880 / EIA-J CPR-1204, NTSC line 20 / 283):
+// reference pulse (1T high, 1T low at fsc/8 = 447.443 kHz) + 20 NRZ bits LSB-first (14 payload + 6 CRC-6).
+bool wss525CrcOk(uint32_t bits20);
+bool wss525Read(const float* y, int n, double fs, uint32_t& bits20);
+std::string wss525Text(uint32_t bits20);
+
+// European broadcast network identification database (ETSI TS 101 231 / EBU, 880+ networks):
+// maps 8/30 format 1 NI, 8/30 format 2 CNI, PDC CNI and VPS CNI to country and station name.
+struct NetworkEntry {
+    const char* country;
+    const char* name;
+    uint16_t ni8301;
+    uint16_t cni8302;
+    uint16_t cniPdc;
+    uint16_t cniVps;
+};
+const NetworkEntry* networkByVps(int cni);
+const NetworkEntry* networkBy8301(int ni);
+const NetworkEntry* networkBy8302(int cni);
+const NetworkEntry* networkByPdc(int cni);
+std::string networkName8301(int ni);
+std::string networkName8302(int cni);
+std::string networkCountry8301(int ni);
+std::string networkCountry8302(int cni);
+std::string networkCountryVps(int cni);
+
+// Teletext packet 8/30 format 2 — PDC (EN 300 706 §9.8.2 / EN 300 231 §8.2.1).
+struct Pdc8302 {
+    int lci = 0;           // Label Channel Identifier (0..3)
+    bool luf = false;      // Label Update Flag
+    bool prf = false;      // Prepare to Record Flag
+    bool mi = false;       // Mode Identifier
+    int pcs = 0;           // Programme Control Status audio: 0 unknown, 1 mono, 2 stereo, 3 dual
+    int cni = 0;           // 16-bit Country & Network Identifier (EN 300 706 / 8/30-2)
+    int day = 0, month = 0, hour = 0, minute = 0;   // PIL (Programme Identification Label)
+    int pty = 0;           // Programme Type (0..255)
+    std::string status;    // 20-byte status display (trimmed ASCII)
+};
+bool pdc8302Decode(const uint8_t pkt42[42], Pdc8302& out);
+std::string pdcPilText(int day, int month, int hour, int minute);
+std::string pdc8302Text(const Pdc8302& p);

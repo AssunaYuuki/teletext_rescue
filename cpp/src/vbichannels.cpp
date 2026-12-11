@@ -288,10 +288,14 @@ std::string folderName(const std::string &s)
 }  // namespace
 std::string squeeze(const std::string &s) { std::string r; for (char c : s) if (isalnum((unsigned char)c)) r += (char)toupper((unsigned char)c); return r; }
 
-// the country of a teletext network code (8/30 NI): most networks took the country's telephone code as the first
-// byte (Italy 39xx, France 33xx, Germany 49xx, Poland 48xx, Turkey 90xx)
+// the country of a teletext network code (8/30 NI or 8/30-2 PDC CNI): check ETSI TS 101 231 database first,
+// then fall back to telephone-code prefix (Italy 39xx, France 33xx, Germany 49xx, Poland 48xx, Turkey 90xx)
 std::string niCountry(int ni)
 {
+    std::string c = networkCountry8301(ni);
+    if (!c.empty()) return c;
+    c = networkCountry8302(ni);
+    if (!c.empty()) return c;
     switch (ni >> 8) {
     case 0x30: return "GR"; case 0x31: return "NL"; case 0x32: return "BE"; case 0x33: return "FR"; case 0x34: return "ES";
     case 0x36: return "HU"; case 0x39: return "IT"; case 0x40: return "RO"; case 0x41: return "CH"; case 0x42: return "CZ";
@@ -302,6 +306,8 @@ std::string niCountry(int ni)
 }
 std::string cniCountry(int cni)
 {
+    std::string c = networkCountryVps(cni);
+    if (!c.empty()) return c;
     switch (cni >> 8) { case 0xD: return "DE"; case 0xA: return "AT"; case 0x4: return "CH"; case 0x7: return "UA"; }
     return "";
 }
@@ -714,7 +720,19 @@ bool chanScan(const std::string &rec, const ChanOptions &o, std::vector<ChanPart
         const uint8_t *p = pk.b;
         const int64_t fr = pk.frame;
         int dc = ham::fix[p[2]];
-        if (dc < 0 || (dc >> 1) != 0) continue;   // format 1 only
+        if (dc < 0 || dc > 3) continue;
+        if ((dc >> 1) == 1) {
+            Pdc8302 pdc;
+            if (pdc8302Decode(p, pdc) && pdc.cni && pdc.cni != 0xFFFF) {
+                int mapped = pdc.cni;
+                if (const NetworkEntry *ne = networkBy8302(pdc.cni)) {
+                    if (ne->ni8301) mapped = ne->ni8301;
+                }
+                niAt.push_back({fr, mapped});
+                if (!pdc.status.empty()) statusOf[mapped][pdc.status]++;
+            }
+            continue;
+        }
         int ni = (rev8(p[9]) << 8) | rev8(p[10]);
         if (ni && ni != 0xFFFF) niAt.push_back({fr, ni});
         auto dg = [](int x) { return x - 1; };
@@ -1001,11 +1019,13 @@ bool chanScan(const std::string &rec, const ChanOptions &o, std::vector<ChanPart
             }
             int bn = 0, hk = -1;
             for (auto &kv : hdrCount[c]) if (kv.second > bn) { bn = kv.second; hk = kv.first; hdr = cleanName(keyName[kv.first]); }
-            // the name: the register's for a VPS code, the station's own (8/30 status) for a teletext network code,
-            // else the header's; the network code is what parts are glued by (the same in every recording)
+            // the name: the register's for a VPS code, the station's own (8/30 status) or register for a teletext
+            // network code, else the header's; the network code is what parts are glued by (the same in every recording)
+            std::string niReg = niV >= 0 ? networkName8301(niV) : "";
+            if (niReg.empty() && niV >= 0) niReg = networkName8302(niV);
             int sl = 0;
             for (char ch : status) sl += isalpha((unsigned char)ch) != 0;
-            std::string name = !cniName.empty() ? cniName : niV >= 0 && sl >= 3 ? status : !hdr.empty() ? hdr : !status.empty() ? status : code;
+            std::string name = !cniName.empty() ? cniName : niV >= 0 && sl >= 3 ? status : !hdr.empty() ? hdr : !niReg.empty() ? niReg : !status.empty() ? status : code;
             if (cniName.empty() && niV >= 0 && sl >= 3 && !hdr.empty()) {
                 std::string a = squeeze(hdr), b = squeeze(status);
                 if (a.find(b) == std::string::npos && b.find(a) == std::string::npos) name = status + " (" + hdr + ")";
@@ -1013,7 +1033,7 @@ bool chanScan(const std::string &rec, const ChanOptions &o, std::vector<ChanPart
             keyOf[c] = cniV >= 0 ? fmt("C:%03X", cniV) : niV >= 0 ? fmt("N:%04X", niV) : hk >= 0 ? "H:" + keyName[hk] : fmt("X:%d", c);
             std::string why;
             if (cniV >= 0) why += fmt("VPS %03X%s", cniV, cniName.empty() ? "" : (" " + cniName).c_str());
-            if (niV >= 0) why += (why.empty() ? "" : ", ") + fmt("8/30 NI %04X", niV) + (status.empty() ? "" : " \"" + status + "\"");
+            if (niV >= 0) why += (why.empty() ? "" : ", ") + fmt("8/30 NI %04X", niV) + (niReg.empty() ? "" : " " + niReg) + (status.empty() ? "" : " \"" + status + "\"");
             if (hk >= 0) why += (why.empty() ? "" : ", ") + fmt("header \"%s\" (%d)", keyName[hk].c_str(), bn);
             nameOf[c] = name;
             whyOf[c] = why;

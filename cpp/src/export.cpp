@@ -200,6 +200,12 @@ std::string exportResult(const DecodeResult& r, const std::string& dir, Progress
     }
     if (!r.vitcReport.empty()) put("vitc.txt", join(r.vitcReport));
     if (!r.vpsReport.empty()) put("vps.txt", join(r.vpsReport));
+    if (!r.wss525Report.empty()) put("wss525.txt", join(r.wss525Report));
+    if (!r.triggers.empty()) {
+        std::string ts;
+        for (auto& t : r.triggers) ts += "[" + clockText(t.frame / fps) + "] " + triggerLine(t) + "\n";
+        put("triggers.txt", ts);
+    }
     // VideoCrypt messages and Antiope pages: the files the decoding wrote next to the recording, copied
     for (auto& lr : r.legacy.results) {
         if (lr.kind == "videocrypt" && exists(lr.path)) put("videocrypt.txt", read_text(lr.path));
