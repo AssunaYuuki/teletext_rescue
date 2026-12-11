@@ -2,6 +2,7 @@
 #include "arjcheck.h"
 #include "ttdata.h"
 #include "teledata.h"
+#include "eurodata.h"
 #include "biznestext.h"
 #include "decoder.h"
 #include "faxg4.h"
@@ -64,6 +65,8 @@ std::string byExtension(const std::string& name)
     if (e == "pcx") return "PCX image";
     if (e == "eml") return "e-mail message";
     if (e == "htm" || e == "html" || e == "shtml") return "web page";
+    if (e == "mid" || e == "midi") return "MIDI audio";
+    if (e == "jpg" || e == "jpeg") return "JPEG image";
     return e.empty() ? "" : e + " file";
 }
 
@@ -112,6 +115,8 @@ std::string fileTypeOf(const std::string& path, const std::string& name)
         if (d[0] == 'B' && d[1] == 'M') return "BMP image";
         if (d[0] == 0x0A && d[1] <= 5 && d[2] == 1) return "PCX image";
         if (d[0] == 'M' && d[1] == 'Z') return "DOS / Windows program";
+        if (d[0] == 'M' && d[1] == 'T' && d[2] == 'h' && d[3] == 'd') return "MIDI audio";
+        if (d.size() >= 9 && memcmp(d.data(), "TESSARC\r\n", 9) == 0) return "RAI TESSARC archive";
         size_t text = 0, n = std::min<size_t>(d.size(), 4096);
         for (size_t i = 0; i < n; i++) text += d[i] >= 32 || d[i] == '\r' || d[i] == '\n' || d[i] == '\t';
         if (text * 100 >= n * 97) return "text";
@@ -663,6 +668,20 @@ std::vector<Find> findsCompute(const DecodeResult& r, const FindStatus& status)
         addTtDataFinds(out, ttDataPagesOf(t42), w.empty() ? "teletext lines" : w);
         std::string tddir = !r.teletext.project.empty() ? path_join(dirname(r.teletext.project), "teledata_files") : stem + "_teledata_files";
         addTeledataFinds(out, teledataPagesOf(t42), w.empty() ? "teletext lines" : w, tddir);
+        {   // European WST & X/31 services (3DA Web-Push, RAI Telesoftware/878/Borsa, Skydata, EuroNews Reuters, ...)
+            EuroDataCollector ed = euroDataOf(t42);
+            if (!r.teletext.project.empty()) {
+                std::string decStream = path_join(r.teletext.project, "stream.t42");
+                if (decStream != t42 && exists(decStream)) {
+                    EuroDataCollector ed2 = euroDataOf(decStream);
+                    if (ed2.activityCount() > ed.activityCount()) ed = std::move(ed2);
+                }
+            }
+            if (!ed.empty()) {
+                std::string eddir = !r.teletext.project.empty() ? path_join(dirname(r.teletext.project), "eurodata_files") : stem + "_eurodata_files";
+                addEuroDataFinds(out, ed, w.empty() ? "teletext lines" : w, eddir, true);
+            }
+        }
         {   // BBC Ceefax telesoftware: BBC BASIC programs, run in the BBC Micro window
             std::string tdir = !r.teletext.project.empty() ? path_join(dirname(r.teletext.project), "telesoftware") : stem + "_telesoftware";
             auto progs = telesoftOf(t42);
@@ -986,6 +1005,11 @@ std::string combineReceptions(const std::string& path, const std::vector<std::st
 std::string openableCopy(const std::string& path, bool refresh, const std::vector<long>* unread)
 {
     if (path.empty() || !exists(path)) return "";
+    // HTML web pages: open in browser with inline Web Audio MIDI player if .mid soundtrack exists (never download .mid or convert to .txt)
+    if (sameExt(path, ".htm") || sameExt(path, ".html")) {
+        std::string playable = makePlayableMidiHtml(path, refresh);
+        return !playable.empty() ? playable : path;
+    }
     if (!refresh && exists(path + ".txt")) return path + ".txt";
     if (!refresh && exists(path + ".png")) return path + ".png";
     Bytes d;

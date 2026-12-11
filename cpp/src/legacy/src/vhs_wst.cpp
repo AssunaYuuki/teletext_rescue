@@ -235,8 +235,24 @@ void vhs_wst_project(const std::string &vbi_in, const std::string &out_in, const
         if (a < 0 || b < 0 || ((a >> 3) | (b << 1)) != 0 || u < 0 || t < 0) continue;
         nh++; hdr[((a & 7) << 8) | (t << 4) | u]++;
     }
-    int rep = 0, npg = 0;
-    for (auto &kv : hdr) if (kv.second >= 3) { rep += kv.second; npg++; }
+    int rep = 0, npg = 0, decRep = 0, decNpg = 0;
+    for (auto &kv : hdr) if (kv.second >= 3) {
+        rep += kv.second; npg++;
+        int u = kv.first & 0x0F, t = (kv.first >> 4) & 0x0F;
+        if (u < 10 && t < 10) { decRep += kv.second; decNpg++; }
+    }
+    if (npg >= 1 && rep >= 0.6 * nh && decNpg == 0) {
+        // Pure hex data service (e.g. Page 3DA Web-Push) — do not invent fake teletext pages!
+        write_text(path_join(out, "pages.json"), "{}");
+        if (!exists(path_join(out, "extras.json"))) write_text(path_join(out, "extras.json"), "{}");
+        Json pj = Json::object();
+        pj["source"] = src; pj["stream"] = path_join(out, "stream.t42"); pj["lines"] = Json(); pj["field_skipping"] = false;
+        pj["break_rates"] = Json(); pj["charset"] = "latin"; pj["tape_decoder"] = true; pj["data_only"] = true;
+        pj["note"] = "WST 8-bit data service (no teletext pages)";
+        save_json(path_join(out, "project.json"), pj, 1);
+        pr.log(fmt("WST hex data service (%d headers, no teletext pages) \xE2\x80\x94 stream saved without fake pages", nh));
+        return;
+    }
     if (npg >= 2 && rep >= 0.6 * nh) {
         pr.log(fmt("page numbers are readable: %d pages in %d headers", npg, nh));
         LineMap lp; lp.frames = N; lp.lpf = 32; lp.v.assign((size_t)N * 32, -1);

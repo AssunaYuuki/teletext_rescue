@@ -33,7 +33,7 @@ processor.
 
 ## Installing and running
 
-**Windows 10/11:** run `TeletextRescue-Setup-v1.7.4.exe` (64-bit) or `TeletextRescue-Setup-v1.7.4-x86.exe`
+**Windows 10/11:** run `TeletextRescue-Setup-v1.7.5.exe` (64-bit) or `TeletextRescue-Setup-v1.7.5-x86.exe`
 (32-bit), or unpack `TeletextRescue-windows-x64.zip` or `TeletextRescue-windows-x86.zip`.
 
 **File → Open .vbi recording…** — the recording is examined and decoded; the results are saved in one
@@ -69,6 +69,13 @@ trcli --capture tape.vbi --device /dev/vbi0 --seconds 60
 ```
 
 The device must support V4L2 raw 8-bit GREY VBI capture with `read()` and provide two equally sized, synchronized fields. Saving a raw recording requires a layout that the file decoder can reopen. The 1440-sample SAA713x layout with 17 lines per field is supported. Check the active layout with `v4l2-ctl -d /dev/vbi0 --get-fmt-vbi`.
+
+## What is new in 1.7.5
+
+- European WST data decoders in both Live and VBI recordings: Page `3DA` VBI Web-Push websites (with inline Web Audio MIDI playback and partial file preservation), RAI Telesoftware (`880–899`, `800–809`, `878` ITALCOM, `X/31` CED BORSA MILANO, `skydata`), EuroNews Reuters Forex (`X/31` mag 8), BBC Intelfax, and Teletext Unlimited (`X/31` mag 3).
+- Pure 8-bit WST data broadcasts decode cleanly with unconstrained MLSE (no odd-parity forcing, no fake teletext pages, and no trailing-pulse bit-359 corruption on PAL lines 21/334) and lock as `WST teletext` in Live capture.
+- Automatic channel splitting recognizes Page `3DA` Web-Push dates, matches VITC segments, and merges same-channel/date captures into `Объединено`.
+- Fixed the **Folder** button in Live / Found files on Windows so it opens the extracted files directory instead of the Desktop.
 
 ## What is new in 1.7.4
 

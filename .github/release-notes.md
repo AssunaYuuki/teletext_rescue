@@ -1,5 +1,16 @@
-**Windows 10/11:** `TeletextRescue-Setup-v1.7.4.exe` (64-bit) or `TeletextRescue-Setup-v1.7.4-x86.exe` (32-bit). Portable builds are available in `TeletextRescue-windows-x64.zip` and `TeletextRescue-windows-x86.zip`.
+**Windows 10/11:** `TeletextRescue-Setup-v1.7.5.exe` (64-bit) or `TeletextRescue-Setup-v1.7.5-x86.exe` (32-bit). Portable builds are available in `TeletextRescue-windows-x64.zip` and `TeletextRescue-windows-x86.zip`.
 **Linux** (x86_64, ARM64, x86) and **macOS** (Apple Silicon and Intel in one app): the program with windows (`TeletextRescue`, `Teletext Rescue.app`) and `trcli`. On macOS the first time: right click → Open, or `xattr -dr com.apple.quarantine "Teletext Rescue.app" trcli`.
+
+### What is new in 1.7.5
+
+- **European WST data services (Live and VBI recordings)**:
+  - **VBI Web-Push (Page 3DA)**: decodes complete broadcast websites (HTML, JPEG, GIF, MIDI, TXT) and Win32 `SYSTEMTIME` clock sync (`3DA/0078`). Partially received files (leading fragments before the first header, truncated trailing files, and header-only announcements) are also saved and listed.
+  - **Inline Web Audio MIDI playback**: opening an extracted HTML website page automatically plays referenced `.mid` soundtracks right inside the browser via an embedded polyphonic Web Audio synthesizer instead of triggering `.mid` file downloads.
+  - **RAI 1 / RAI 3 Televideo**: decodes RAI Telesoftware pages `880–899` (XOR `0xAA`, including `TESSARC` and ARJ archives), legacy pages `800–809`, ITALCOM page `878` (CRC-16/XMODEM), `X/31` mag 3 **CED BORSA MILANO**, `X/31` mag 1 **skydata**, and `1/30` test packets.
+  - **EuroNews / BBC World / Teletext Unlimited**: extracts active Reuters Forex `X/31` mag 8 packets, BBC Intelfax test packets, and Teletext Unlimited `X/31` mag 3 binary datacasts.
+- **Pure 8-bit WST data broadcasts**: recordings carrying 8-bit binary WST data without odd parity are decoded with unconstrained MLSE (including an extra trailing byte so end-of-line pulses on PAL lines 21/334 do not corrupt the last bit of byte 39), without forcing odd parity or generating false teletext pages. In Live capture (both GPU and CPU), 8-bit WST data lines lock cleanly as `WST teletext` and feed the Live file extractor.
+- **Channel splitting & auto-merging**: recognizes Page `3DA` Web-Push broadcasts with exact `SYSTEMTIME` dates, matches undated VITC segments, and automatically merges recordings of the same channel/date into an `Объединено` subfolder.
+- **Windows Live / Finds Folder button**: normalizes Windows path separators so clicking **Folder** opens the actual extracted files directory with the file selected instead of falling back to the Desktop.
 
 ### What is new in 1.7.4
 

@@ -5,6 +5,7 @@
 #include <chrono>
 #include <atomic>
 #include <mutex>
+#include <thread>
 
 float line_std(const u8 *y, int n) {
     double s = 0, s2 = 0;
@@ -311,6 +312,63 @@ static bool fast_read(const u8 *y, int n, double lo, double hi, std::array<u8, 4
     return false;
 }
 
+static bool fast_read_8bit(const u8 *y, int n, double lo, double hi, std::array<u8, 42> &out) {
+    static const int kRun[24] = {1,0,1,0,1,0,1,0, 1,0,1,0,1,0,1,0, 1,1,1,0,0,1,0,0};
+    const double spb = tpl::SPB;
+    auto at = [&](double x) {
+        if (x < 0 || x >= n - 1) return 0.0;
+        int i = (int)x; double f = x - i; return y[i] * (1 - f) + y[i + 1] * f;
+    };
+    int a0 = std::max(0, (int)(lo - 6)), b0 = std::min(n - 1, (int)(hi + 360 * spb));
+    if (b0 - a0 < 200) return false;
+    // Use 5th/95th percentile over the packet window so all-zero or all-FF 8-bit data rows keep a true 50% threshold
+    int hist[256] = {0};
+    int cnt = b0 - a0;
+    for (int i = a0; i < b0; i++) hist[y[i]]++;
+    int p5 = 0, p95 = 255, acc = 0;
+    for (int v = 0; v < 256; v++) { acc += hist[v]; if (acc * 20 >= cnt) { p5 = v; break; } }
+    acc = 0;
+    for (int v = 255; v >= 0; v--) { acc += hist[v]; if (acc * 20 >= cnt) { p95 = v; break; } }
+    if (p95 - p5 < 35) return false;
+    const double th = 0.5 * (p5 + p95);
+    // Find exact bit phase by correlating with the 24-bit CRI + framing code (55 55 27)
+    double best = -1e30, bestT = lo;
+    for (double t = std::max(0.0, lo - 4.0); t <= hi + 4.0; t += 0.25) {
+        double s = 0;
+        for (int k = 0; k < 24; k++) s += (kRun[k] ? 1.0 : -1.0) * (at(t + (k + 0.5) * spb) - th);
+        if (s > best) { best = s; bestT = t; }
+    }
+    double t0 = bestT;
+    for (double t = std::max(0.0, t0 - 0.3); t <= t0 + 0.3; t += 0.05) {
+        double s = 0;
+        for (int k = 0; k < 24; k++) s += (kRun[k] ? 1.0 : -1.0) * (at(t + (k + 0.5) * spb) - th);
+        if (s > best) { best = s; bestT = t; }
+    }
+    double norm = best / (24.0 * 0.5 * (p95 - p5));
+    if (norm < 0.35) return false;
+    int fc = 0;
+    for (int k = 0; k < 8; k++) fc |= (at(bestT + (16 + k + 0.5) * spb) > th) << k;
+    if (__builtin_popcount((unsigned)(fc ^ 0x27)) > 1) return false;
+    for (int bb = 0; bb < 42; bb++) {
+        int v = 0;
+        for (int k = 0; k < 8; k++) v |= (at(bestT + (24 + bb * 8 + k + 0.5) * spb) > th) << k;
+        out[bb] = (u8)v;
+    }
+    int ad = ham::dec[out[0]], c = ham::dec[out[1]];
+    if (ad < 0 || c < 0) {
+        if (fc != 0x27) return false;
+        ad = ham::fix[out[0]]; c = ham::fix[out[1]];
+        if (ad < 0 || c < 0) return false;
+    }
+    int row = (ad >> 3) | (c << 1);
+    if (row == 0) {
+        int hbad = 0;
+        for (int k = 2; k < 10; k++) hbad += (ham::fix[out[k]] < 0);
+        if (hbad > 0) return false;
+    }
+    return true;
+}
+
 std::map<std::pair<int, int>, std::array<u8, 42>> VbiReader::decode_all(const std::vector<int> *frames_in) {
     std::vector<int> frames;
     if (frames_in) frames = *frames_in; else { frames.resize(N); for (int i = 0; i < N; i++) frames[i] = i; }
@@ -451,8 +509,142 @@ void decode_vbi_project(const std::string &vbi_in, const std::string &out_in, in
     }
     double got = train_templates(R, pr);
     if (got == -2) throw std::runtime_error("no lines with a teletext signal were found in the recording");
-    if (got < 0)
+    if (got < 0) {
+        // Check for a clean WST 8-bit data broadcast (e.g. Page 3DA Web-Push, X/31 IDC datacast)
+        // whose rows carry raw 8-bit binary data without odd parity, so base templates / odd-parity MLSE saw 0%.
+        auto cand = R.sample(1200, 1200);
+        size_t ok8 = 0, bin8 = 0;
+        std::array<u8, 42> tmp;
+        for (auto &fl : cand) {
+            if (fast_read_8bit(R.line(fl.first, fl.second), 2048, R.win_lo, R.win_hi, tmp)) {
+                ok8++;
+                int a0 = ham::fix[tmp[0]], a1 = ham::fix[tmp[1]];
+                int prow = (a0 >= 0 && a1 >= 0) ? ((a0 >> 3) | (a1 << 1)) : -1;
+                if (prow == 31 || (prow >= 1 && prow <= 25 && wst_par_bad(tmp.data()) > 10)) bin8++;
+            }
+        }
+        double r8 = (double)ok8 / std::max<size_t>(1, cand.size());
+        if (ok8 >= 40 && r8 >= 0.10 && bin8 >= ok8 / 5) {
+            pr.log(fmt("WST 8-bit data broadcast detected (%.0f%% direct read); decoding with unconstrained MLSE (no parity forcing)", r8 * 100));
+            MlseModel m8;
+            m8.spb = 35468950.0 / 6937500.0;
+            m8.pre[0] = 0x55; m8.pre[1] = 0x55; m8.pre[2] = 0x27;
+            m8.nbytes = 43;   // 1 extra trailing byte so PAL line 21/334 end-of-line pulses (bit 360) do not corrupt bit 359 (byte 39 bit 7)!
+            m8.L = 6; m8.R = 5; m8.ntop = 2; m8.refits = 1;
+            m8.good = [](const u8 *p) { return ham::dec[p[0]] >= 0 && ham::dec[p[1]] >= 0; };
+            m8.code_kind = 0;   // CRITICAL: no odd-parity forcing on 8-bit binary data rows
+            int half = lpf / 2;
+            std::vector<std::vector<int>> fields(2);
+            for (int l = 0; l < lpf; l++) if (R.use_line(l)) fields[l >= half].push_back(l);
+            struct WS8 { std::unique_ptr<MlseDecoder> dec; double off = -1; bool ok = false; };
+            std::vector<WS8> ws(2);
+            double learnLo = std::max(0.0, R.win_lo - 15.0), learnHi = R.win_hi + 15.0;
+            auto learn8 = [&](int k) {
+                if (fields[k].empty()) return;
+                std::vector<float> y(2044);
+                ws[k].dec.reset(new MlseDecoder(m8));
+                int cnt = 0;
+                for (int f = 0; f < N && ws[k].dec->n <= 150 && cnt < 350; f += 7) {
+                    for (int r : fields[k]) {
+                        const u8 *l = R.line(f, r);
+                        if (line_std(l + 100, 1800) <= 12) continue;
+                        for (int q = 0; q < 2044; q++) y[q] = l[q];
+                        auto rr = ws[k].dec->decode(y.data(), 2044, learnLo, learnHi, 0.5);
+                        cnt++;
+                        if (rr.good) ws[k].off = rr.off;
+                        if (ws[k].dec->n > 150 || cnt >= 350) break;
+                    }
+                }
+                ws[k].ok = ws[k].dec->n >= 20;
+            };
+            {
+                std::thread t2([&] { learn8(1); });
+                learn8(0);
+                t2.join();
+            }
+            int gk = ws[0].ok ? 0 : ws[1].ok ? 1 : -1;
+            if (gk >= 0) {
+                std::vector<std::tuple<int, int, std::array<u8, 42>>> pkAll;
+                for (int k = 0; k < 2; k++) {
+                    if (fields[k].empty()) continue;
+                    std::vector<double> prior = ws[k].ok ? ws[k].dec->prior : ws[gk].dec->prior;
+                    int nprior = ws[k].ok ? ws[k].dec->n : 20;
+                    double off = ws[k].ok ? ws[k].off : ws[gk].off;
+                    MlseBatch bd(m8, prior, nprior, use_gpu, pr);
+                    std::vector<std::pair<int, int>> sel;
+                    for (int f = 0; f < N; f++)
+                        for (int r : fields[k])
+                            if (line_std(R.line(f, r) + 100, 1800) > 12) sel.push_back({f, r});
+                    double lo = std::max(0.0, off - 8.0), hi = off + 8.0;
+                    size_t good = 0;
+                    std::vector<float> buf;
+                    for (size_t b = 0; b < sel.size(); b += bd.batch()) {
+                        size_t nb = std::min(bd.batch(), sel.size() - b);
+                        buf.resize(nb * 2044);
+                        std::vector<const float *> rp(nb);
+                        for (size_t i = 0; i < nb; i++) {
+                            const u8 *l = R.line(sel[b + i].first, sel[b + i].second);
+                            for (int q = 0; q < 2044; q++) buf[i * 2044 + q] = l[q];
+                            rp[i] = &buf[i * 2044];
+                        }
+                        auto res = bd.decode(rp, 2044, lo, hi, nullptr, 0.5);
+                        std::vector<double> go;
+                        for (size_t i = 0; i < nb; i++) {
+                            if (res[i].data.size() < 42) continue;
+                            if (res[i].good) { go.push_back(res[i].off); good++; }
+                            std::array<u8, 42> d; memcpy(d.data(), res[i].data.data(), 42);
+                            if (ham::fix[d[0]] >= 0 && ham::fix[d[1]] >= 0)
+                                pkAll.emplace_back(sel[b + i].first, sel[b + i].second, d);
+                        }
+                        if (!go.empty()) { double c = median(go); lo = std::max(0.0, c - 8.0); hi = c + 8.0; }
+                        pr.progress(b + nb, sel.size());
+                    }
+                    pr.log(fmt("WST 8-bit field %d: %zu lines, %zu with exact MRAG (%.0f%%)", k + 1, sel.size(), good, 100.0 * good / std::max<size_t>(1, sel.size())));
+                }
+                std::sort(pkAll.begin(), pkAll.end(), [](auto &a, auto &b) {
+                    return std::get<0>(a) != std::get<0>(b) ? std::get<0>(a) < std::get<0>(b) : std::get<1>(a) < std::get<1>(b);
+                });
+                LineMap lp; lp.frames = N; lp.lpf = lpf; lp.v.assign((size_t)N * lpf, -1);
+                std::vector<Packet42> pk;
+                pk.reserve(pkAll.size());
+                std::map<int, int> decHdrs;
+                int totalHdrs = 0, decHdrTotal = 0;
+                for (auto &t : pkAll) {
+                    lp.v[(size_t)std::get<0>(t) * lpf + std::get<1>(t)] = (int32_t)pk.size();
+                    Packet42 p; memcpy(p.data(), std::get<2>(t).data(), 42); pk.push_back(p);
+                    int a0 = ham::fix[p[0]], a1 = ham::fix[p[1]];
+                    if (a0 >= 0 && a1 >= 0 && ((a0 >> 3) | (a1 << 1)) == 0) {
+                        int u = ham::fix[p[2]], th = ham::fix[p[3]];
+                        if (u >= 0 && th >= 0) {
+                            totalHdrs++;
+                            if (u < 10 && th < 10) { decHdrs[((a0 & 7) << 8) | (th << 4) | u]++; decHdrTotal++; }
+                        }
+                    }
+                }
+                std::string t42 = path_join(OUT, "stream.t42"), lines = path_join(OUT, "line_pkt.npy");
+                write_t42(t42, pk);
+                save_npy_i32(lines, lp);
+                pr.log(fmt("WST 8-bit data stream: %zu packets saved (unconstrained MLSE, no parity forcing)", pk.size()));
+                int realDecPages = 0;
+                for (auto &kv : decHdrs) if (kv.second >= 3) realDecPages++;
+                if (realDecPages >= 1 && decHdrTotal >= 10 && decHdrTotal * 10 >= totalHdrs) {
+                    build_project(t42, OUT, lines, lpf, VBI, pr);
+                } else {
+                    write_text(path_join(OUT, "pages.json"), "{}");
+                    if (!exists(path_join(OUT, "extras.json"))) write_text(path_join(OUT, "extras.json"), "{}");
+                    Json pj = Json::object();
+                    pj["source"] = VBI; pj["stream"] = t42; pj["lines"] = lines; pj["lpf"] = lpf;
+                    pj["field_skipping"] = false; pj["break_rates"] = Json(); pj["charset"] = "latin";
+                    pj["data_only"] = true; pj["pages_build"] = 3;
+                    pj["note"] = "WST 8-bit data service (no teletext pages)";
+                    save_json(path_join(OUT, "project.json"), pj, 1);
+                    pr.log("WST 8-bit data service: no displayable teletext pages (data packets extracted cleanly)");
+                }
+                return;
+            }
+        }
         throw std::runtime_error("The decoder cannot read this recording: almost no line gave a valid address\n(neither with templates nor with the MLSE decoder). Probably a different capture format\n(sample rate, number of lines) or the signal is too distorted. If you have a .t42 stream\nfrom another program, open it with \xE2\x80\x9COpen stream .t42\xE2\x80\x9D.");
+    }
     auto res = R.decode_all();
     pr.step("writing the stream");
     LineMap lp; lp.frames = N; lp.lpf = lpf; lp.v.assign((size_t)N * lpf, -1);

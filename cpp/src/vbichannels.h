@@ -43,12 +43,14 @@ struct ChanPart {
     std::string country;              // ISO letters of the network's country ("" unknown)
     int64_t frameBytes = 0;           // bytes a frame in the recording (parts of different layouts are not glued)
     std::string info;                 // the .info line of the layout
+    int vitcStart = -1, vitcEnd = -1; // VITC time-of-day in seconds (when present), for matching across captures
 };
 
 struct ChanGroup {
     std::string name, date, folder;   // folder = <name>_<date>
     std::vector<ChanPart> parts;
     std::string vbi, results;         // the glued recording, its results folder
+    std::string mergedDir;            // non-empty when merged from multiple recordings / aliases (Объединено)
     std::string charset, note;
     int pages = 0, subpages = 0, headerless = 0;
     int64_t frames = 0;

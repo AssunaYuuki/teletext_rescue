@@ -533,14 +533,28 @@ struct BtFilesWin : Window {
         const BtProgress* b = chosen();
         std::string path = b ? b->path : "";
         if (path.empty() && sel >= 0 && sel < (int)items.size()) path = items[sel].path;
+        if (folder) {
+            if (path.empty()) {
+                for (auto& it : items) if (!it.path.empty()) { path = it.path; break; }
+            }
+            if (path.empty()) {
+                ask(hwnd, "Files", "No files have been written to disk yet.", MB_ICONINFORMATION);
+                return;
+            }
+            std::wstring w = W(path);
+            for (auto& ch : w) if (ch == L'/') ch = L'\\';
+            if (exists(path)) {
+                ShellExecuteW(nullptr, L"open", L"explorer.exe", (L"/select,\"" + w + L"\"").c_str(), nullptr, SW_SHOWNORMAL);
+            } else {
+                size_t sl = w.find_last_of(L'\\');
+                std::wstring dir = sl != std::wstring::npos ? w.substr(0, sl) : w;
+                ShellExecuteW(nullptr, L"open", L"explorer.exe", (L"\"" + dir + L"\"").c_str(), nullptr, SW_SHOWNORMAL);
+            }
+            return;
+        }
         if (path.empty()) {
             ask(hwnd, "Files", b && b->blocksHave ? "This file is not written yet: it is written when the key is found (every 30 s while new blocks come)."
                                                  : "Nothing of this file has come yet.", MB_ICONINFORMATION);
-            return;
-        }
-        if (folder) {
-            std::wstring w = W(path);
-            ShellExecuteW(nullptr, L"open", L"explorer.exe", (L"/select,\"" + w + L"\"").c_str(), nullptr, SW_SHOWNORMAL);
             return;
         }
         if (open_bbc_program(hwnd, path)) return;   // telesoftware: runs in the BBC Micro window
@@ -548,6 +562,7 @@ struct BtFilesWin : Window {
         if (!o.empty()) open_path(o);
         else {
             std::wstring w = W(path);
+            for (auto& ch : w) if (ch == L'/') ch = L'\\';
             ShellExecuteW(nullptr, L"open", L"explorer.exe", (L"/select,\"" + w + L"\"").c_str(), nullptr, SW_SHOWNORMAL);
         }
     }

@@ -1,6 +1,8 @@
 // Cutting recordings into channels and gluing the parts of one channel and date: see vbichannels.h.
 #include "vbichannels.h"
 #include "decoder.h"
+#include "eurodata.h"
+#include "finds.h"
 #include "rescache.h"
 #include "vbicodes.h"
 #include "vitc.h"
@@ -401,19 +403,31 @@ struct WstQuick {
             }
             int a = ham::fix[out[0]], b = ham::fix[out[1]];
             if (a < 0 || b < 0) continue;
+            int mag = (a & 7) ? (a & 7) : 8;
             int row = (a >> 3) | (b << 1);
             int par = 0;
             if (row == 0) {
                 int badh = 0;
                 for (int k = 2; k < 10; k++) badh += ham::fix[out[k]] < 0;
-                for (int k = 10; k < captured; k++) par += oddPar(out[k]);
-                if (badh > 1 || captured - 10 - par > 7) continue;
+                bool is3da = (mag == 3 && ham::fix[out[2]] == 0xA && ham::fix[out[3]] == 0xD);
+                if (is3da) {
+                    if (badh > 1) continue;
+                } else {
+                    for (int k = 10; k < captured; k++) par += oddPar(out[k]);
+                    if (badh > 1 || captured - 10 - par > 7) continue;
+                }
             } else {
-                if (row > 25 && !(row == 30 && (a & 7) == 0)) continue;
-                if (row <= 25) {
-                    if (captured != 42) continue;
-                    for (int k = 2; k < 42; k++) par += oddPar(out[k]);
-                    if (par < 33) continue;
+                // Allow mag=3 row=1 binary Win32 SYSTEMTIME heartbeat for Page 3DA (0x01 + year 1990..2030)
+                bool is3daTime = (mag == 3 && row == 1 && captured >= 20 && out[2] == 0x01 &&
+                                  (uint16_t)(out[3] | (out[4] << 8)) >= 1990 && (uint16_t)(out[3] | (out[4] << 8)) <= 2030 &&
+                                  (uint16_t)(out[5] | (out[6] << 8)) >= 1 && (uint16_t)(out[5] | (out[6] << 8)) <= 12);
+                if (!is3daTime) {
+                    if (row > 25 && !(row == 30 && (a & 7) == 0)) continue;
+                    if (row <= 25) {
+                        if (captured != 42) continue;
+                        for (int k = 2; k < 42; k++) par += oddPar(out[k]);
+                        if (par < 33) continue;
+                    }
                 }
             }
             std::fill(out + captured, out + 42, 0x20);   // missing status/header characters
@@ -467,7 +481,7 @@ struct Pk { int64_t frame; uint8_t b[42]; };
 // one pass over the file: level and spread of every stored line (the fingerprint of vbisplit), the VPS network, the
 // VITC user bits and the teletext page headers and 8/30 packets of every frame
 bool featurePass(const std::string &path, VbiFormat format, SplitFeatures &f, std::vector<uint16_t> &cni, std::vector<uint8_t> &vpsB4, std::vector<uint32_t> &vitcUser,
-                 std::vector<Pk> &hdr, std::vector<Pk> &p830, int64_t &display, const ChanOptions &o, std::string &err)
+                 std::vector<int> &vitcSec, std::vector<Pk> &hdr, std::vector<Pk> &p830, std::vector<Pk> &wp3daTime, int64_t &display, const ChanOptions &o, std::string &err)
 {
     VbiFile vf;
     if (!vf.open(path, err, format)) return false;
@@ -493,8 +507,10 @@ bool featurePass(const std::string &path, VbiFormat format, SplitFeatures &f, st
     cni.assign((size_t)f.frames, 0);
     vpsB4.assign((size_t)f.frames, 0);
     vitcUser.assign((size_t)f.frames, 0);
+    vitcSec.assign((size_t)f.frames, -1);
     hdr.clear();
     p830.clear();
+    wp3daTime.clear();
     display = 0;
     FILE *in = _wfopen(widen(path).c_str(), L"rb");
     if (!in) { err = "cannot open " + path; return false; }
@@ -536,10 +552,14 @@ bool featurePass(const std::string &path, VbiFormat format, SplitFeatures &f, st
                     Pk pk;
                     if (wst.read(z, n, pk.b)) {
                         int a = ham::dec[pk.b[0]], b = ham::dec[pk.b[1]];
+                        int mag = (a & 7) ? (a & 7) : 8;
                         int row = (a >> 3) | (b << 1);
                         pk.frame = fr;
                         if (row == 0) hdr.push_back(pk);
                         else if (row == 30 && (a & 7) == 0) p830.push_back(pk);
+                        else if (mag == 3 && row == 1 && pk.b[2] == 0x01 &&
+                                 (uint16_t)(pk.b[3] | (pk.b[4] << 8)) >= 1990 && (uint16_t)(pk.b[3] | (pk.b[4] << 8)) <= 2030)
+                            wp3daTime.push_back(pk);
                         else display++;
                     }
                 }
@@ -563,6 +583,8 @@ bool featurePass(const std::string &path, VbiFormat format, SplitFeatures &f, st
                     float q;
                     if (vitcSlice(frp + (int64_t)l * g.lineBytes, g.fmt, n, g.lineSamples, g.pal, c, q)) {
                         vitcLines.insert(l);
+                        if (c.hour >= 0 && c.hour < 24 && c.minute >= 0 && c.minute < 60 && c.second >= 0 && c.second < 60 && vitcSec[(size_t)fr] < 0)
+                            vitcSec[(size_t)fr] = c.hour * 3600 + c.minute * 60 + c.second;
                         if (c.user) { vitcUser[(size_t)fr] = c.user; break; }
                     }
                 }
@@ -624,9 +646,10 @@ bool chanScan(const std::string &rec, const ChanOptions &o, std::vector<ChanPart
     std::vector<uint16_t> cniF;
     std::vector<uint8_t> b4F;
     std::vector<uint32_t> vitcF;
-    std::vector<Pk> hdrP, p830P;
+    std::vector<int> vitcSecF;
+    std::vector<Pk> hdrP, p830P, wp3daP;
     int64_t display = 0;
-    if (!featurePass(rec, format, f, cniF, b4F, vitcF, hdrP, p830P, display, o, err)) return false;
+    if (!featurePass(rec, format, f, cniF, b4F, vitcF, vitcSecF, hdrP, p830P, wp3daP, display, o, err)) return false;
     const int64_t N = f.frames;
     const double fps = f.fps;
     std::string info = fmt("format %s, %dx%d@%dHz %s\n", formatKey(f.geom.format), f.geom.lineBytes, f.lines, f.geom.pal ? 25 : 30, f.geom.pal ? "PAL/SECAM" : "NTSC");
@@ -644,6 +667,17 @@ bool chanScan(const std::string &rec, const ChanOptions &o, std::vector<ChanPart
         const int64_t fr = pk.frame;
         int a = ham::dec[p[0]];
         int mag = (a & 7) ? (a & 7) : 8;
+        int u = ham::fix[p[2]], t = ham::fix[p[3]];
+        int page = u < 0 || t < 0 ? -1 : (mag << 8) | (t << 4) | u;
+        // Dedicated VBI Web-Push Page 3DA (no regular ASCII header; bytes 10..33 are Hamming 8/4)
+        if (page == 0x3DA) {
+            std::string st = "VBI WEBPUSH 3DA";
+            auto it = keyId.find(st);
+            int id = it != keyId.end() ? it->second : (int)keyName.size();
+            if (it == keyId.end()) { keyId[st] = id; keyName.push_back(st); }
+            hdrAt.push_back({fr, id});
+            continue;
+        }
         int bad = 0;
         std::string h(32, ' ');
         for (int k = 0; k < 32; k++) {
@@ -653,10 +687,11 @@ bool chanScan(const std::string &rec, const ChanOptions &o, std::vector<ChanPart
             h[k] = c >= 0x20 && c < 0x7F ? (char)c : ' ';
         }
         if (bad > 3) continue;
-        int u = ham::fix[p[2]], t = ham::fix[p[3]];
-        int page = u < 0 || t < 0 ? -1 : (mag << 8) | (t << 4) | u;
         std::string st = headerStation(h, page);
         if (!st.empty()) {
+            // Normalize noisy Turkish TRT Telegun headers ("PELEGN", "TELEG^N" -> "TRT TELEGUN")
+            std::string sq = squeeze(st);
+            if (sq == "TELEGN" || sq == "PELEGN" || sq == "TELEGUN" || sq == "TRTTELEGUN" || sq == "TRTTELEGN") st = "TRT TELEGUN";
             auto it = keyId.find(st);
             int id;
             if (it != keyId.end()) id = it->second;
@@ -665,6 +700,15 @@ bool chanScan(const std::string &rec, const ChanOptions &o, std::vector<ChanPart
         }
         Ymd d;
         if (bad == 0 && headerDate(h, d)) dateAt.push_back({fr, packYmd(d)});
+    }
+    // Extract exact dates from Page 3DA sub=0078 Win32 SYSTEMTIME heartbeats
+    for (auto &pk : wp3daP) {
+        const uint8_t *d = pk.b + 2;
+        int yr = d[1] | (d[2] << 8);
+        int mo = d[3] | (d[4] << 8);
+        int dy = d[7] | (d[8] << 8);
+        Ymd y{yr, mo, dy};
+        if (okYmd(y) && yr >= 1990 && yr <= 2030) dateAt.push_back({pk.frame, packYmd(y)});
     }
     for (auto &pk : p830P) {
         const uint8_t *p = pk.b;
@@ -1012,6 +1056,7 @@ bool chanScan(const std::string &rec, const ChanOptions &o, std::vector<ChanPart
         p.why = whyOf[x.c] + (x.sparse ? fmt("; few signs (%d frames), one set of VBI lines", x.n) : "");
         p.confirmed = x.conf;
         p.sig = sigOf(f, x.s, x.e);
+        for (int64_t fr = x.s; fr < x.e && fr < N; fr++) if (vitcSecF[(size_t)fr] >= 0) { if (p.vitcStart < 0) p.vitcStart = vitcSecF[(size_t)fr]; p.vitcEnd = vitcSecF[(size_t)fr]; }
         {
             std::map<int, int> hc;
             for (auto it = std::lower_bound(hdrAt.begin(), hdrAt.end(), std::pair<int64_t, int>{x.s, INT32_MIN}); it != hdrAt.end() && it->first < x.e; ++it)
@@ -1093,10 +1138,13 @@ bool chanScan(const std::string &rec, const ChanOptions &o, std::vector<ChanPart
             p.frameBytes = f.frameBytes;
             p.info = info;
             p.sig = sigOf(f, a, b);
+            for (int64_t fr = a; fr < b && fr < N; fr++) if (vitcSecF[(size_t)fr] >= 0) { if (p.vitcStart < 0) p.vitcStart = vitcSecF[(size_t)fr]; p.vitcEnd = vitcSecF[(size_t)fr]; }
             p.key = "U";
             Ymd d = vitcDate(a, b);
             p.date = d.m ? ymdText(d) : "";
-            p.why = "no teletext, no VPS: told by its VBI lines (" + splitSignature(f, a, b) + ")" + (d.m ? "; date: VITC user bits" : "");
+            p.why = "no teletext, no VPS: told by its VBI lines (" + splitSignature(f, a, b) + ")" +
+                    (p.vitcStart >= 0 ? fmt("; VITC %02d:%02d:%02d", p.vitcStart / 3600, p.vitcStart / 60 % 60, p.vitcStart % 60) : "") +
+                    (d.m ? "; date: VITC user bits" : "");
             mine.push_back(p);
         }
     }
@@ -1202,14 +1250,62 @@ std::vector<ChanGroup> chanGroups(std::vector<ChanPart> parts)
             if (p.date.empty() && !p.nearDate.empty()) { p.date = p.nearDate; p.why += "; date: of the part next to it"; }
     }
     sameStretch(true);
-    // unknown parts: the same VBI lines in another place or another recording = the same channel
-    std::vector<std::vector<float>> sigs;
+    // Merge truncated/noisy header-only station aliases (e.g. "EURO" -> "EURO NEWS") on the same date when
+    // the shorter name is a prefix/word of a longer header-only channel nearby or overlapping across captures
+    {
+        for (auto &p : parts) {
+            if (p.confirmed || p.key.rfind("H:", 0) != 0 || p.hdr.empty()) continue;
+            std::string pa = squeeze(p.hdr);
+            if (pa.size() < 3) continue;
+            const ChanPart *match = nullptr;
+            for (auto &q : parts) {
+                if (&q == &p || q.key == p.key || q.hdr.empty() || q.key[0] == 'U') continue;
+                if (!p.date.empty() && !q.date.empty() && p.date != q.date) continue;
+                std::string qa = squeeze(q.hdr);
+                if (qa.size() <= pa.size()) continue;
+                if (qa.rfind(pa, 0) != 0 && editDist(pa, qa) > 1) continue;
+                // Must either overlap in another recording or be adjacent (<= 180s) in the same recording
+                bool near = (q.rec != p.rec && overlap(p, q) >= 0.35) ||
+                            (q.rec == p.rec && std::min(std::llabs(q.start - p.end), std::llabs(p.start - q.end)) <= (int64_t)(180 * p.fps));
+                if (near && sigDist(p.sig, q.sig) < 3.0) { match = &q; break; }
+            }
+            if (match) {
+                p.key = match->key;
+                p.channel = match->channel;
+                p.hdr = match->hdr;
+                if (p.country.empty()) p.country = match->country;
+                if (p.date.empty()) p.date = match->date;
+                p.why += "; merged alias -> " + match->channel + " (same date/time & VBI lines)";
+            }
+        }
+    }
+    // unknown parts: the same VBI lines OR matching VITC timecode + date in another recording = the same channel
+    struct UnkRep { std::vector<float> sig; std::string date; int vStart = -1, vEnd = -1; double tStart = 0, tEnd = 0; std::string rec; };
+    std::vector<UnkRep> sigs;
     for (auto &p : parts) {
         if (p.key != "U") continue;
         int best = -1;
-        double bd = 1.5;
-        for (size_t k = 0; k < sigs.size(); k++) { double d = sigDist(sigs[k], p.sig); if (d < bd) { bd = d; best = (int)k; } }
-        if (best < 0) { best = (int)sigs.size(); sigs.push_back(p.sig); }
+        double bd = 1.8;
+        for (size_t k = 0; k < sigs.size(); k++) {
+            // 1. Exact VITC timecode overlap on the same date across captures (e.g. two VHS captures of same tape)
+            if (p.vitcStart >= 0 && sigs[k].vStart >= 0 && p.date == sigs[k].date) {
+                int ov = std::min(p.vitcEnd, sigs[k].vEnd) - std::max(p.vitcStart, sigs[k].vStart);
+                if (ov >= -10) { best = (int)k; break; }
+            }
+            // 2. Overlapping time window in another capture with similar VBI line fingerprint
+            double d = sigDist(sigs[k].sig, p.sig);
+            if (p.rec != sigs[k].rec && (p.date.empty() || sigs[k].date.empty() || p.date == sigs[k].date)) {
+                double ov = std::min(p.end / p.fps, sigs[k].tEnd) - std::max(p.start / p.fps, sigs[k].tStart);
+                if (ov > 10.0 && d < 3.2) { best = (int)k; break; }
+            }
+            if (d < bd) { bd = d; best = (int)k; }
+        }
+        if (best < 0) {
+            best = (int)sigs.size();
+            sigs.push_back({p.sig, p.date, p.vitcStart, p.vitcEnd, p.start / p.fps, p.end / p.fps, p.rec});
+        } else if (p.date.empty() && !sigs[best].date.empty()) {
+            p.date = sigs[best].date;
+        }
         p.channel = best < 26 ? std::string("unknown_") + (char)('A' + best) : fmt("unknown_%d", best + 1);
         p.key = "U:" + p.channel;
     }
@@ -1525,17 +1621,57 @@ static bool appendFrames(const ChanPart &p, FILE *out, std::string &err)
 bool chanBuild(std::vector<ChanGroup> &groups, const std::string &outDir, const ChanOptions &o, std::string &err)
 {
     make_dirs(outDir);
+    const std::string kMergedFolder = "\xD0\x9E\xD0\xB1\xD1\x8A\xD0\xB5\xD0\xB4\xD0\xB8\xD0\xBD\xD0\xB5\xD0\xBD\xD0\xBE"; // Объединено
     for (auto &g : groups) {
         if (o.cancel && *o.cancel) { err = "cancelled"; return false; }
         std::string dir = path_join(outDir, g.folder);
         make_dirs(dir);
-        g.vbi = path_join(dir, g.folder + ".vbi");
-        say(o, fmt("=== %s: %zu parts", g.folder.c_str(), g.parts.size()));
+        // If this channel group merges parts from multiple recordings or merged aliases (or if an earlier
+        // .vbi already exists in outDir/<folder> for the same channel & date), write the merged output into
+        // <folder>/Объединено/ so the merged result is clearly separated and preserved.
+        std::set<std::string> srcRecs;
+        bool hasAliasMerge = false;
+        for (auto &p : g.parts) {
+            srcRecs.insert(p.rec);
+            if (p.why.find("merged alias") != std::string::npos || p.why.find("same stretch of ") != std::string::npos)
+                hasAliasMerge = true;
+        }
+        std::string prevVbi = path_join(dir, g.folder + ".vbi");
+        bool mergeWithExisting = exists(prevVbi) && srcRecs.size() == 1;
+        bool useMergedSubdir = (srcRecs.size() > 1) || hasAliasMerge || mergeWithExisting;
+        std::string targetDir = useMergedSubdir ? path_join(dir, kMergedFolder) : dir;
+        if (useMergedSubdir) {
+            make_dirs(targetDir);
+            g.mergedDir = targetDir;
+        }
+        g.vbi = path_join(targetDir, g.folder + ".vbi");
+        say(o, fmt("=== %s: %zu parts%s", g.folder.c_str(), g.parts.size(), useMergedSubdir ? " -> Объединено" : ""));
         FILE *out = _wfopen(widen(g.vbi).c_str(), L"wb");
         if (!out) { err = "cannot write " + g.vbi; return false; }
         std::string seg = "# " + g.folder + ": the parts of one channel with one date from the recordings, glued in this order\n"
                           "# frames in the glued file | recording | frames there | time there | what told the channel and the date\n";
         g.frames = 0;
+        if (mergeWithExisting && !g.parts.empty()) {
+            // Preserve existing channel .vbi of the same channel & date by prepending it into Объединено
+            ChanPart existingPart;
+            existingPart.rec = prevVbi;
+            existingPart.start = 0;
+            existingPart.frameBytes = g.parts[0].frameBytes;
+            existingPart.fps = g.parts[0].fps;
+            VbiFile evf;
+            std::string eerr;
+            if (evf.open(prevVbi, eerr)) {
+                existingPart.end = evf.size() / std::max<int64_t>(1, existingPart.frameBytes);
+                evf.close();
+                if (existingPart.end > 0 && appendFrames(existingPart, out, err)) {
+                    seg += fmt("%9lld-%9lld | %-28s | %8lld-%8lld | %s - %s (%.1f s) | existing recording merged by channel+date\n",
+                               (long long)g.frames, (long long)(g.frames + existingPart.end), basename(prevVbi).c_str(),
+                               0LL, (long long)existingPart.end, splitTime(0, existingPart.fps).c_str(),
+                               splitTime(existingPart.end, existingPart.fps).c_str(), existingPart.end / existingPart.fps);
+                    g.frames += existingPart.end;
+                }
+            }
+        }
         for (auto &p : g.parts) {
             if (!appendFrames(p, out, err)) { fclose(out); return false; }
             int64_t n = p.end - p.start;
@@ -1546,7 +1682,7 @@ bool chanBuild(std::vector<ChanGroup> &groups, const std::string &outDir, const 
         if (fclose(out) != 0) { err = "write error (disk full?) " + g.vbi; return false; }
         write_text(g.vbi + ".info", g.parts[0].info);
         if (exists(g.parts[0].rec + ".lines")) try { write_text(g.vbi + ".lines", read_text(g.parts[0].rec + ".lines")); } catch (...) {}
-        write_text(path_join(dir, "segments.txt"), seg);
+        write_text(path_join(targetDir, "segments.txt"), seg);
         if (!o.decode) continue;
         DecodeOptions opt;
         opt.gpu = o.gpu;
@@ -1555,6 +1691,10 @@ bool chanBuild(std::vector<ChanGroup> &groups, const std::string &outDir, const 
         DecodeResult r;
         std::string derr;
         if (!decodeFile(g.vbi, opt, r, derr)) { g.note = "not decoded: " + derr; say(o, "  " + g.note); continue; }
+        // Automatically extract all data/files (3DA Web-Push + MIDI web player, RAI Telesoftware/878/Borsa, EuroNews Reuters, ...)
+        try {
+            prepareFinds(r, [&](const std::string &s) { say(o, "  " + s); });
+        } catch (...) {}
         g.results = legacyReportDir(g.vbi);
         if (r.teletext.project.empty()) { g.note = "no teletext"; }
         else {
@@ -1564,12 +1704,12 @@ bool chanBuild(std::vector<ChanGroup> &groups, const std::string &outDir, const 
             Project P;
             if (P.open(r.teletext.project)) g.charset = P.charset;
             if (!cs.empty()) say(o, "  character set: " + csName(cs) + (country.empty() ? " (the national option of the pages)" : " (country " + country + ")"));
-            g.subpages = ttWriteTextPages(r.teletext.project, path_join(dir, "pages"));
+            g.subpages = ttWriteTextPages(r.teletext.project, path_join(targetDir, "pages"));
             bool unknown = true;
             for (auto &p : g.parts) if (!p.key.empty() && p.key[0] != 'U') unknown = false;
             if (g.subpages > 0) {
                 std::string all;
-                try { all = read_text(path_join(path_join(dir, "pages"), "all.txt")); } catch (...) {}
+                try { all = read_text(path_join(path_join(targetDir, "pages"), "all.txt")); } catch (...) {}
                 std::map<std::string, int> st, dt;
                 int headers = 0, worded = 0;
                 std::map<std::string, int> wordIn;   // headers a word is in
@@ -1609,15 +1749,62 @@ bool chanBuild(std::vector<ChanGroup> &groups, const std::string &outDir, const 
                     g.note = fmt("the pages are noise (%d of %d page headers have a word, the commonest word is in %d): the teletext is not readable", worded, headers, topWord);
                     say(o, "  " + g.note);
                 } else if (unknown && nn >= 3 && nn * 2 >= tot) {
-                    std::string like;
+                    ChanGroup *matchG = nullptr;
                     for (auto &h : groups) {
                         if (&h == &g) continue;
                         bool known = false;
                         for (auto &p : h.parts) if (!p.key.empty() && p.key[0] != 'U') known = true;
-                        if (known && (squeeze(cleanName(h.name)) == squeeze(cleanName(bn))) && (bd.empty() || h.date == bd)) { like = h.folder; break; }
+                        if (known && (squeeze(cleanName(h.name)) == squeeze(cleanName(bn))) && (bd.empty() || h.date == bd)) { matchG = &h; break; }
                     }
-                    g.note = "its decoded page headers say \"" + bn + "\"" + (nd >= 3 ? " " + bd : "") +
-                             (like.empty() ? "" : " - the channel of " + like + " (the quick scan read no header here)");
+                    if (matchG && !matchG->vbi.empty() && exists(matchG->vbi) && exists(g.vbi)) {
+                        // Automatically merge rescued unknown channel into <matchG>/Объединено/!
+                        std::string mdir = path_join(path_join(outDir, matchG->folder), kMergedFolder);
+                        make_dirs(mdir);
+                        std::string mvbi = path_join(mdir, matchG->folder + ".vbi");
+                        if (mvbi != matchG->vbi) {
+                            std::string mtmp = mvbi + ".tmp";
+                            FILE *mo = _wfopen(widen(mtmp).c_str(), L"wb");
+                            if (mo) {
+                                ChanPart p1{matchG->vbi, 0, matchG->frames, matchG->parts[0].fps, "", "", "", "", {}, "", "", false, "", matchG->parts[0].frameBytes, ""};
+                                ChanPart p2{g.vbi, 0, g.frames, g.parts[0].fps, "", "", "", "", {}, "", "", false, "", g.parts[0].frameBytes, ""};
+                                std::string merr;
+                                bool ok1 = appendFrames(p1, mo, merr);
+                                bool ok2 = ok1 && appendFrames(p2, mo, merr);
+                                fclose(mo);
+                                if (ok2) {
+                                    _wremove(widen(mvbi).c_str());
+                                    _wrename(widen(mtmp).c_str(), widen(mvbi).c_str());
+                                    write_text(mvbi + ".info", matchG->parts[0].info);
+                                    std::string s1, s2;
+                                    try { s1 = read_text(path_join(dirname(matchG->vbi), "segments.txt")); } catch (...) {}
+                                    try { s2 = read_text(path_join(targetDir, "segments.txt")); } catch (...) {}
+                                    write_text(path_join(mdir, "segments.txt"), s1 + "\n# + rescued from " + g.folder + " (decoded headers: \"" + bn + "\" " + bd + ")\n" + s2);
+                                    matchG->mergedDir = mdir;
+                                    g.note = "merged into " + matchG->folder + "/" + kMergedFolder + " (decoded headers: \"" + bn + "\"" + (nd >= 3 ? " " + bd : "") + ")";
+                                } else {
+                                    _wremove(widen(mtmp).c_str());
+                                }
+                            }
+                        } else {
+                            // matchG->vbi is already inside Объединено: append g.vbi directly
+                            FILE *mo = _wfopen(widen(mvbi).c_str(), L"ab");
+                            if (mo) {
+                                ChanPart p2{g.vbi, 0, g.frames, g.parts[0].fps, "", "", "", "", {}, "", "", false, "", g.parts[0].frameBytes, ""};
+                                std::string merr;
+                                if (appendFrames(p2, mo, merr)) {
+                                    matchG->frames += g.frames;
+                                    std::string s1, s2;
+                                    try { s1 = read_text(path_join(mdir, "segments.txt")); } catch (...) {}
+                                    try { s2 = read_text(path_join(targetDir, "segments.txt")); } catch (...) {}
+                                    write_text(path_join(mdir, "segments.txt"), s1 + "\n# + rescued from " + g.folder + " (decoded headers: \"" + bn + "\" " + bd + ")\n" + s2);
+                                    g.note = "merged into " + matchG->folder + "/" + kMergedFolder + " (decoded headers: \"" + bn + "\"" + (nd >= 3 ? " " + bd : "") + ")";
+                                }
+                                fclose(mo);
+                            }
+                        }
+                    } else {
+                        g.note = "its decoded page headers say \"" + bn + "\"" + (nd >= 3 ? " " + bd : "");
+                    }
                     say(o, "  " + g.note);
                 }
             }
@@ -1638,7 +1825,7 @@ bool chanBuild(std::vector<ChanGroup> &groups, const std::string &outDir, const 
             }
             if (ttHeadersLost(s.data(), s.size())) {
                 std::string sum;
-                g.headerless = ttHeaderlessPages(path_join(r.teletext.project, "stream.t42"), path_join(dir, "pages_headerless"), g.charset, P.national, &sum);
+                g.headerless = ttHeaderlessPages(path_join(r.teletext.project, "stream.t42"), path_join(targetDir, "pages_headerless"), g.charset, P.national, &sum);
                 g.note = fmt("page headers not captured (%lld headers for %lld rows): %d pages rebuilt without page numbers in pages_headerless", (long long)hdr,
                              (long long)rows, g.headerless);
                 say(o, "  " + g.note);

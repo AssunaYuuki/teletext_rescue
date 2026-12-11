@@ -8,6 +8,7 @@
 #include "biznestext.h"
 #include "ttdata.h"
 #include "teledata.h"
+#include "eurodata.h"
 #include "telesoft.h"
 #include "itsidl.h"
 #include "finds.h"
@@ -549,6 +550,10 @@ private:
     size_t teledataSeen_ = 0;
     int64_t teledataAt_ = -1000000;
     std::vector<Find> teledataFinds_;         // last catalogue and files, kept between window refreshes
+    EuroDataCollector euro_;                 // European WST data services (Page 3DA Web-Push, RAI, EuroNews, Skydata, BBC, TU)
+    uint64_t euroSeen_ = 0;
+    int64_t euroAt_ = -1000000;
+    std::vector<Find> euroFinds_;            // last European WST finds, kept between window refreshes
     // BBC Ceefax telesoftware (under mu_): blocks as they come; programs made again at most every 5 s when new
     // blocks came, written as <files>/telesoftware/<name>.bbc (a click runs them in the BBC Micro window)
     TsCollector ts_;

@@ -300,6 +300,31 @@ bool mendHeaderAddress(uint8_t* p)
 }
 
 inline bool oddParity(uint8_t c) { return __builtin_popcount(c) & 1; }
+
+// Clean 8-bit WST data packet (Page 3DA Web-Push, X/31 IDC datacast, RAI 878/880-899, etc.)
+// whose body carries raw 8-bit data without odd parity, while rejecting random noise and leaving
+// degraded regular decimal teletext rows (3..12 parity errors) for MLSE/template recovery.
+bool isWstDataPacket(const uint8_t* p, bool locked)
+{
+    int a = ham::dec[p[0]], b = ham::dec[p[1]];
+    if (a < 0 || b < 0) return false;
+    int row = (a >> 3) | (b << 1);
+    if (row == 0) {
+        int exact = 0;
+        for (int k = 2; k < 10; k++) {
+            if (ham::fix[p[k]] < 0) return false;
+            if (ham::dec[p[k]] >= 0) exact++;
+        }
+        if (exact < 6) return false;
+        int u = ham::fix[p[2]], t = ham::fix[p[3]];
+        return (u >= 10 || t >= 10) || parityBad(p) > 12;
+    }
+    if (row == 31) {
+        if (ham::dec[p[2]] >= 0 && ham::dec[p[3]] >= 0) return true;
+        return locked;
+    }
+    return locked && row >= 1 && row <= 25 && parityBad(p) > 12;
+}
 }
 
 bool hasWst625Packets(VbiFile& file, const std::atomic<bool>* cancel)
@@ -320,9 +345,12 @@ bool hasWst625Packets(VbiFile& file, const std::atomic<bool>* cancel)
             std::copy_n(p, n, line.begin());
             double bt = 0;
             std::array<uint8_t, 42> packet;
-            if (wstFind(line.data(), n, fs, bt, true) < 0.3 ||
-                !wstRead(line.data(), n, fs, bt, packet.data()) || !usable(packet.data()) || parityBad(packet.data()) > 6)
+            double sc = wstFind(line.data(), n, fs, bt, true);
+            if (sc < 0.3 || !wstRead(line.data(), n, fs, bt, packet.data()) || !usable(packet.data()))
                 continue;
+            bool textOk = parityBad(packet.data()) <= 6;
+            bool dataOk = sc >= 0.45 && isWstDataPacket(packet.data(), !seen[l].empty());
+            if (!textOk && !dataOk) continue;
             auto& packets = seen[l];
             if (std::find(packets.begin(), packets.end(), packet) == packets.end()) packets.push_back(packet);
             if (packets.size() >= 3) return true;
@@ -587,6 +615,8 @@ void LiveDecoder::reset(const VbiGeometry& g)
     vps_ = LiveVps();
     btWritten_.clear(); btNote_.clear(); btFrames_ = -1; btRows_ = 0;
     td_ = TtDataPages();
+    teledata_ = TeledataPages(); teledataSeen_ = 0; teledataAt_ = -1000000; teledataFinds_.clear();
+    euro_ = EuroDataCollector(); euroSeen_ = 0; euroAt_ = -1000000; euroFinds_.clear();
     ts_ = TsCollector(); tsSeen_ = 0; tsAt_ = -1000000; tsProgs_.clear();
     its_ = ItsIdl(); itvSeen_ = 0; itvAt_ = -1000000; itvFinds_.clear();
     tviLive_.clear();
@@ -749,12 +779,14 @@ void LiveDecoder::feedAt(const uint8_t* frame, int64_t sourceFrame)
             bt_.packet(out[l].pk, frames_);
             td_.packet(out[l].pk);
             teledata_.packet(out[l].pk);
+            euro_.packet(out[l].pk, frames_);
             ts_.packet(out[l].pk);
             its_.packet(out[l].pk, frames_, l);
         } else if (out[l].raw) {
             if (raw_) fwrite(out[l].rpk, 1, 42, raw_);
             bt_.packet(out[l].rpk, frames_);
             teledata_.packet(out[l].rpk);
+            euro_.packet(out[l].rpk, frames_);
             its_.packet(out[l].rpk, frames_, l);
         }
         if (out[l].cc && l < L / 2) cc(out[l].ccv[0], out[l].ccv[1]);
@@ -807,7 +839,7 @@ void LiveDecoder::feedAt(const uint8_t* frame, int64_t sourceFrame)
         if (out[l].vitc && l < 64) { vitcText_[l] = out[l].vitcText; vitcAt_[l] = frames_; }
         if (out[l].vps) vps_.reads++;
         if (out[l].wss) vps_.wssReads++;
-        if (out[l].wst && out[l].off >= 0) {
+        if ((out[l].wst || out[l].raw) && out[l].off >= 0) {
             off_ = off_ < 0 ? out[l].off : 0.95 * off_ + 0.05 * out[l].off;
             lastWstLock_ = frames_;
         }
@@ -1158,8 +1190,12 @@ LiveDecoder::LineOut LiveDecoder::line(int index, const uint8_t* p)
             if (index < (int)gpuRawHave_.size() && gpuRawHave_[(size_t)index]) {
                 std::copy(gpuRaw_[(size_t)index].begin(), gpuRaw_[(size_t)index].end(), res.rpk);
                 res.raw = true;
-            }
-            if (a.off >= 0 && index < (int)gpuTried_.size() && gpuTried_[(size_t)index] && ++a.misses >= kWstLockTimeout) { a.off = -1; a.misses = 0; }
+                ok = true;
+                a.packets++; a.mlsePackets++; a.misses = 0;
+                const double go = index < (int)gpuOff_.size() ? gpuOff_[(size_t)index] : -1;
+                if (go >= 0) a.off = a.off < 0 ? go : 0.9 * a.off + 0.1 * go;
+                res.off = a.off;
+            } else if (a.off >= 0 && index < (int)gpuTried_.size() && gpuTried_[(size_t)index] && ++a.misses >= kWstLockTimeout) { a.off = -1; a.misses = 0; }
         }
     } else if (g_.pal && mx - mn > 20 && a.kind != "CC 608" && !noTT && !takeGpu()) {
         double spb = fs / kWstRate;
@@ -1208,24 +1244,40 @@ LiveDecoder::LineOut LiveDecoder::line(int index, const uint8_t* p)
             }
         };
         // broadcast quality: run-in by correlation, sliced at its phase
-        if ((a.off < 0 ? wstFind(y.data(), n, fs, bt) > 0.3 : (bt = a.off + spb / 2, true))) {
+        double findSc = a.off < 0 ? wstFind(y.data(), n, fs, bt) : 1.0;
+        if (a.off >= 0) bt = a.off + spb / 2;
+        if (a.off >= 0 || findSc > 0.3) {
+            double rawBt = -1;
             for (double d : {0.0, -1.0, 1.0, -2.0, 2.0}) {
-                if (wstRead(y.data(), n, fs, bt + d, pk) && usable(pk) && parityBad(pk) <= 2) { got = true; bt += d; break; }
+                if (wstRead(y.data(), n, fs, bt + d, pk) && usable(pk)) {
+                    if (parityBad(pk) <= 2) { got = true; bt += d; break; }
+                    if (!res.raw && (a.off >= 0 || findSc > 0.45) && isWstDataPacket(pk, a.off >= 0 || off_ >= 0)) {
+                        std::copy(pk, pk + 42, res.rpk);
+                        res.raw = true;
+                        rawBt = bt + d;
+                    }
+                }
                 if (a.off < 0) break;
             }
             if (got) {
                 a.off = a.off < 0 ? bt - spb / 2 : 0.9 * a.off + 0.1 * (bt - spb / 2);
                 res.off = a.off;
+            } else if (res.raw && rawBt >= 0) {
+                a.off = a.off < 0 ? rawBt - spb / 2 : 0.9 * a.off + 0.1 * (rawBt - spb / 2);
+                res.off = a.off;
+                a.misses = 0;
+                a.packets++;
+                ok = true;
             }
         }
-        if (!got) tplRead(true);
+        if (!got && !ok) tplRead(true);
         // tape: the channel-fitting MLSE of the original program, in a narrow window where the packet starts.
         // Teletext lines of one capture share the place; while a line has none of its own, once a second the
         // places that look like a run-in (normalised correlation) are tried as well
         double known = a.off >= 0 ? a.off : off_;
         bool forced = lineMode_[index] == kLiveLineTeletext || ((readAll_ || probeTT_[index]) && lineMode_[index] != kLiveLineOff);
         bool search = a.off < 0 && (forced || (frames_ + index) % 25 == 0);
-        if (!got && (known >= 0 || search)) {
+        if (!got && !ok && (known >= 0 || search)) {
             if (!a.mlse) a.mlse = std::make_shared<LiveMlse>(spb);
             // a teletext line (named so by the probe or by hand): the tape decoder of a recording where the
             // packets of the line start - first when the narrow MLSE reads its text with parity errors (a worn
@@ -1302,7 +1354,7 @@ LiveDecoder::LineOut LiveDecoder::line(int index, const uint8_t* p)
             }
             if (!got && a.off >= 0 && ++a.misses >= kWstLockTimeout) { a.off = -1; a.misses = 0; }
         }
-        if (!got) tplRead(false);
+        if (!got && !ok) tplRead(false);
         if (got) { ok = true; a.packets++; res.wst = true; }
         // a teletext line whose packet failed the parity test: sliced as is when its address is good
         // (8-bit binary rows of files sent in teletext; they go only to the .raw.t42)
@@ -1458,7 +1510,9 @@ void LiveDecoder::packet(const uint8_t* p, bool identifyFromHeader)
         if (!hdr) return;
     }
     if (row == 0) {
-        if (identifyFromHeader) {
+        int pu0 = fix[p[2]], pt0 = fix[p[3]];
+        bool hexPage = (pu0 >= 10 || pt0 >= 10);
+        if (identifyFromHeader && !hexPage) {
             std::string text;
             for (int k = 10; k < 42; k++) text += oddParity(p[k]) ? (char)((p[k] & 0x7F) < 0x20 ? ' ' : (p[k] & 0x7F)) : '?';
             std::string st = headerStation(text, -1), code = st.empty() ? "" : "H:" + squeeze(st);
@@ -2139,8 +2193,17 @@ void LiveDecoder::gpuFrame(const uint8_t* frame)
             }
             if (!usable(d.data())) mendHeaderAddress(d.data());
             const int bad = parityBad(d.data());
-            if (searched[(size_t)l]) {   // a line searched: only a clean packet makes it teletext
-                if (!usable(d.data()) || ham::dec[d[0]] < 0 || ham::dec[d[1]] < 0 || bad > 6) continue;
+            if (searched[(size_t)l]) {   // a line searched: only a clean packet (text or 8-bit WST data) makes it teletext
+                if (usable(d.data()) && ham::dec[d[0]] >= 0 && ham::dec[d[1]] >= 0 && bad <= 6) {
+                    std::copy(d.begin(), d.end(), gpuLine_[(size_t)l].begin());
+                    gpuHave_[(size_t)l] = 1;
+                    gpuOff_[(size_t)l] = res[k].off;
+                } else if (isWstDataPacket(d.data(), off_ >= 0)) {
+                    std::copy(d.begin(), d.end(), gpuRaw_[(size_t)l].begin());
+                    gpuRawHave_[(size_t)l] = 1;
+                    gpuOff_[(size_t)l] = res[k].off;
+                }
+                continue;
             }
             if (usable(d.data()) && bad <= 12) {
                 std::copy(d.begin(), d.end(), gpuLine_[(size_t)l].begin());
@@ -2148,10 +2211,12 @@ void LiveDecoder::gpuFrame(const uint8_t* frame)
                 gpuOff_[(size_t)l] = res[k].off;
                 continue;
             }
-            // 8-bit data row (a file sent in teletext, «Бизнес-Текст»): kept for the .raw.t42 if nothing better comes
-            if (ham::dec[d[0]] >= 0 && ham::dec[d[1]] >= 0 && bad > 12) {
+            // 8-bit data row (Page 3DA Web-Push, «Бизнес-Текст», X/31 IDC): kept for .raw.t42 & euro_/bt_
+            if (ham::dec[d[0]] >= 0 && ham::dec[d[1]] >= 0 && (bad > 12 || isWstDataPacket(d.data(), true))) {
                 std::copy(d.begin(), d.end(), gpuRaw_[(size_t)l].begin());
                 gpuRawHave_[(size_t)l] = 1;
+                gpuOff_[(size_t)l] = res[k].off;
+                continue;
             }
             if (!searched[(size_t)l]) failed.push_back({acc_[l].off, l});
         }
@@ -2190,10 +2255,15 @@ void LiveDecoder::gpuFrame(const uint8_t* frame)
             auto& d = res[k].data;
             gpuTried_[(size_t)l] = 1;
             if (d.size() != 42 || !usable(d.data())) continue;
-            if (ham::dec[d[0]] < 0 || ham::dec[d[1]] < 0 || parityBad(d.data()) > 6) continue;   // a clean packet first
-            std::copy(d.begin(), d.end(), gpuLine_[(size_t)l].begin());
-            gpuHave_[(size_t)l] = 1;
-            gpuOff_[(size_t)l] = res[k].off;
+            if (ham::dec[d[0]] >= 0 && ham::dec[d[1]] >= 0 && parityBad(d.data()) <= 6) {
+                std::copy(d.begin(), d.end(), gpuLine_[(size_t)l].begin());
+                gpuHave_[(size_t)l] = 1;
+                gpuOff_[(size_t)l] = res[k].off;
+            } else if (isWstDataPacket(d.data(), off_ >= 0)) {
+                std::copy(d.begin(), d.end(), gpuRaw_[(size_t)l].begin());
+                gpuRawHave_[(size_t)l] = 1;
+                gpuOff_[(size_t)l] = res[k].off;
+            }
         }
     }
     gpuFrames_++;
@@ -2764,6 +2834,28 @@ std::vector<Find> LiveDecoder::finds()
     {
         std::lock_guard<std::mutex> lk(mu_);
         out.insert(out.end(), teledataFinds_.begin(), teledataFinds_.end());
+    }
+    // European WST data services (Page 3DA Web-Push, RAI Telesoftware/878/Borsa, EuroNews Reuters, Skydata, BBC, TU)
+    EuroDataCollector euro;
+    bool euroMake = false;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (euro_.activityCount() != euroSeen_ && frames_ - euroAt_ >= 25 * 5) {
+            euro = euro_;
+            euroSeen_ = euro_.activityCount();
+            euroAt_ = frames_;
+            euroMake = true;
+        }
+    }
+    if (euroMake) {
+        std::vector<Find> v;
+        addEuroDataFinds(v, euro, "teletext lines", path_join(filesDir(), "eurodata_files"), true);
+        std::lock_guard<std::mutex> lk(mu_);
+        euroFinds_ = std::move(v);
+    }
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        out.insert(out.end(), euroFinds_.begin(), euroFinds_.end());
     }
     return out;
 }

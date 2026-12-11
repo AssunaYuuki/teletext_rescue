@@ -282,7 +282,21 @@ struct FindsWin : Window {
             const Find *f = sel >= 0 && sel < (int)items.size() ? &items[sel] : nullptr;
             bool hasF = f && !f->path.empty();
             if (id == 501 && hasF) open_find(f->path);
-            else if (id == 502 && hasF) open_path(f->path.substr(0, f->path.find_last_of("\\/")));
+            else if (id == 502) {
+                std::string p = hasF ? f->path : "";
+                if (p.empty()) { for (auto& it : items) if (!it.path.empty()) { p = it.path; break; } }
+                if (!p.empty()) {
+                    std::wstring w = W(p);
+                    for (auto& ch : w) if (ch == L'/') ch = L'\\';
+                    if (exists(p)) {
+                        ShellExecuteW(nullptr, L"open", L"explorer.exe", (L"/select,\"" + w + L"\"").c_str(), nullptr, SW_SHOWNORMAL);
+                    } else {
+                        size_t sl = w.find_last_of(L'\\');
+                        std::wstring dir = sl != std::wstring::npos ? w.substr(0, sl) : w;
+                        ShellExecuteW(nullptr, L"open", L"explorer.exe", (L"\"" + dir + L"\"").c_str(), nullptr, SW_SHOWNORMAL);
+                    }
+                }
+            }
             else if (id == 504) { rot = !rot; shownPath.clear(); show(); }
             else if (id == 506) {   // the «Бизнес-Текст» files block by block
                 if (source) bt_files_window_live(hwnd, source, activity, subtitle);
@@ -326,6 +340,7 @@ void open_find(const std::string &path)
     std::string o = openableCopy(path);
     if (!o.empty()) { open_path(o); return; }
     std::wstring w = W(path);
+    for (auto& ch : w) if (ch == L'/') ch = L'\\';
     wchar_t exe[MAX_PATH] = L"";
     if ((INT_PTR)FindExecutableW(w.c_str(), nullptr, exe) > 32 && exe[0]) { open_path(path); return; }
     ShellExecuteW(nullptr, L"open", L"explorer.exe", (L"/select,\"" + w + L"\"").c_str(), nullptr, SW_SHOWNORMAL);

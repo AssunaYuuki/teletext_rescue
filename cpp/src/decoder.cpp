@@ -2428,7 +2428,12 @@ std::vector<std::string> headline(const DecodeResult& r)
                                     " (GOST R 50822-95 datacast; " + who + ")" + std::string(pk2.empty() ? "" : "; in packets 55 55 E7 on lines " + pk2));
     }
     std::string tt = linesOf([](const LineInfo& li) { return li.kind.find("WST") != std::string::npos || li.kind == "Teletext stream" || li.kind == "DVB teletext"; });
-    if (!tt.empty() || !r.teletext.project.empty())
+    bool wstDataOnly = false;
+    for (auto& x : r.legacy.results)
+        if (x.kind == "teletext_project" && x.note.find("no teletext pages") != std::string::npos) wstDataOnly = true;
+    if (wstDataOnly && r.teletext.pages == 0)
+        h.push_back("WST data broadcast (files, no teletext pages)" + (tt.empty() ? std::string() : ", lines " + tt));
+    else if (!tt.empty() || !r.teletext.project.empty())
         h.push_back("Teletext: yes" + (tt.empty() ? std::string() : ", lines " + tt) +
                     (r.teletext.pages ? ", " + std::to_string(r.teletext.pages) + " pages" : ""));
     else

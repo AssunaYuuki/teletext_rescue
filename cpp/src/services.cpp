@@ -149,6 +149,10 @@ std::vector<Service> services_of(const DecodeResult &r)
                 s.note = fmt("%zu packets, %zu records, %d pages", n, r.nabtsRecords.size(), pages);
             }
         } else if (k == "WST PAL teletext" && !r.teletext.project.empty()) {
+            bool dataOnly = false;
+            for (auto &x : r.legacy.results)
+                if (x.kind == "teletext_project" && x.note.find("no teletext pages") != std::string::npos) dataOnly = true;
+            if (dataOnly && r.teletext.pages == 0) continue;
             s.name = "Teletext pages"; s.kind = "WST teletext"; s.window = ServiceWindow::Teletext;
             s.note = "625-line WST";
             for (auto &x : r.legacy.results) if (x.kind == "teletext_project" && !x.note.empty()) s.note += " \xC2\xB7 " + x.note;

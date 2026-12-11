@@ -482,9 +482,15 @@ Json vbi_auto(const std::string &src_in, bool again, Progress &pr) {
         }
         if (exists(path_join(out, "pages.json"))) {
             Json meta = load_json(path_join(out, "project.json"), Json::object());
-            add("WST teletext", "teletext_project", out, !meta.get_bool("tape_decoder") ? "" : meta.get_str("note").find("not readable") != std::string::npos ? "tape decoder: page numbers not readable, pages numbered in order" : "tape decoder (wide-channel, Hamming/parity constrained)");
+            Json pgs = load_json(path_join(out, "pages.json"), Json::object());
+            bool dataOnly = meta.get_bool("data_only") || pgs.o.empty();
+            std::string note = dataOnly ? "WST 8-bit data service (no teletext pages)"
+                : !meta.get_bool("tape_decoder") ? ""
+                : meta.get_str("note").find("not readable") != std::string::npos ? "tape decoder: page numbers not readable, pages numbered in order"
+                : "tape decoder (wide-channel, Hamming/parity constrained)";
+            add("WST teletext", "teletext_project", out, note);
             std::string st = path_join(out, "stream.t42"), tp = path_join(out, "top.txt"), sm;
-            if (exists(st) && !meta.get_bool("tape_decoder")) {
+            if (exists(st) && !meta.get_bool("tape_decoder") && !dataOnly) {
                 int r = 0;
                 sub_try([&] { r = top_report(st, tp, sm); }, "TOP tables");
                 if (r > 0) add("Teletext navigation (TOP) and service pages", "text", tp, sm);
