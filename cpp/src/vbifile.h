@@ -31,6 +31,7 @@ enum class VbiFormat {
     TbcFull,       // ld-decode .tbc full fields NTSC: 263 lines x 910 u16 per field (VBI lines 9-24 used)
     TbcFullPal,    // ld-decode .tbc full fields PAL: 313 lines x 1135 u16 per field (lines 6-23 used)
     Saa713xPal17,  // 1440 x u8 at 27 MHz, 17 lines/field from line 7
+    Saa713xPal19,  // 1440 x u8 at 27 MHz, 19 lines/field from line 6
     Count
 };
 
@@ -88,6 +89,7 @@ int fieldSyncFirst(const uint8_t* lines, int count, int lineBytes, int samples, 
 const char* formatName(VbiFormat f);
 const char* formatKey(VbiFormat f);        // short name for --format
 VbiFormat formatFromKey(const std::string& k);
+VbiFormat formatFromRecordingInfo(const std::string& notes);
 VbiGeometry formatGeometry(VbiFormat f);
 // Formats whose frame size divides the file size (best guesses first).
 std::vector<VbiFormat> candidateFormats(int64_t fileSize);

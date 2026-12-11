@@ -32,11 +32,15 @@ bool Project::open(const std::string &path) {
             extras["_meta"]["service"] = service_info(read_t42(stream));
             save_json(extras_path, extras, 1);
         } catch (...) {}
+    if (!meta.get_bool("charset_override") && (charset == "latin" || charset == "latin_e")) {
+        const std::string hint = wst_service_charset(service_line());
+        if (!hint.empty()) charset = hint;
+    }
     return true;
 }
 
 void Project::set_charset(const std::string &cs) {
-    charset = cs; meta["charset"] = cs;
+    charset = cs; meta["charset"] = cs; meta["charset_override"] = true;
     save_json(path_join(proj, "project.json"), meta, 1);
 }
 void Project::set_charset2(const std::string &cs) {
@@ -47,6 +51,10 @@ const Charset &Project::table(const Page *pg) const {
     if (swapped(pg)) return *table2();
     int nat = (pg && pg->ex.nat >= 0) ? pg->ex.nat : national;
     return charset_table(charset, nat);
+}
+const Charset &Project::table(const Page *pg, const Version *v) const {
+    if (!v || v->nat < 0 || swapped(pg)) return table(pg);
+    return charset_table(charset, v->nat);
 }
 const Charset *Project::table2() const { return charset2.empty() ? nullptr : &charset_table(charset2, 0); }
 const Charset *Project::table2(const Page *pg) const { return swapped(pg) ? &charset_table(charset, 0) : table2(); }
@@ -112,6 +120,10 @@ Pages Project::load_state(std::set<std::string> &edited, std::string &src) const
         pages[kv.first] = p;
     }
     edited.clear();
+    if ((charset == "latin_ar" || charset == "arabic") && system == "625-line WST") {
+        // A project copied to a new folder can still use its local packet stream.
+        recover_arabic_pages(exists(stream) ? stream : path_join(proj, "stream.t42"), pages);
+    }
     src = "original build (" + rel(base) + ")";
     if (!has_edits) return pages;
     // правки накладываются только на изменённые страницы: остальное — из текущей сборки
@@ -456,7 +468,7 @@ std::vector<Version> Project::full_versions(const Page &pg) const {
         }
         res.t = last->t; res.n = 0;
         for (auto *x : V) res.n += x->n ? x->n : 1;
-        res.s = sub; res.full = true;
+        res.s = sub; res.nat = last->nat; res.full = true;
         out.push_back(res);
     }
     return out;
@@ -589,6 +601,11 @@ Bytes Project::to_t42(const Pages &pages, int &n) const {
                     c[0] = ham::enc[s1]; c[1] = ham::enc[(s2 & 7) | ((d1 < 0 ? 0 : d1) & 8)];
                     c[2] = ham::enc[s3]; c[3] = ham::enc[(s4 & 3) | ((d3 < 0 ? 0 : d3) & 12)];
                 }
+            }
+            if (s.nat >= 0 && s.nat < 8) {
+                const int serial = ham::dec[c[5]] & 1;
+                const int nat = ((s.nat & 4) >> 1) | ((s.nat & 2) << 1) | ((s.nat & 1) << 3);
+                c[5] = ham::enc[serial | nat];
             }
             out.insert(out.end(), c.begin(), c.end());
             for (int k = 8; k < 40; k++) out.push_back(ham::odd(hdr[k]));

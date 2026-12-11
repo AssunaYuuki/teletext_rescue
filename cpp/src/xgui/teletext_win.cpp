@@ -135,7 +135,7 @@ struct TtWin : Win {
     {
         const Version &s = snap();
         Page &pg = page();
-        const Charset &t = P.table(&pg);
+        const Charset &t = P.table(&pg, &s);
         Over x = P.fitted(s.rows, P.overlay(pg, &s), t);
         RenderOpts o;
         o.reveal = reveal; o.flash_on = flash_on; o.tv = tv; o.codes = codes; o.cursor_r = cursor_r; o.cursor_c = cursor_c;
@@ -176,7 +176,7 @@ struct TtWin : Win {
     void on_char(char32_t ch)
     {
         if (cur.empty() || ch < 0x20 || ch == 0x7F) return;
-        auto rev = charset_reverse(P.table(&page()));
+        auto rev = charset_reverse(P.table(&page(), &snap()));
         auto it = rev.find(ch);
         if (it == rev.end()) { status("the character \xE2\x80\x9C" + from_cp(ch) + "\xE2\x80\x9D is not in this page's character set"); return; }
         if (set_char(it->second)) move(0, 1);

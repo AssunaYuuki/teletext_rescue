@@ -300,8 +300,8 @@ struct LiveWin : Win {
 
     // ------------------------------------------------------------------ snapshot + rebuild
     void refresh() {
-        cap.decoder().snapshot(snap, page);
-        if (!snap.list.empty() && !snap.pages.count(page)) { page = snap.list.front().first; sub = kLiveReceiving; cap.decoder().snapshot(snap, page); }
+        cap.decoder().snapshot(snap, page, true);
+        if (!snap.list.empty() && !snap.pages.count(page)) { page = snap.list.front().first; sub = kLiveReceiving; cap.decoder().snapshot(snap, page, true); }
         // Build the VBI info string matching gui_capture.cpp's format
         const VbiGeometry &g = snap.geom;
         int L = g.linesPerFrame, nData = 0;
@@ -338,8 +338,16 @@ struct LiveWin : Win {
         pageTex.clear();
         auto it = snap.pages.find(page); if (it==snap.pages.end()||it->second.empty()) return;
         const auto &subs = it->second;
-        if (sub == kLiveReceiving) { auto s=subs.upper_bound(kLiveReceiving); if (s==subs.end()) return; sub=s->first; }
-        auto sit = subs.find(sub); if (sit==subs.end()) return;
+        auto sit = subs.find(sub);
+        if (sub == kLiveReceiving || sit == subs.end()) {
+            sit = subs.end();
+            for (auto candidate = subs.begin(); candidate != subs.end(); ++candidate) {
+                if (candidate->first == kLiveReceiving) continue;
+                if (sit == subs.end() || candidate->second.frame > sit->second.frame) sit = candidate;
+            }
+            if (sit == subs.end()) sit = subs.find(kLiveReceiving);
+        }
+        if (sit == subs.end()) return;
         const LivePage &pg = sit->second;
         const Charset &cs = charset_table(csSel>0 ? CHARSET_NAMES[csSel-1].first : (snap.charset.empty()?"":snap.charset), pg.national);
         RenderOpts o; o.reveal=reveal;
@@ -522,7 +530,7 @@ struct LiveWin : Win {
         float listH = remH * 0.38f;
         float pageH = remH - listH;
         Rc pageArea{r.l, r.t+navH+px(2), r.r, r.t+navH+px(2)+pageH};
-        if (snap.pages.count(page) && (snap.frames!=renderedFrames||page!=renderedPage||sub!=renderedSub)) rebuild_page();
+        if (snap.frames != renderedFrames || page != renderedPage || sub != renderedSub) rebuild_page();
         fillr(pageArea, IM_COL32(0,0,0,255));
         if (pageTex.t) {
             ImGui::SetCursorScreenPos(ImVec2(pageArea.l, pageArea.t));
@@ -534,8 +542,9 @@ struct LiveWin : Win {
         } else text_in(pageArea, active?"Waiting for teletext...":(snap.list.empty()?"No teletext received.":"Select a page."), MUTED, NORM, 9, CENTER);
         // Page list
         Rc listArea{r.l, pageArea.b+px(4), r.r, r.b};
-        text(listArea.l, listArea.t, fmt("Pages received: %zu", snap.list.size()) + (snap.service.empty()?"":" \xc2\xb7 "+snap.service), FG, BOLD, 9);
+        text(listArea.l, listArea.t, fmt("Pages received: %zu", snap.list.size()), FG, BOLD, 9);
         ImGui::SetCursorScreenPos(ImVec2(listArea.l, listArea.t+px(20)));
+        int selectedPage = 0;
         if (ImGui::BeginChild("##list", ImVec2(listArea.w(), listArea.h()-px(20)), 0, 0)) {
             int cols = std::max(1,(int)(listArea.w()/px(44))), col=0;
             for (auto &entry : snap.list) {
@@ -546,13 +555,14 @@ struct LiveWin : Win {
                 if (sel) ImGui::PushStyleColor(ImGuiCol_Button,(ImU32)SEL);
                 if (entry.second>1) ImGui::PushStyleColor(ImGuiCol_Text,ACCENT);
                 std::string lbl = entry.second>1 ? fmt("%03X+",entry.first) : fmt("%03X",entry.first);
-                if (ImGui::Button(lbl.c_str(),ImVec2(px(42),0))) { page=entry.first; sub=kLiveReceiving; refresh(); }
+                if (ImGui::Button(lbl.c_str(),ImVec2(px(42),0))) selectedPage = entry.first;
                 if (entry.second>1) ImGui::PopStyleColor();
                 if (sel) ImGui::PopStyleColor();
                 ImGui::PopID(); col++;
             }
         }
         ImGui::EndChild();
+        if (selectedPage) { page = selectedPage; sub = kLiveReceiving; refresh(); }
     }
 
     void line_force_popup() {

@@ -1,8 +1,10 @@
 #include "pagebuild.h"
+#include "../wst_row_order.h"
 #include <cstdio>
 #include <cstdlib>
 #include <deque>
 #include <functional>
+#include <fstream>
 #include <numeric>
 #include <unordered_map>
 
@@ -151,6 +153,122 @@ int t34_to_t42(const std::string &src, const std::string &dst, Progress &pr) {
 static std::string pid_of(int mag, int t, int u) { return fmt("%d%d%d", mag, t, u); }
 static std::string sub_code(const int sc[4]) { return fmt("%X%X%X%X", sc[3] & 3, sc[2], sc[1] & 7, sc[0]); }
 
+void recover_arabic_pages(const std::string &stream, Pages &pages)
+{
+    // Sparse service pages may have several header-only copies and only one copy with text.
+    // Keep the strongest complete transmission for each language, using the same header and
+    // parity checks as the Level 1 decoder. The VBI project cache may predate that separation.
+    std::ifstream in(P(stream), std::ios::binary);
+    struct Transmission {
+        std::string page;
+        Version version;
+        int errors = 0;
+    };
+    std::array<Transmission, 8> open;
+    using LanguageVersions = std::map<int, Transmission>;
+    std::map<std::string, std::map<std::string, LanguageVersions>> received;
+    auto close = [&](Transmission &tx) {
+        if (tx.version.rows.size() > 1) {
+            auto &best = received[tx.page][tx.version.s][tx.version.nat];
+            if (tx.version.rows.size() > best.version.rows.size() ||
+                (tx.version.rows.size() == best.version.rows.size() && tx.errors <= best.errors)) {
+                if (!best.page.empty()) tx.version.t = best.version.t;
+                best = std::move(tx);
+            }
+        }
+        tx = {};
+    };
+
+    Packet42 packet;
+    long index = 0;
+    for (; in.read(reinterpret_cast<char *>(packet.data()), packet.size()); ++index) {
+        const int a = H(packet[0]), b = H(packet[1]);
+        if (a < 0 || b < 0) continue;
+        const int magazine = a & 7, row = (a >> 3) | (b << 1);
+        auto &tx = open[magazine];
+        if (row == 0) {
+            const int control = H(packet[9]);
+            if (control >= 0 && (control & 1)) {
+                for (auto &previous : open) close(previous);
+            } else close(tx);
+            if (control < 0) continue;
+            const int nat = national_of(control);
+            const int units = H(packet[2]), tens = H(packet[3]);
+            if ((nat != 0 && nat != 7) || units < 0 || tens < 0 || units > 9 || tens > 9) continue;
+            const std::string id = pid_of(magazine ? magazine : 8, tens, units);
+            if (!pages.count(id)) continue;
+            int sub[4];
+            for (int k = 0; k < 4; ++k) sub[k] = H(packet[k + 4]);
+            if (*std::min_element(std::begin(sub), std::end(sub)) < 0) continue;
+            tx.page = id;
+            tx.version.s = sub_code(sub);
+            tx.version.nat = nat;
+            tx.version.t = index / 650.0;
+            tx.version.n = 1;
+            Row &header = tx.version.rows[0];
+            header.fill(0x20);
+            for (int k = 8; k < 40; ++k)
+                if (odd_parity(packet[k + 2])) header[k] = packet[k + 2] & 0x7F;
+        } else if (!tx.page.empty() && row <= 24) {
+            // An out-of-order row can be the start of a different page with a lost header.
+            if (row < tx.version.rows.rbegin()->first && !tx.version.rows.count(row)) {
+                close(tx);
+                continue;
+            }
+            if (tx.version.rows.count(row)) continue;
+            Row body;
+            int errors = 0;
+            for (int k = 0; k < 40; ++k) {
+                const u8 code = packet[k + 2];
+                const bool good = odd_parity(code) != 0;
+                errors += !good;
+                body[k] = good ? code & 0x7F : 0x20;
+            }
+            if (errors <= 4) {
+                tx.version.rows[row] = body;
+                tx.errors += errors;
+            }
+        }
+    }
+    for (auto &tx : open) close(tx);
+
+    for (auto &entry : received) {
+        Page &page = pages.at(entry.first);
+        for (auto &sub : entry.second) {
+            auto &langs = sub.second;
+            if (!langs.count(7)) continue;
+            auto &versions = page.versions;
+            auto sameSub = [&](const Version &v) { return v.s == sub.first || (v.s.empty() && sub.first == "0000"); };
+            auto hasBody = [](const Version &v) { return v.rows.upper_bound(0) != v.rows.end(); };
+            if (!langs.count(0)) {
+                if (std::any_of(versions.begin(), versions.end(), [&](const Version &v) { return sameSub(v) && hasBody(v); })) continue;
+                Version &arabic = langs.at(7).version;
+                if (arabic.rows.size() < 3) continue;
+                versions.erase(std::remove_if(versions.begin(), versions.end(), sameSub), versions.end());
+                versions.push_back(std::move(arabic));
+                continue;
+            }
+            if (langs.at(7).version.rows.size() < 3 || langs.at(0).version.rows.size() < 3) continue;
+            std::vector<Version> separate;
+            for (auto &language : langs) {
+                Version &raw = language.second.version;
+                for (const auto &cached : versions)
+                    if (sameSub(cached) && cached.nat == raw.nat && cached.rows.size() >= raw.rows.size())
+                        raw = cached;
+                separate.push_back(std::move(raw));
+            }
+            std::sort(separate.begin(), separate.end(), [](const Version &a, const Version &b) { return a.t < b.t; });
+            versions.erase(std::remove_if(versions.begin(), versions.end(), sameSub), versions.end());
+            for (size_t i = 0; i < separate.size(); ++i) {
+                separate[i].rot = static_cast<int>(i);
+                versions.push_back(std::move(separate[i]));
+            }
+        }
+    }
+}
+
+
+
 Json extract_extras(const std::vector<Packet42> &st, Progress &pr) {
     std::map<std::string, std::map<int, Counter<std::string>>> flof;
     std::map<std::string, std::map<std::string, Counter<std::string>>> x26;
@@ -204,7 +322,8 @@ Json extract_extras(const std::vector<Packet42> &st, Progress &pr) {
                 else if (grp == 1 || grp == 3) cs = "latin_e";
                 else if (grp == 2) cs = "latin_tr";
                 else if (grp == 6) cs = nb == 7 ? "greek" : "latin_tr";
-                else if (grp == 10) cs = "hebrew";
+                else if ((grp == 8 || grp == 10) && nb == 7) cs = "latin_ar";
+                else if (grp == 10 && nb == 5) cs = "hebrew";
                 g0.add(cs);
             }
         }
@@ -588,6 +707,7 @@ PagesBuild export_pages(const std::vector<Packet42> &st, const ExportOpts &o, Pr
     std::vector<std::shared_ptr<Seg>> loose;
     std::map<int, std::string> lasthdr;
     std::map<std::string, Counter<std::string>> follow;
+    const bool descending = wst_descending_rows(st, H);
     auto close = [&](int mag, const std::string &next_pid) {
         auto it = cur.find(mag);
         if (it == cur.end() || !it->second) return;
@@ -622,6 +742,14 @@ PagesBuild export_pages(const std::vector<Packet42> &st, const ExportOpts &o, Pr
         if (a < 0 || b < 0) continue;
         int mag = (a & 7) ? (a & 7) : 8, row = (a >> 3) | (b << 1);
         if (row == 0) {
+            const int control = H(p[9]);
+            if (descending && control >= 0 && (control & 1)) {
+                for (auto &entry : cur) {
+                    if (entry.first == mag) continue;
+                    close(entry.first, "");
+                    entry.second.reset();
+                }
+            }
             int u = H(p[2]), t = H(p[3]);
             if (u < 0 || t < 0 || t > 9 || u > 9) { cur[mag] = nullptr; continue; }
             std::string pid = pid_of(mag, t, u);
@@ -638,6 +766,23 @@ PagesBuild export_pages(const std::vector<Packet42> &st, const ExportOpts &o, Pr
             auto it = cur.find(mag);
             if (it == cur.end() || !it->second) continue;
             R40 r; memcpy(r.data(), p + 2, 40);
+            if (descending) {
+                auto &rows = *it->second->rows;
+                auto old = std::find_if(rows.begin(), rows.end(), [row](const auto &v) { return v.first == row; });
+                if (old != rows.end()) {
+                    auto errors = [](const R40 &v) {
+                        return std::count_if(v.begin(), v.end(), [](u8 c) { return !odd_parity(c); });
+                    };
+                    if (errors(r) <= errors(old->second)) old->second = r;
+                } else if (last[mag] > 0 && last[mag] < 8 && row >= 18 && rows.size() > 6) {
+                    // A new run from the bottom after the previous page reached the top.
+                    cur[mag].reset();
+                } else {
+                    rows.push_back({row, r});
+                    last[mag] = row;
+                }
+                continue;
+            }
             if (row <= last[mag]) {
                 // повтор уже принятого ряда (DVB шлёт группы рядов дважды: 1,2,3,1,2,3,4,5,6…) — страница продолжается;
                 // другой ряд с тем же номером — значит, начался чужой кусок
@@ -654,6 +799,12 @@ PagesBuild export_pages(const std::vector<Packet42> &st, const ExportOpts &o, Pr
             }
             it->second->rows->push_back({row, r}); last[mag] = row;
         }
+    }
+    if (descending) {
+        for (auto &page : tx)
+            for (auto &transmission : page.second)
+                std::sort(transmission.rows->begin(), transmission.rows->end(),
+                          [](const auto &a, const auto &b) { return a.first < b.first; });
     }
     // хвосты-сироты
     std::map<std::string, long> hdrs;

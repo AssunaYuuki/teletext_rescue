@@ -70,7 +70,7 @@ jobs:
           [ "$TR_ARCH" = "i686" ] && B=cpp/build-linux-i686
           N=${{ matrix.name }}
           mkdir -p pkg/$N
-          cp $B/trcli README.md LICENSE pkg/$N/
+          cp $B/trcli README.md LICENSE cpp/src/fonts/unifont-LICENSE.txt pkg/$N/
           if [ "$(uname -s)" = "Darwin" ]; then
             cp -R "$B/TeletextRescue.app" "pkg/$N/Teletext Rescue.app"
             mkdir -p "pkg/$N/Teletext Rescue.app/Contents/Resources"
@@ -131,7 +131,7 @@ jobs:
           mkdir -p "$STAGE"
           strip -o "$STAGE/Teletext Rescue.exe" cpp/build/TeletextRescue.exe
           strip -o "$STAGE/trcli.exe" cpp/build/trcli.exe
-          cp LICENSE README.txt "$STAGE/"
+          cp LICENSE README.txt cpp/src/fonts/unifont-LICENSE.txt "$STAGE/"
           # the BBC Micro window needs MOS 1.20 and BASIC II (roms/README.md)
           mkdir -p "$STAGE/roms" && cp roms/os12.rom roms/basic2.rom "$STAGE/roms/"
           N=TeletextRescue-windows-${{ matrix.arch }}
@@ -162,9 +162,16 @@ jobs:
           path: dist
           merge-multiple: true
       - run: find dist -type f
+      - name: Release title
+        id: version
+        run: |
+          V=$(sed -n 's/.*TR_VERSION "\(.*\)".*/\1/p' cpp/src/version.h)
+          test -n "$V"
+          echo "title=Teletext Rescue $V" >> "$GITHUB_OUTPUT"
       - uses: softprops/action-gh-release@v2
         with:
-          name: Teletext Rescue ${{ github.ref_name }}
+          name: ${{ steps.version.outputs.title }}
+          make_latest: true
           body_path: .github/release-notes.md
           files: |
             dist/*.tar.gz

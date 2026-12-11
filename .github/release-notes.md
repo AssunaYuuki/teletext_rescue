@@ -1,5 +1,12 @@
-**Windows 10/11:** `TeletextRescue-Setup-v1.7.3.exe` (64-bit) or `TeletextRescue-Setup-v1.7.3-x86.exe` (32-bit) — the program with windows and `trcli`; the same as zip: `TeletextRescue-windows-x64.zip`, `TeletextRescue-windows-x86.zip`.
+**Windows 10/11:** `TeletextRescue-Setup-v1.7.3-fix.exe` (64-bit) or `TeletextRescue-Setup-v1.7.3-fix-x86.exe` (32-bit) — the program with windows and `trcli`; the same as zip: `TeletextRescue-windows-x64.zip`, `TeletextRescue-windows-x86.zip`.
 **Linux** (x86_64, ARM64, x86) and **macOS** (Apple Silicon and Intel in one app): the program with windows (`TeletextRescue`, `Teletext Rescue.app`) and `trcli`. On macOS the first time: right click → Open, or `xattr -dr com.apple.quarantine "Teletext Rescue.app" trcli`.
+
+### What is new in 1.7.3 fix
+
+- Arabic teletext is displayed in Live and when opening recordings. Gulfax page 601 keeps separate Arabic and English versions.
+- WST pages are assembled in both ascending and descending row order. ANTENA 1 and TXT-TVR use the Eastern European character set.
+- SAA713x PAL recordings with 1440 samples and 38 lines per frame open with the correct layout.
+- The Windows Live list shows page numbers below the preview and scrolls with the mouse wheel.
 
 ### What is new in 1.7.3
 

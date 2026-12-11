@@ -418,7 +418,8 @@ void LiveDecoder::tplStart()
 
 void LiveDecoder::startProbe()
 {
-    const char* fmtName = g_.pal && g_.lineBytes == 1440 && g_.linesPerFrame == 32 ? "saa7131"
+    const char* fmtName = g_.pal && g_.lineBytes == 1440 && g_.linesPerFrame == 38 ? "saa7131-19"
+                        : g_.pal && g_.lineBytes == 1440 && g_.linesPerFrame == 32 ? "saa7131"
                         : !g_.pal && g_.lineBytes == 1440 && g_.linesPerFrame == 24 ? "cx23885"
                         : g_.pal && g_.lineBytes == 2048 && g_.linesPerFrame == 32 ? "bt8x8-pal"
                         // 1440 x 18 lines a field (CX23885 / CX231xx, AVerTV 307 SAA7134 with its WDM driver)
@@ -566,6 +567,7 @@ void LiveDecoder::reset(const VbiGeometry& g)
     for (auto& m : lineMode_) m = kLiveLineAuto;
     for (auto& m : lineForce_) m = 0;
     for (int& o : open_) o = -1;
+    rowOrder_ = {};
     hasHeader_ = false; service_.clear(); cc_.clear(); charset_.clear(); charsetAt_ = -1000;
     ni_ = -1; headerWords_.clear(); headerPages_.clear(); lastHeaderText_.clear();
     stores_.clear(); chanKey_.clear(); viewKey_.clear(); chanPackets_.clear(); chanVpsName_.clear(); chanStation_.clear(); chanCountry_.clear();
@@ -1470,6 +1472,7 @@ void LiveDecoder::packet(const uint8_t* p, bool identifyFromHeader)
         // page number and subcode exactly: a corrected digit on tape is often another page's
         for (int k = 0; k < 8; k++) h[k] = k < 6 ? ham::dec[p[2 + k]] : fix[p[2 + k]];
         bool serial = h[7] >= 0 && (h[7] & 1);
+        rowOrder_.header(m, serial);
         if (serial) for (int k = 0; k < 8; k++) closePage(k);
         else closePage(m);
         // the clock goes on with every header (also time filling ones), as on a TV: each character from its last clean reading
@@ -1528,6 +1531,16 @@ void LiveDecoder::packet(const uint8_t* p, bool identifyFromHeader)
             }
             pg.frame = frames_;
         };
+        rowOrder_.row(m, row);
+        if (rowOrder_.descending()) {
+            if (openRow_[m] > 0 && openRow_[m] < 8 && row >= 18 && pg.rows.size() > 6 && !pg.rows.count(row)) {
+                closePage(m);
+                return;
+            }
+            put(row, p);
+            openRow_[m] = row;
+            return;
+        }
         // a packet between rows a and a+2 of its magazine (within 6 packets) is row a+1: the repair of a damaged
         // address picks a wrong Hamming code word (12, 5, 14) - as mend_rows of the recording's page builder
         auto mend = [&](const uint8_t* q, int ra, size_t since) {
@@ -1701,7 +1714,16 @@ void LiveDecoder::closePage(int m)
     if (!rows && !subs.empty()) return;
     int mm = 0, nn = t.sub ? -1 : pageCounter(t.rows, mm);
     int key = 0;
-    if (t.sub) key = t.sub;   // its own subcode
+    // Arabic and Latin can use the same page number and subcode in alternating transmissions.
+    constexpr int arabicKey = 0x40000;
+    bool arabicVariant = t.national == 7 && charset_ == "latin_ar";
+    if (t.national == 7 && t.rows.count(0)) {
+        const auto &header = t.rows.at(0);
+        const auto hint = wst_service_charset(std::string(header.begin() + 8, header.end()));
+        if (!hint.empty()) arabicVariant = hint == "latin_ar";
+    }
+    if (arabicVariant) key = arabicKey + t.sub;
+    else if (t.sub) key = t.sub;   // its own subcode
     else if (nn > 0) {
         key = 0x10000 + nn;
         t.counter = nn; t.of = mm;
@@ -1713,7 +1735,7 @@ void LiveDecoder::closePage(int m)
         double best = -1;
         int bestKey = -1, whole = 0, cands = 0;
         for (auto& kv : subs) {
-            if (kv.first < 0 || kv.second.sub) continue;   // own subcodes apart
+            if (kv.first < 0 || kv.second.sub || kv.first >= arabicKey) continue;
             if (counted != ((kv.first & 0x10000) != 0)) continue;   // counted pages among themselves
             cands++;
             int both = 0;
@@ -1736,8 +1758,8 @@ void LiveDecoder::closePage(int m)
     // a page a station rotates under 0000 with only a few rows changing (ТЕЛЕИНФ 100): the transmission shares most
     // rows with the subpage chosen, but a row of text is another text - it goes to the subpage where nothing
     // differs, or is a new one; character votes would mix the pages ("НАСТАБИДЬНОС БАПНАИЛ")
-    auto isAuto = [](int k, const LivePage& p) { return k >= 0 && !p.sub && !(k & 0x10000); };
-    if (!t.sub && nn <= 0) {
+    auto isAuto = [=](int k, const LivePage& p) { return k >= 0 && k < arabicKey && !p.sub && !(k & 0x10000); };
+    if (!t.sub && nn <= 0 && !arabicVariant) {
         auto cur = subs.find(key);
         if (cur != subs.end() && otherRows(t, cur->second)) {
             int alt = -1;
@@ -2434,7 +2456,7 @@ void LiveDecoder::cc(int a, int b)
     if (cc_.size() > 4000) cc_.erase(0, cc_.size() - 3000);
 }
 
-void LiveDecoder::snapshot(LiveSnapshot& s, int page)
+void LiveDecoder::snapshot(LiveSnapshot& s, int page, bool listAllPages)
 {
     std::lock_guard<std::mutex> lk(mu_);
     s.geom = g_;
@@ -2481,15 +2503,40 @@ void LiveDecoder::snapshot(LiveSnapshot& s, int page)
         std::sort(s.channels.begin(), s.channels.end(), [](const LiveChannel& a, const LiveChannel& b) { return a.name < b.name; });
     }
     s.list.clear();
-    for (auto& kv : pages_) {
-        int n = (int)kv.second.size();
-        if (n > 1 && kv.second.count(kLiveReceiving)) n--;
-        s.list.push_back({kv.first, n});
-    }
     s.pages.clear();
-    if (page && pages_.count(page)) s.pages[page] = pages_[page];
+    std::map<int, int> receivedPages;
+    auto listPages = [&](const auto &pages) {
+        for (const auto &entry : pages) {
+            int n = (int)entry.second.size();
+            if (n > 1 && entry.second.count(kLiveReceiving)) n--;
+            receivedPages[entry.first] = std::max(receivedPages[entry.first], n);
+        }
+    };
+    auto hasBody = [](const auto &subpages) {
+        return std::any_of(subpages.begin(), subpages.end(), [](const auto &entry) {
+            return entry.second.rows.upper_bound(0) != entry.second.rows.end();
+        });
+    };
+    listPages(pages_);
+    const Store *archived = nullptr;
+    auto current = pages_.find(page);
+    if (listAllPages) {
+        // The window shows page numbers without a channel selector. Use another store only
+        // when the current channel does not have the requested page's text.
+        for (const auto &store : stores_) {
+            listPages(store.second.pages);
+            if (!page || (current != pages_.end() && hasBody(current->second))) continue;
+            auto found = store.second.pages.find(page);
+            if (found != store.second.pages.end() && hasBody(found->second) &&
+                (!archived || store.second.lastFrame > archived->lastFrame))
+                archived = &store.second;
+        }
+    }
+    s.list.assign(receivedPages.begin(), receivedPages.end());
+    if (archived) s.pages[page] = archived->pages.at(page);
+    else if (current != pages_.end()) s.pages[page] = current->second;
     s.header = header_; s.hasHeader = hasHeader_;
-    memcpy(s.clock, clock_, sizeof clock_); s.hasClock = hasClock_;
+    memcpy(s.clock, clock_, sizeof clock_); s.hasClock = hasClock_ && !archived;
     // VPS / WSS (voted in voteCodes), shown while they come
     // one name first (the register's when the station text is that name, else the station's own: "NOVY.TV. (CNI 7C5) · ...")
     s.vps.clear();
@@ -2501,7 +2548,10 @@ void LiveDecoder::snapshot(LiveSnapshot& s, int page)
     s.wss = vps_.wssHave && frames_ - wssFrame_ < 125 ? wssText(vps_.wssBits) : "";
     s.bent = onyxReading_ ? "ONYX teletext recovered from repeated transmissions" : bentText_;
     s.service = service_;
-    s.charset = charset_;
+    s.charset = archived ? archived->charset : charset_;
+    const std::string hint = archived ? wst_service_charset(archived->service + " " + archived->lastHeaderText)
+                                      : wst_service_charset(service_ + " " + lastHeaderText_);
+    if (!hint.empty()) s.charset = hint;
     s.ni = ni_;
     s.t42Packets = t42Packets_;
     s.channel.clear();

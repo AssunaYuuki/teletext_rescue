@@ -1,4 +1,5 @@
 #include "pagebuild.h"
+#include "../../wst_row_order.h"
 #include <deque>
 #include <functional>
 #include <numeric>
@@ -454,6 +455,7 @@ PagesBuild export_pages(const std::vector<Packet42> &st, const ExportOpts &o, Pr
     std::vector<std::shared_ptr<Seg>> loose;
     std::map<int, std::string> lasthdr;
     std::map<std::string, Counter<std::string>> follow;
+    const bool descending = wst_descending_rows(st, H);
     auto close = [&](int mag, const std::string &next_pid) {
         auto it = cur.find(mag);
         if (it == cur.end() || !it->second) return;
@@ -488,6 +490,14 @@ PagesBuild export_pages(const std::vector<Packet42> &st, const ExportOpts &o, Pr
         if (a < 0 || b < 0) continue;
         int mag = (a & 7) ? (a & 7) : 8, row = (a >> 3) | (b << 1);
         if (row == 0) {
+            const int control = H(p[9]);
+            if (descending && control >= 0 && (control & 1)) {
+                for (auto &entry : cur) {
+                    if (entry.first == mag) continue;
+                    close(entry.first, "");
+                    entry.second.reset();
+                }
+            }
             int u = H(p[2]), t = H(p[3]);
             if (u < 0 || t < 0 || t > 9 || u > 9) { cur[mag] = nullptr; continue; }
             std::string pid = pid_of(mag, t, u);
@@ -504,6 +514,23 @@ PagesBuild export_pages(const std::vector<Packet42> &st, const ExportOpts &o, Pr
             auto it = cur.find(mag);
             if (it == cur.end() || !it->second) continue;
             R40 r; memcpy(r.data(), p + 2, 40);
+            if (descending) {
+                auto &rows = *it->second->rows;
+                auto old = std::find_if(rows.begin(), rows.end(), [row](const auto &v) { return v.first == row; });
+                if (old != rows.end()) {
+                    auto errors = [](const R40 &v) {
+                        return std::count_if(v.begin(), v.end(), [](u8 c) { return !odd_parity(c); });
+                    };
+                    if (errors(r) <= errors(old->second)) old->second = r;
+                } else if (last[mag] > 0 && last[mag] < 8 && row >= 18 && rows.size() > 6) {
+                    // A new run from the bottom after the previous page reached the top.
+                    cur[mag].reset();
+                } else {
+                    rows.push_back({row, r});
+                    last[mag] = row;
+                }
+                continue;
+            }
             if (row <= last[mag]) {
                 // повтор уже принятого ряда (DVB шлёт группы рядов дважды: 1,2,3,1,2,3,4,5,6…) — страница продолжается;
                 // другой ряд с тем же номером — значит, начался чужой кусок
@@ -532,6 +559,12 @@ PagesBuild export_pages(const std::vector<Packet42> &st, const ExportOpts &o, Pr
             }
             it->second->rows->push_back({row, r}); last[mag] = row; strike[mag] = 0;
         }
+    }
+    if (descending) {
+        for (auto &page : tx)
+            for (auto &transmission : page.second)
+                std::sort(transmission.rows->begin(), transmission.rows->end(),
+                          [](const auto &a, const auto &b) { return a.first < b.first; });
     }
     // хвосты-сироты
     std::map<std::string, long> hdrs;
@@ -1509,7 +1542,7 @@ void build_project(const std::string &t42_in, const std::string &out, const std:
     pj["break_rates"] = rate;
     pj["charset"] = charset;
     if (lpf != 32) pj["lpf"] = lpf;
-    pj["pages_build"] = 2;   // 2: a field-aware build that holds less than half the rows is not used (vbi_auto builds older ones again)
+    pj["pages_build"] = 3;   // 3: support broadcasts that send page rows in descending order
     save_json(path_join(out, "project.json"), pj, 1);
     pr.step("done");
 }

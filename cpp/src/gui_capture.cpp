@@ -162,7 +162,7 @@ struct CaptureWin : Window {
     std::string lastStatus;
     RECT rVideo{}, rLines{}, rPage{}, rList{}, rText{};
     std::vector<std::pair<RECT, int>> listHits;
-    std::vector<std::pair<RECT, std::string>> chanHits;   // channel chips above the page list -> channel key (on the air = "")
+    int pageListRow = 0, pageListLastRow = 0;
 
     // ------------------------------------------------------------ the card
     void fill_devices()
@@ -1038,7 +1038,7 @@ struct CaptureWin : Window {
             if (kv.first != kLiveReceiving && (!best || kv.second.frame > best->frame)) best = &kv.second, shownKey = kv.first;
         auto rc = subs.find(kLiveReceiving);
         if (!best) { if (rc != subs.end()) shownKey = kLiveReceiving; return rc != subs.end() ? &rc->second : nullptr; }
-        if (rc == subs.end() || !rc->second.rows.count(0)) return best;
+        if (rc == subs.end() || rc->second.national != best->national || !rc->second.rows.count(0)) return best;
         shownTmp = *best;
         shownTmp.rows[0] = rc->second.rows.at(0);
         shownTmp.frame = rc->second.frame;
@@ -1081,7 +1081,7 @@ struct CaptureWin : Window {
     }
     void refresh()
     {
-        dec.snapshot(snap, page);
+        dec.snapshot(snap, page, true);
         InvalidateRect(hwnd, nullptr, FALSE);
     }
 
@@ -1189,39 +1189,25 @@ struct CaptureWin : Window {
         text_out(dc, rPage.left, rPage.bottom + S(hwnd, 6), pinfo, MUTED, f);
         // list of pages
         listHits.clear();
-        text_out(dc, rList.left, rList.top, fmt("Pages received: %zu", snap.list.size()) + (snap.service.empty() ? "" : "   \xC2\xB7   " + snap.service), FG, fb);
-        int x = rList.left, y = rList.top + S(hwnd, 22), cw = S(hwnd, 44), chh = S(hwnd, 18);
-        // a tape that switches channels: every channel has its own pages; a chip shows them (the dot = on the air now)
-        chanHits.clear();
-        if (snap.channels.size() > 1) {
-            HGDIOBJ old = SelectObject(dc, fm);
-            int cx = rList.left;
-            for (auto &c : snap.channels) {
-                std::string t = (c.onAir ? "\xE2\x97\x8F " : "") + c.name + fmt(" %d", c.pages);
-                std::wstring wt = widen(t);
-                SIZE sz{};
-                GetTextExtentPoint32W(dc, wt.c_str(), (int)wt.size(), &sz);
-                int w = sz.cx + S(hwnd, 10);
-                if (cx + w > rList.right && cx > rList.left) { cx = rList.left; y += chh; }
-                RECT r{cx, y, cx + w - S(hwnd, 4), y + chh - 2};
-                bool shown = c.key == snap.viewing;
-                if (shown) fill(dc, r, SEL);
-                text_out(dc, cx + S(hwnd, 3), y + 1, t, shown ? ACCENT2 : c.onAir ? FG : MUTED, fm);
-                chanHits.push_back({r, c.onAir ? std::string() : c.key});
-                cx += w;
-            }
-            SelectObject(dc, old);
-            y += chh + S(hwnd, 6);
-        }
-        for (auto &kv : snap.list) {
-            if (x + cw > rList.right) { x = rList.left; y += chh; }
-            if (y + chh > rList.bottom) break;
+        text_out(dc, rList.left, rList.top, fmt("Pages received: %zu", snap.list.size()), FG, fb);
+        const int listTop = rList.top + S(hwnd, 22), cw = S(hwnd, 44), chh = S(hwnd, 18);
+        const int columns = std::max(1, (int)(rList.right - rList.left) / cw);
+        const int visibleRows = std::max(0, (int)(rList.bottom - listTop) / chh);
+        const int count = (int)snap.list.size();
+        pageListLastRow = std::max(0, (count + columns - 1) / columns - visibleRows);
+        pageListRow = std::clamp(pageListRow, 0, pageListLastRow);
+        const int first = pageListRow * columns;
+        const int end = std::min(count, first + visibleRows * columns);
+        for (int i = first; i < end; ++i) {
+            const auto &entry = snap.list[i];
+            const int x = rList.left + ((i - first) % columns) * cw;
+            const int y = listTop + ((i - first) / columns) * chh;
             RECT r{x, y, x + cw - S(hwnd, 4), y + chh - 2};
-            bool cur = kv.first == page;
-            if (cur) fill(dc, r, SEL);
-            text_out(dc, x + S(hwnd, 3), y + 1, (kv.first > kLiveUnnumbered ? fmt("#%d", kv.first - kLiveUnnumbered) : fmt("%03X", kv.first)) + (kv.second > 1 ? "+" : ""), cur ? ACCENT2 : FG, fm);
-            listHits.push_back({r, kv.first});
-            x += cw;
+            const bool selected = entry.first == page;
+            if (selected) fill(dc, r, SEL);
+            const std::string number = entry.first > kLiveUnnumbered ? fmt("#%d", entry.first - kLiveUnnumbered) : fmt("%03X", entry.first);
+            text_out(dc, x + S(hwnd, 3), y + 1, number + (entry.second > 1 ? "+" : ""), selected ? ACCENT2 : FG, fm);
+            listHits.push_back({r, entry.first});
         }
         // captions
         if (!snap.captions.empty()) {
@@ -1399,11 +1385,19 @@ struct CaptureWin : Window {
             for (auto &h : lineHits) if (PtInRect(&h.first, pt)) { line_menu(h.second, pt); break; }
             return 0;
         }
-        case WM_MOUSEWHEEL: step_page(GET_WHEEL_DELTA_WPARAM(w) > 0 ? -1 : 1); return 0;
+        case WM_MOUSEWHEEL: {
+            POINT pt{GET_X_LPARAM(l), GET_Y_LPARAM(l)};
+            ScreenToClient(hwnd, &pt);
+            const int direction = GET_WHEEL_DELTA_WPARAM(w) > 0 ? -1 : 1;
+            if (PtInRect(&rList, pt)) {
+                pageListRow = std::clamp(pageListRow + direction, 0, pageListLastRow);
+                InvalidateRect(hwnd, &rList, FALSE);
+            } else step_page(direction);
+            return 0;
+        }
         case WM_LBUTTONDOWN: {
             POINT pt{GET_X_LPARAM(l), GET_Y_LPARAM(l)};
             for (auto &h : listHits) if (PtInRect(&h.first, pt)) { set_page(h.second); break; }
-            for (auto &h : chanHits) if (PtInRect(&h.first, pt)) { dec.viewChannel(h.second); refresh(); break; }
             // a VBI line: automatic -> read as teletext -> off -> automatic
             for (auto &h : lineHits)
                 if (PtInRect(&h.first, pt)) {

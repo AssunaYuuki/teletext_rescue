@@ -2,8 +2,9 @@
 ; Сначала: ninja в cppuild, затем strip TeletextRescue.exe и trcli.exe в dist\Teletext Rescue <версия>\n; Потом:   ISCC.exe setup.iss  -> dist\TeletextRescue-Setup-<версия>.exe
 
 #define AppName "Teletext Rescue"
-#define AppVersion "1.7.3"
-; ISCC /DArch=x86 setup.iss: the 32-bit build (dist\Teletext Rescue 1.7.3 x86)
+#define AppVersion "1.7.3 fix"
+#define AppVersionTag "1.7.3-fix"
+; ISCC /DArch=x86 setup.iss: the 32-bit build (dist\Teletext Rescue 1.7.3 fix x86)
 #ifndef Arch
 #define Arch "x64"
 #endif
@@ -28,9 +29,9 @@ DisableProgramGroupPage=yes
 LicenseFile=LICENSE
 OutputDir=dist
 #if Arch == "x86"
-OutputBaseFilename=TeletextRescue-Setup-v{#AppVersion}-x86
+OutputBaseFilename=TeletextRescue-Setup-v{#AppVersionTag}-x86
 #else
-OutputBaseFilename=TeletextRescue-Setup-v{#AppVersion}
+OutputBaseFilename=TeletextRescue-Setup-v{#AppVersionTag}
 #endif
 SetupIconFile=icon.ico
 UninstallDisplayIcon={app}\{#AppExe}

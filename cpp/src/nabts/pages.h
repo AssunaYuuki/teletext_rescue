@@ -12,6 +12,7 @@ struct Version {
     bool full = false;         // полная страница (собрана из всех версий)
     bool byOrder = false;      // its subcode came once or twice and was taken by its place in the carousel (not saved)
     std::set<int> notSent;     // rows other subpages have and this one is not sent with (not saved)
+    int nat = -1;              // C12-C14 of this version, when the same page carries several languages
     int rot = -1;              // page of a rotation under one subcode the builder told apart (Clean keeps them apart), -1 none
 };
 

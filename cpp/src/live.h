@@ -4,6 +4,7 @@
 // frames written to a .vbi recording that the full decoder opens afterwards.
 #include "vbifile.h"
 #include "nabts/teletext.h"
+#include "wst_row_order.h"
 #include "biznestext.h"
 #include "ttdata.h"
 #include "teledata.h"
@@ -213,7 +214,7 @@ bool gpuActive();                            // the card took the work (a kernel
     // VBI repair (VHSTTX controls) on every frame before it is decoded; the recording keeps the frames as they came
     void setRepair(const VbiRepair& r);
     // copy for the window; page = which page to copy in full (0 = none)
-    void snapshot(LiveSnapshot& s, int page);
+    void snapshot(LiveSnapshot& s, int page, bool listAllPages = false);
     // for tests: teletext packets (.t42, 42 bytes each) through the page store and file decoders, as lines give them
     void testPackets(const uint8_t* t42, size_t bytes)
     {
@@ -410,6 +411,7 @@ private:
     std::string charset_;
     int64_t charsetAt_ = -1000;
     int national_ = 0;
+    WstRowOrder rowOrder_;
     std::string cc_;
     int ccLast_[2] = {-1, -1};
     std::vector<std::pair<int64_t, size_t>> rate_;   // frame, packets so far (for packets per second)

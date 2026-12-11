@@ -365,7 +365,12 @@ Json vbi_auto(const std::string &src_in, bool again, Progress &pr) {
 
     if (!R.ntsc() && by.count("WST PAL teletext")) {
         std::string out = path_join(rep_dir, "teletext");
-        if (!exists(path_join(out, "pages.json")) || again) {
+        bool reslice = again;
+        if (fmtname == "saa7131-19" && exists(path_join(out, "pages.json"))) {
+            const Json old = load_json(path_join(out, "project.json"), Json::object());
+            reslice |= old.get_str("source_format") != fmtname;
+        }
+        if (!exists(path_join(out, "pages.json")) || reslice) {
             // декодеры WST работают в сетке bt8x8 (32 × 2048, 35,47 МГц): другие чипы сначала пересчитываются в неё
             std::string vbi = src, tmp;
             // a line the probe took for teletext on a fraction of the others' signal is something else (Партнер-
@@ -446,7 +451,7 @@ Json vbi_auto(const std::string &src_in, bool again, Progress &pr) {
             }
             if (exists(vbi)) {
                 // прежний результат не должен подменять новый, если декодер в этот раз не справится
-                if (again) { std::error_code ec; fs::remove(P(path_join(out, "pages.json")), ec); fs::remove(P(path_join(out, "project.json")), ec); }
+                if (reslice) { std::error_code ec; fs::remove(P(path_join(out, "pages.json")), ec); fs::remove(P(path_join(out, "project.json")), ec); }
                 pr.step("Decoding WST teletext into pages");
                 sub_try([&] { decode_vbi_project(vbi, out, 2 * per, true, true, pr, &wrows); }, "teletext decoder");
                 if (!exists(path_join(out, "pages.json")) && per == 16) {   // the tape decoder reads the 32-line layout only
@@ -465,13 +470,13 @@ Json vbi_auto(const std::string &src_in, bool again, Progress &pr) {
             // kept in the project - quick, the recording is not read again; the project's own keys stay
             std::string pjp = path_join(out, "project.json"), st = path_join(out, "stream.t42"), ln = path_join(out, "line_pkt.npy");
             Json old = load_json(pjp, Json::object());
-            if (old.get_bool("field_skipping") && old.get_num("pages_build", 0) < 2 && exists(st) && exists(ln))
+            if (old.get_num("pages_build", 0) < 3 && exists(st) && exists(ln))
                 sub_try([&] {
                     pr.step("Building the teletext pages again (rows filled in from other transmissions are checked)");
                     build_project(st, out, ln, (int)old.get_num("lpf", 32), "", pr);
                     Json now = load_json(pjp, Json::object());
                     for (auto &kv : old.o) if (!now.has(kv.first) || kv.first == "source" || kv.first == "charset") now[kv.first] = kv.second;
-                    now["pages_build"] = 2;
+                    now["pages_build"] = 3;
                     save_json(pjp, now, 1);
                 }, "teletext pages");
         }

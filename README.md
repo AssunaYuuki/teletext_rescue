@@ -33,7 +33,7 @@ processor.
 
 ## Installing and running
 
-**Windows 10/11:** run `TeletextRescue-Setup-v1.7.3.exe` (64-bit) or `TeletextRescue-Setup-v1.7.3-x86.exe`
+**Windows 10/11:** run `TeletextRescue-Setup-v1.7.3-fix.exe` (64-bit) or `TeletextRescue-Setup-v1.7.3-fix-x86.exe`
 (32-bit), or unpack the zip of the same name. Nothing else is needed.
 
 **File → Open .vbi recording…** — the recording is examined and decoded; the results are saved in one
@@ -63,6 +63,13 @@ trcli --capture tape.vbi --device /dev/vbi0 --seconds 60
 ```
 
 The device must support V4L2 raw 8-bit GREY VBI capture with `read()` and provide two equally sized, synchronized fields. Saving a raw recording requires a layout that the file decoder can reopen. The 1440-sample SAA713x layout with 17 lines per field is supported. Check the active layout with `v4l2-ctl -d /dev/vbi0 --get-fmt-vbi`.
+
+## What is new in 1.7.3 fix
+
+- Arabic teletext is displayed in Live and when opening recordings. Gulfax page 601 keeps separate Arabic and English versions.
+- WST pages are assembled in both ascending and descending row order. ANTENA 1 and TXT-TVR use the Eastern European character set.
+- SAA713x PAL recordings with 1440 samples and 38 lines per frame open with the correct layout.
+- The Windows Live list shows page numbers below the preview and scrolls with the mouse wheel.
 
 ## What is new in 1.7.3
 

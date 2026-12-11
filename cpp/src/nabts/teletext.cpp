@@ -82,6 +82,8 @@ const std::vector<std::pair<std::string, std::string>> CHARSET_NAMES = {
     {"cyr3", "Cyrillic \xE2\x80\x94 Ukrainian"},
     {"greek", "Greek"},
     {"hebrew", "Hebrew"},
+    {"arabic", "Arabic"},
+    {"latin_ar", "Latin / Arabic (by page)"},
 };
 const char32_t *g2_latin() { return G2_LATIN; }
 const char32_t *nabts_supp() { return NABTS_SUPP; }
@@ -108,6 +110,28 @@ const char32_t NAT_LV[13] = {0x23, 0x24, 0x160, 0x117, 0x119, 0x17D, 0x10D, 0x16
 const char32_t *const GROUP_E[8] = {NAT_PL, NAT_DE, NAT_SV, NAT_IT, NAT_FR, NAT_SR, NAT_CS, NAT_RO};
 const char32_t *const GROUP_TR[8] = {NAT_EN, NAT_DE, NAT_SV, NAT_IT, NAT_FR, NAT_ES, NAT_TR, NAT_EN};
 const char32_t *const GROUP_BAL[8] = {NAT_EN, NAT_DE, NAT_ET, NAT_LV, NAT_FR, NAT_ES, NAT_CS, NAT_EN};
+// G0 Arabic (EN 300 706 15.6.10), 0x20-0x7F. The letters are the positional forms (isolated, initial, medial, final)
+// a receiver draws, and the page holds them in screen order, left to right: MBC's header "EScDxoJ 'S 'H ¼G" read as
+// English is «تيلتكست ام بي سي» read from the right. 0x26 is the tail a wide letter (seen, sheen) ends with after its
+// initial form («جلفاكس» on Gulfax: initial seen + 0x26): U+FE73 ARABIC TAIL FRAGMENT.
+const char32_t G0_ARABIC[96] = {
+    0x0020, 0x0021, 0x0022, 0x00A3, 0x0024, 0x0025, 0xFE73, 0xFEF1, 0x0029, 0x0028, 0x002A, 0x002B, 0x002C, 0x002D, 0x002E, 0x002F,
+    0x0030, 0x0031, 0x0032, 0x0033, 0x0034, 0x0035, 0x0036, 0x0037, 0x0038, 0x0039, 0x003A, 0x061B, 0x003E, 0x003D, 0x003C, 0x061F,
+    0xFE94, 0xFE80, 0xFE92, 0xFE8F, 0xFE98, 0xFE95, 0xFE8E, 0xFE8D, 0xFE91, 0xFE93, 0xFE97, 0xFE9B, 0xFE9F, 0xFEA3, 0xFEA7, 0xFEA9,
+    0xFEAB, 0xFEAD, 0xFEAF, 0xFEB3, 0xFEB7, 0xFEBB, 0xFEBF, 0xFEC3, 0xFEC7, 0xFECB, 0xFECF, 0xFE9C, 0xFEA0, 0xFEA4, 0xFEA8, 0x0023,
+    0x0640, 0xFED3, 0xFED7, 0xFEDB, 0xFEDF, 0xFEE3, 0xFEE7, 0xFEEB, 0xFEED, 0xFEF0, 0xFEF3, 0xFE99, 0xFE9D, 0xFEA1, 0xFEA5, 0xFEF4,
+    0xFEEF, 0xFECC, 0xFED0, 0xFED4, 0xFED1, 0xFED8, 0xFED5, 0xFED9, 0xFEE0, 0xFEDD, 0xFEE4, 0xFEE1, 0xFEE8, 0xFEE5, 0xFEFB, 0x25A0};
+}
+
+bool is_arabic(char32_t c) { return (c >= 0x600 && c <= 0x6FF) || (c >= 0xFB50 && c <= 0xFDFF) || (c >= 0xFE70 && c <= 0xFEFF); }
+
+std::string wst_service_charset(const std::string &label) {
+    const std::string name = lower(label);
+    if (name.find("gulfax") != std::string::npos || name.find("escdxoj") != std::string::npos)
+        return "latin_ar";
+    if (name.find("txt-tvr") != std::string::npos || name.find("antena 1") != std::string::npos)
+        return "latin_e";
+    return {};
 }
 
 const Charset &charset_table(const std::string &cs, int national) {
@@ -120,7 +144,9 @@ const Charset &charset_table(const std::string &cs, int national) {
     const char32_t *cyr = cs == "cyr1" ? CYR1 : cs == "cyr2" ? CYR2 : cs == "cyr3" ? CYR3 : nullptr;
     const char32_t *const *grp = cs == "latin_e" ? GROUP_E : cs == "latin_tr" ? GROUP_TR : cs == "latin_bal" ? GROUP_BAL : nullptr;
     if (cyr) for (int i = 0; i < 96; i++) t[i] = cyr[i];
-    else if (grp) {
+    else if (cs == "arabic" || (cs == "latin_ar" && national == 7)) {
+        std::copy(std::begin(G0_ARABIC), std::end(G0_ARABIC), t.begin());
+    } else if (grp) {
         for (int i = 0; i < 95; i++) t[i] = 0x20 + i;
         t[95] = 0x25A0;
         const char32_t *sub = grp[national & 7];

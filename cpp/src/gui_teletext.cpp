@@ -384,7 +384,7 @@ struct TeletextWin : Window {
     Image current_image()
     {
         const Version &s = snap(); Page &pg = page();
-        const Charset &t = P.table(&pg);
+        const Charset &t = P.table(&pg, &s);
         Over x = P.fitted(s.rows, P.overlay(pg, &s), t);
         RenderOpts o; o.reveal = checked(c_reveal); o.flash_on = flash_on; o.tv = checked(c_tv); o.codes = checked(c_codes); o.cursor_r = cursor_r; o.cursor_c = cursor_c;
         return render_teletext(s.rows, t, P.table2(&pg), &x, o, &last_flash, &last_box);
@@ -511,7 +511,7 @@ struct TeletextWin : Window {
     void on_char(wchar_t ch)
     {
         if (cur.empty() || ch < 0x20 || ch == 0x7F) return;
-        const Charset &t1 = P.table(&page());
+        const Charset &t1 = P.table(&page(), &snap());
         // ESC (0x1B) in a row switches between the page's set and the second set: the set in use at the cursor
         auto in_second = [&](int c) {
             bool sec = false;

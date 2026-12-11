@@ -1243,15 +1243,23 @@ int ttWriteTextPages(const std::string &project, const std::string &dir)
     for (auto &kv : pages) {
         if (kv.second.deleted) continue;
         std::vector<Version> vs = P.full_versions(kv.second);
-        const Charset &t = P.table(&kv.second);
-        int nat = kv.second.ex.nat >= 0 ? kv.second.ex.nat : P.national;
+        const Charset &pageT = P.table(&kv.second);
+        const int pageNat = kv.second.ex.nat >= 0 ? kv.second.ex.nat : P.national;
         for (size_t k = 0; k < vs.size(); k++) {
             std::string name = vs.size() > 1 ? fmt("%s_%d", kv.first.c_str(), (int)k + 1) : kv.first;
-            std::string txt = fmt("--- page %s  (%s, national option %s%s)\n", name.c_str(), csName(P.charset).c_str(), natName[nat & 7],
-                                  P.charset.rfind("latin", 0) == 0 && nat == 7 ? ": Arabic set, not supported - shown as English" : "");
+            // a version with its own national option (Gulfax 1996 601: Arabic 7 and English 0 under one subcode)
+            const int nat = vs[k].nat >= 0 ? vs[k].nat : pageNat;
+            const Charset &t = vs[k].nat >= 0 ? P.table(&kv.second, &vs[k]) : pageT;
+            const bool arabic = is_arabic(t[0x41 - 0x20]);
+            std::string txt = fmt("--- page %s  (%s, national option %s%s)\n", name.c_str(), arabic ? "Arabic" : csName(P.charset).c_str(),
+                                  natName[nat & 7], arabic ? ": the rows are in screen order, read the Arabic from the right" : "");
             for (auto &rb : vs[k].rows) {
                 if (rb.first > 24) continue;
                 std::string line = rstrip(P.row_text(rb.second, nullptr, rb.first, t));
+                // the page holds the Arabic in screen order: LRO ... PDF keeps a text viewer from turning it round again
+                bool ar = false;
+                for (char32_t c : to_u32(line)) if (is_arabic(c)) { ar = true; break; }
+                if (ar) line = "\xE2\x80\xAD" + line + "\xE2\x80\xAC";
                 txt += fmt("%2d ", rb.first) + line + "\n";
             }
             write_text(path_join(dir, folderName(name) + ".txt"), txt);

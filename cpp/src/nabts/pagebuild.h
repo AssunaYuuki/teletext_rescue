@@ -19,6 +19,7 @@ LineMap load_npy_i32(const std::string &path);
 
 int t34_to_t42(const std::string &src, const std::string &dst, Progress &pr);
 Json extract_extras(const std::vector<Packet42> &st, Progress &pr);
+void recover_arabic_pages(const std::string &stream, Pages &pages);
 // канал и время передачи: пакет 8/30 (имя в строке состояния, код сети, дата и время UTC) и постоянная часть заголовка
 Json service_info(const std::vector<Packet42> &st);
 // clean: a stream without transmission errors (DVB, a cleaned .t42): rows the same on two pages are kept on both

@@ -7,7 +7,7 @@ namespace legacy {
 
 static const std::pair<const char*, VbiFormat> kLegacyFormats[] = {
         {"bt8x8-pal", VbiFormat::BttvPal}, {"bt8x8-ntsc", VbiFormat::Bt8x8}, {"cx88-pal", VbiFormat::Cx88Pal},
-        {"cx88-ntsc", VbiFormat::Cx88}, {"saa7131", VbiFormat::Saa713xPal}, {"d27-pal", VbiFormat::IvtvPal},
+        {"cx88-ntsc", VbiFormat::Cx88}, {"saa7131", VbiFormat::Saa713xPal}, {"saa7131-19", VbiFormat::Saa713xPal19}, {"d27-pal", VbiFormat::IvtvPal},
         {"cx23885", VbiFormat::Cx23885}, {"em28xx-pal", VbiFormat::Em28xxPal}, {"em28xx-ntsc", VbiFormat::Em28xx},
         {"4fsc16", VbiFormat::Tbc}, {"4fsc16-pal-vbi", VbiFormat::TbcPal}, {"tbc-pal", VbiFormat::TbcFullPal},
         {"tbc-ntsc", VbiFormat::TbcFull}};

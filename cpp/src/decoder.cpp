@@ -1012,11 +1012,9 @@ bool decodeFile(const std::string& path, const DecodeOptions& opt, DecodeResult&
             lines += tvi3TestLine(pr.data(), pn, (size_t)cg.frameBytes(), (size_t)l * cg.lineBytes, cg.fmt, cg.validSamples, cg.lineSamples * (float)cg.lineRate) * 10 >= pn * 3;
         return lines;
     };
-    // our own recordings name their layout in <recording>.info ("format cx23885-pal, ...")
-    if (format == VbiFormat::Unknown && notes.rfind("format ", 0) == 0) {
-        std::string k = notes.substr(7, notes.find_first_of(", \r\n", 7) - 7);
-        VbiFormat nf = formatFromKey(k);
-        if (nf != VbiFormat::Unknown) { format = nf; formatLog += "layout named by the recording (.info): " + k + "\n"; }
+    if (format == VbiFormat::Unknown) {
+        format = formatFromRecordingInfo(notes);
+        if (format != VbiFormat::Unknown) formatLog += std::string("layout named by the recording (.info): ") + formatKey(format) + "\n";
     }
     const bool autoFormat = format == VbiFormat::Unknown;   // neither set by hand nor named by the recording
     if (format == VbiFormat::Unknown) {

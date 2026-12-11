@@ -23,6 +23,7 @@ Json version_to_json(const Version &v) {
     if (!v.s.empty()) j["s"] = v.s;
     if (v.full) j["full"] = true;
     if (v.rot >= 0) j["rot"] = v.rot;
+    if (v.nat >= 0) j["nat"] = v.nat;
     return j;
 }
 Version version_from_json(const Json &j) {
@@ -33,6 +34,7 @@ Version version_from_json(const Json &j) {
     v.s = j.get_str("s");
     v.full = j.get_bool("full");
     v.rot = j.has("rot") ? (int)j["rot"].integer() : -1;
+    v.nat = (int)j.get_num("nat", -1);
     return v;
 }
 

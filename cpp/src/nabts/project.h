@@ -16,6 +16,7 @@ struct Project {
     // the set a row of the page starts in and the one ESC switches to: a page that starts its rows in the second set
     // (swapped) has them the other way round
     const Charset &table(const Page *pg = nullptr) const;
+    const Charset &table(const Page *pg, const Version *v) const;
     const Charset *table2() const;
     const Charset *table2(const Page *pg) const;
     bool swapped(const Page *pg) const;
