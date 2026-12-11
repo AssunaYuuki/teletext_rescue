@@ -1192,10 +1192,31 @@ struct CaptureWin : Window {
             std::string sp = pg->counter ? fmt("  subpage %02d/%02d", pg->counter, pg->of) : pg->sub ? fmt("  subpage %04X", pg->sub) : std::string("  subpage");
             pinfo = (page > kLiveUnnumbered ? fmt("page #%d (number not captured)", page - kLiveUnnumbered) : fmt("page %03X", page)) +
                     (nsub > 1 ? sp + fmt("  (%zu)", nsub) : std::string()) +
-                    (pg->level > 10 ? std::string("  \xC2\xB7  ") + teletext_level_name(pg->level) : std::string()) +
                     (shownKey == kLiveReceiving ? "  receiving" : "") +
                     fmt("  \xC2\xB7  %.0f s ago", std::max(0.0, (snap.frames - pg->frame) / (g.pal ? 25.0 : 29.97)));
-        } else pinfo = cap.running() ? fmt("waiting for page %03X\xE2\x80\xA6", page) : "";
+            std::string lvl = teletext_level_name(pg->level);
+            if (snap.teletextLevel > pg->level) lvl += std::string(" (") + teletext_level_name(snap.teletextLevel) + ")";
+            pinfo += "  \xC2\xB7  " + lvl;
+        } else {
+            pinfo = cap.running() ? fmt("waiting for page %03X\xE2\x80\xA6", page) : "";
+            if (snap.packets > 0 || snap.packetsPerSecond > 0)
+                pinfo += (pinfo.empty() ? "" : "  \xC2\xB7  ") + std::string(teletext_level_name(snap.teletextLevel));
+        }
+        {   // the channel under the page: name from the headers, the 8/30 status display, NI (or VPS)
+            std::string cl;
+            if (!snap.channel.empty()) cl = snap.channel;
+            if (!snap.service.empty()) {
+                auto sq = [](std::string x) { std::string r; for (char c : x) if (isalnum((unsigned char)c)) r += (char)toupper((unsigned char)c); return r; };
+                std::string a = sq(snap.channel), b = sq(snap.service);
+                if (cl.empty()) cl = snap.service;
+                else if (a != b)   // the status display is shown as sent: "* POLSAT  Teletext *" under the header's POLSAT
+                    cl += "  \xC2\xB7  8/30: \xE2\x80\x9C" + snap.service + "\xE2\x80\x9D";
+            }
+            if (snap.ni >= 0) cl += (cl.empty() ? std::string("?") : std::string()) + fmt("  (NI %04X)", snap.ni);
+            if (cl.empty() && !snap.vps.empty()) cl = snap.vps.substr(0, snap.vps.find(" \xC2\xB7 ")) + " (VPS)";
+            if (cl.empty() && snap.list.size() >= 20) cl = "not sent in the teletext (no 8/30, no name in the headers)";
+            if (!cl.empty()) pinfo += (pinfo.empty() ? "" : "  \xC2\xB7  ") + std::string("channel: ") + cl;
+        }
         text_out(dc, rPage.left, rPage.bottom + S(hwnd, 6), pinfo, MUTED, f);
         // list of pages
         listHits.clear();
@@ -1248,8 +1269,6 @@ struct CaptureWin : Window {
         if (!on_air().empty()) s += "   \xC2\xB7   on air " + on_air();
         s += fmt("   \xC2\xB7   %lld frames", (long long)snap.frames);
         s += fmt("   \xC2\xB7   teletext %.0f packets/s", snap.packetsPerSecond);
-        if (snap.packets > 0 || snap.packetsPerSecond > 0)
-            s += std::string("   \xC2\xB7   ") + teletext_level_name(snap.teletextLevel);
         // who reads the teletext lines: the graphics card once its channel model is learnt (seconds after the first
         // teletext lines), the processor before that or without a card
         if (snap.packetsPerSecond > 0 || dec.gpuActive())
@@ -1257,10 +1276,7 @@ struct CaptureWin : Window {
                  : gpuOn() ? std::string("   \xC2\xB7   on the processor until the graphics card has the channel model")
                            : std::string("   \xC2\xB7   on the processor (no graphics card with OpenCL)");
         if (!snap.bent.empty()) s += "   \xC2\xB7   " + snap.bent;
-        std::string ch = !snap.service.empty() ? snap.service : snap.channel;
-        if (ch.empty() && !snap.vps.empty()) ch = snap.vps.substr(0, snap.vps.find(" \xC2\xB7 ")) + " (VPS)";
-        if (ch.empty() && snap.ni < 0 && snap.list.size() >= 20) s += "   \xC2\xB7   channel: not sent in the teletext (no 8/30, no name in the headers)";
-        else if (!ch.empty() || snap.ni >= 0) s +="   \xC2\xB7   channel: " + (ch.empty() ? std::string("?") : ch) + (snap.ni >= 0 ? fmt(" (NI %04X)", snap.ni) : std::string());
+        // the channel (headers, 8/30 status display, NI) is shown under the page, by the page line
         {   // fields the card gave against the time: drivers skip VBI fields on unstable tape sync / copy protection
             double want = (GetTickCount64() - startedAt) / (snap.geom.pal ? 20.0 : 1001.0 / 60);
             double got = want > 100 ? cap.fields() / want : 1;
