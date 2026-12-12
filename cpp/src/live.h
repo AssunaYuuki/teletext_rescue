@@ -21,6 +21,7 @@
 #include "jtesrx.h"
 #include "vbirepair.h"
 #include "onyxlive.h"
+#include "en300708.h"
 #include <atomic>
 #include <array>
 #include <condition_variable>
@@ -186,7 +187,7 @@ public:
     // the same from the capture thread: written to the recording at once, decoded by a worker
     // thread (frames it has no time for are skipped, never the recording); bytes = size of the frame
     void push(const uint8_t* frame, int bytes);
-    void stopWorker(bool drain = false);   // stop accepting frames for decoding until reset()
+    void stopWorker(bool drain = false);
     void joinProbe();
     // the templates being trained on this capture (a replayed recording waits for them as live time would)
     void waitTemplates() { if (tplThread_.joinable()) tplThread_.join(); }
@@ -202,9 +203,9 @@ public:
     // and read as above
     void pictureFrame(const uint8_t* p, int w, int h, int stride, double fs);
     // what decodes the teletext lines of the live capture: the processor (as always) or the graphics card (OpenCL),
-    // where the lines of a frame whose packet starts alike go to the card in one call. Off = the processor
-    void setGpu(bool on) { gpuWanted_ = on; }
-    bool gpuActive() const { return gpuWanted_ && gpuActive_; }
+// where the lines of a frame whose packet starts alike go to the card in one call. Off = the processor
+void setGpu(bool on);
+bool gpuActive();                            // the card took the work (a kernel was built)
     int64_t gpuFrames() const { return gpuFrames_; }   // frames whose teletext lines the card read
 // how many top rows of the picture are kept and shown with the VBI lines (1..8; 2 = lines 23 / 336 as before).
     // More rows show the VCR's own text or a data line that sits just above / below the driver's VBI window
@@ -224,9 +225,11 @@ public:
         std::lock_guard<std::mutex> lk(mu_);
         for (size_t i = 0; i + 42 <= bytes; i += 42) {
             packet(t42 + i);
+            epg_.guidePacket(t42 + i);
             bt_.packet(t42 + i, frames_);
             td_.packet(t42 + i);
             teledata_.packet(t42 + i);
+            euro_.packet(t42 + i, frames_);
             ts_.packet(t42 + i);
             its_.packet(t42 + i, frames_);
             if (i % (42 * 16) == 0) frames_++;
@@ -251,6 +254,8 @@ public:
     // 525 lines: NABTS (CEA-516, NAPLPS pages) and Japanese teletext (JTES) gathered so far, as a decoded recording
     // for their windows (nullptr = none heard); remade every 4th probe chunk from all the session's packets
     std::shared_ptr<DecodeResult> pages525();
+    size_t nextviewCount();
+    std::vector<NextviewGuide> nextviewGuides();
     void waitFiles() { if (btThread_.joinable()) btThread_.join(); }   // the «Бизнес-Текст» files being written
     // every teletext packet of the session so far (.t42 bytes), for saving at any moment
     std::vector<uint8_t> sessionPackets();
@@ -317,7 +322,7 @@ private:
     };
     std::deque<QueuedFrame> queue_;
     std::thread worker_;
-    bool quit_ = true;
+    bool quit_ = false;
     int64_t dropped_ = 0;
     int64_t nextCaptureFrame_ = 0;
     int frameBytes_ = 0;
@@ -359,6 +364,7 @@ private:
         std::set<int> headerPages;
         std::string lastHeaderText;
         std::vector<uint8_t> packets;
+        En300708Scanner epg;
         std::string vpsName, station, country;
         int64_t lastFrame = 0;
     };
@@ -379,6 +385,8 @@ private:
     std::map<std::string, Store> stores_;                 // the channels not on the air now
     std::string chanKey_, viewKey_;
     std::vector<uint8_t> chanPackets_;
+    En300708Scanner epg_;                                // binary PFC packets for the channel on the air
+    const En300708Scanner& viewedEpg() const;             // under mu_
     std::string chanVpsName_, chanStation_, chanCountry_;
     std::map<std::string, std::string> chanParent_;       // code -> code it was joined with (the root names the channel)
     std::map<std::string, std::set<std::string>> chanCodes_;   // root -> its codes
@@ -507,11 +515,9 @@ private:
     std::atomic<int> vpsChosenTv_{0};          // its TV line number, for the window
     std::vector<uint8_t> picRow_[8];                // under mu_: the picture's rows 23 / 336 and the ones after them
     int picRowsWanted_ = 2, picRowsGot_ = 2;        // how many rows the capture window asks for / how many came
-    // Only the decoding thread uses or changes the GPU batch while frames are running.
-    std::atomic<bool> gpuWanted_{true};
-    std::atomic<bool> gpuActive_{false};
+    // the graphics card: the lines of a frame read on it (see setGpu). Only the decoding thread touches these
     std::shared_ptr<LiveGpuBatch> gp_;
-    bool gpuDead_ = false;
+    bool gpuWanted_ = true, gpuDead_ = false;   // the card reads whenever there is one
     bool gpuGenericTried_ = false;              // the start-up model of a clean line was made (once a capture)
     std::vector<std::array<uint8_t, 42>> gpuLine_;
     std::vector<char> gpuHave_;
@@ -555,10 +561,10 @@ private:
     size_t teledataSeen_ = 0;
     int64_t teledataAt_ = -1000000;
     std::vector<Find> teledataFinds_;         // last catalogue and files, kept between window refreshes
-    EuroDataCollector euro_;                 // European WST data services (Page 3DA Web-Push, RAI, EuroNews, Skydata, BBC, TU)
+    EuroDataCollector euro_;                 // Page 3DA Web-Push, RAI 880-899/800-809/878/Borsa, Skydata, EuroNews Reuters, BBC Intelfax
     uint64_t euroSeen_ = 0;
     int64_t euroAt_ = -1000000;
-    std::vector<Find> euroFinds_;            // last European WST finds, kept between window refreshes
+    std::vector<Find> euroFinds_;
     // BBC Ceefax telesoftware (under mu_): blocks as they come; programs made again at most every 5 s when new
     // blocks came, written as <files>/telesoftware/<name>.bbc (a click runs them in the BBC Micro window)
     TsCollector ts_;

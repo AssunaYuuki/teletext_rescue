@@ -523,12 +523,12 @@ void LiveDecoder::startProbe()
     });
 }
 
-void LiveDecoder::stopWorker()
+void LiveDecoder::stopWorker(bool drain)
 {
     {
         std::lock_guard<std::mutex> q(qmu_);
         quit_ = true;
-        queue_.clear();
+        if (!drain) queue_.clear();
     }
     qcv_.notify_all();
     if (worker_.joinable()) worker_.join();

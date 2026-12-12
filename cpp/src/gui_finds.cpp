@@ -273,7 +273,10 @@ struct FindsWin : Window {
                     auto *iv = (NMLISTVIEW *)l;
                     if ((iv->uNewState & LVIS_SELECTED) && iv->iItem >= 0 && iv->iItem != sel) { sel = iv->iItem; show(); }
                 }
-                if (nh->code == NM_DBLCLK && sel >= 0 && sel < (int)items.size() && !items[sel].path.empty()) open_find(items[sel].path);
+                if (nh->code == NM_DBLCLK && sel >= 0 && sel < (int)items.size()) {
+                    if (items[sel].nextview) nextview_window(hwnd, items[sel].nextview);
+                    else if (!items[sel].path.empty()) open_find(items[sel].path);
+                }
             }
             return 0;
         }

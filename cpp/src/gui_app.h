@@ -39,6 +39,7 @@ struct Header {   // shared by the service windows
 };
 
 void open_service(HWND owner, const ResultPtr &r, const Service &s);
+int pick_epg(HWND owner, HWND button, const std::vector<Service>& guides);
 
 void recording_window(HWND owner, const ResultPtr &r);
 void lines_window(HWND owner, const ResultPtr &r);      // raw VBI lines: raster, waveform, over time; line types by hand
@@ -55,6 +56,8 @@ void xds_window(HWND owner, const ResultPtr &r);
 void sign_window(HWND owner, const ResultPtr &r);
 void amol_window(HWND owner, const ResultPtr &r);
 void gemstar_window(HWND owner, const ResultPtr &r);
+void nextview_window(HWND owner, std::shared_ptr<const NextviewGuide> guide,
+                     std::function<std::shared_ptr<const NextviewGuide>()> source = {});
 void jtes_window(HWND owner, const ResultPtr &r);
 void antiope_window(HWND owner, const ResultPtr &r);
 void tvinform_window(HWND owner, const ResultPtr &r);

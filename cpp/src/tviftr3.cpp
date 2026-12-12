@@ -79,6 +79,94 @@ static bool tvi3Grid(const std::vector<float>& s, float T, double& pos, float& v
     return true;
 }
 
+// a teletext line at the same clock (444 x fH): run-in 55 55, framing code 27 and two bytes of MRAG that are Hamming 8/4
+// code words. The FB AC test of tvi3Grid allows 3 bits off in a window of 22 bit positions, and a teletext line that
+// carries the same magazine and row every frame passes it often: euronews 01.02.1996 lines 15, 16, 20 (36-52 %, not
+// one record with a right CRC-32), so their rows 2, 5, 8 ... were not read as teletext and page 100 had holes
+static bool wstLine(const std::vector<float>& s, float T)
+{
+    static const uint8_t kHam[16] = {0x15, 0x02, 0x49, 0x5E, 0x64, 0x73, 0x38, 0x2F, 0xD0, 0xC7, 0x8C, 0x9B, 0xA1, 0xB6, 0xFD, 0xEA};
+    int pat[24];
+    for (int i = 0; i < 24; i++) pat[i] = i < 16 ? !(i & 1) : (0x27 >> (i - 16)) & 1;
+    const int n = (int)s.size();
+    // the run-in is looked for in the first half of the line: on a bttv capture the colour burst comes before it and
+    // rises past any level the run-in start would be found by (euronews 1996: the window from there missed the run-in)
+    const double lo = 0, hi = std::min(n / 2.0, (double)n - 41.0 * T);
+    if (hi <= lo) return false;
+    double best = -2, bx = 0;
+    for (int pass = 0; pass < 2; pass++) {
+        double a = pass ? bx - T / 8 : lo, b = pass ? bx + T / 8 : hi, step = pass ? T / 64 : T / 8;
+        for (double x = a; x <= b; x += step) {
+            float v[24], m = 0;
+            for (int i = 0; i < 24; i++) m += v[i] = interp(s, x + i * T, s[0]);
+            m /= 24;
+            double c = 0, q = 0;
+            for (int i = 0; i < 24; i++) { c += (v[i] - m) * (pat[i] ? 1 : -1); q += (v[i] - m) * (v[i] - m); }
+            c = q > 0 ? c / std::sqrt(q * 24) : -1;
+            if (c > best) { best = c; bx = x; }
+        }
+    }
+    if (best < 0.6) return false;
+    float a1 = 0, a0 = 0;
+    for (int i = 0; i < 24; i++) (pat[i] ? a1 : a0) += interp(s, bx + i * T, s[0]);
+    const float mid = (a1 / 12 + a0 / 12) / 2;
+    int bad = 0;
+    for (int i = 16; i < 24; i++) bad += (interp(s, bx + i * T, s[0]) > mid) != (pat[i] == 1);
+    if (bad > 1) return false;
+    for (int k = 0; k < 2; k++) {
+        int byte = 0;
+        for (int i = 0; i < 8; i++) byte |= (interp(s, bx + (24 + 8 * k + i) * T, s[0]) > mid) << i;
+        if (std::find(kHam, kHam + 16, (uint8_t)byte) == kHam + 16) return false;
+    }
+    return true;
+}
+
+static bool wstPayload(const std::vector<float>& s, float T)
+{
+    static const uint8_t kHam[16] = {0x15, 0x02, 0x49, 0x5E, 0x64, 0x73, 0x38, 0x2F, 0xD0, 0xC7, 0x8C, 0x9B, 0xA1, 0xB6, 0xFD, 0xEA};
+    bool ham[256] = {};
+    for (uint8_t c : kHam) ham[c] = true;
+    const int n = (int)s.size();
+    // the level between 0 and 1 from the middle of the line, where the data are
+    std::vector<float> mid(s.begin() + n / 8, s.begin() + 7 * n / 8);
+    if (mid.empty()) return false;
+    std::sort(mid.begin(), mid.end());
+    const float lo = mid[mid.size() / 10], hi = mid[mid.size() * 9 / 10];
+    if (hi - lo < 8) return false;
+    const float th = (lo + hi) / 2;
+    auto bit = [&](double x) { return interp(s, x, s[0]) > th; };
+    const double last = n - 337.0 * T;   // 42 bytes from x
+    for (double x = 0; x < std::min(n / 2.0, last); x += T / 4) {
+        int b0 = 0, b1 = 0;
+        for (int i = 0; i < 8; i++) { b0 |= bit(x + i * T) << i; b1 |= bit(x + (8 + i) * T) << i; }
+        if (!ham[b0] || !ham[b1]) continue;
+        int odd = 0;
+        for (int k = 0; k < 40; k++) {
+            int c = 0;
+            for (int i = 0; i < 8; i++) c += bit(x + (16 + 8 * k + i) * T);
+            odd += c & 1;
+        }
+        if (odd >= 37) return true;
+    }
+    return false;
+}
+
+int wstPayloadTestLine(const uint8_t* probe, int probeN, size_t frameBytes, size_t lineOff, int fmt, int samples, float fs, int& runIn)
+{
+    const float T = fs / kTviRateHz[2];   // 444 x fH, the teletext clock
+    runIn = 0;
+    if (T < 3.0f || samples < (int)(T * 340)) return 0;
+    int hits = 0;
+    std::vector<float> s(samples);
+    for (int f = 0; f < probeN; f++) {
+        const uint8_t* p = probe + f * frameBytes + lineOff;
+        for (int i = 0; i < samples; i++) s[i] = sampleAt(p, fmt, i);
+        if (wstLine(s, T)) { runIn++; hits++; continue; }
+        hits += wstPayload(s, T);
+    }
+    return hits;
+}
+
 int tvi3TestLine(const uint8_t* probe, int probeN, size_t frameBytes, size_t lineOff, int fmt, int samples, float fs)
 {
     const float T = fs / kTviRateHz[2];
@@ -89,7 +177,7 @@ int tvi3TestLine(const uint8_t* probe, int probeN, size_t frameBytes, size_t lin
         const uint8_t* p = probe + f * frameBytes + lineOff;
         for (int i = 0; i < samples; i++) s[i] = sampleAt(p, fmt, i);
         double pos; float v0, v1;
-        hits += tvi3Grid(s, T, pos, v0, v1);
+        if (tvi3Grid(s, T, pos, v0, v1) && !wstLine(s, T)) hits++;
     }
     return hits;
 }

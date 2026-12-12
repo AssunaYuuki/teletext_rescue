@@ -15,6 +15,7 @@ class BtCatalog;
 class TtDataPages;
 class TeledataPages;
 struct BtProgress;
+struct NextviewGuide;
 
 struct Find {
     enum Kind { File, Announced, Text, Test } kind = File;   // Announced = listed in a catalogue, data not received
@@ -33,6 +34,7 @@ struct Find {
     std::vector<long> unread;        // positions in the file of the bytes not received / not readable (when known)
     // «Бизнес-Текст»: the file's blocks one by one and what was made of it (the table of files, gui_btfiles.cpp)
     std::shared_ptr<const BtProgress> bt;
+    std::shared_ptr<const NextviewGuide> nextview;
 };
 
 // a received file as Windows can open it: <file>.txt (DOS text as UTF-8), .png (PCX, fax TIFF), or a copy

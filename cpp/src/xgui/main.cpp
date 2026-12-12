@@ -7,6 +7,7 @@
 #include "release_update.h"
 #include "export.h"
 #include "finds.h"
+#include "nextview.h"
 #include "flac.h"
 #include "legacy_bridge.h"
 #include "rescache.h"
@@ -518,6 +519,12 @@ void open_service(const ResultPtr &r, const Service &s)
         if (ends_with_i(s.dataKind, ".txt")) text_window(s.name + " \xE2\x80\x94 " + ui::file_name(*r), s.note, read_text(s.dataKind));
         else open_path(s.dataKind);
         break;
+    case ServiceWindow::Nextview: {
+        std::string t;
+        if (s.nextview) for (auto &ln : nextviewText(*s.nextview)) t += ln + "\n";
+        text_window(s.name + " \xE2\x80\x94 " + ui::file_name(*r), s.note, t);
+        break;
+    }
     case ServiceWindow::Report: text_window("Report \xE2\x80\x94 " + ui::file_name(*r), "everything the decoder found and did", ui::full_report(*r)); break;
     }
 }

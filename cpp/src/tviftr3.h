@@ -30,6 +30,11 @@ constexpr int kTvi3GapBytes = kTvi3Bytes - (kTvi3GapTo - kTvi3GapFrom);
 // share of probe frames whose line carries the fТ3 header (0 = none)
 int tvi3TestLine(const uint8_t* probe, int probeN, size_t frameBytes, size_t lineOff, int fmt, int samples, float fs);
 
+// teletext packets on a line whose run-in and framing code were blanked (euronews 1996 line 8 / 321: the uplink cut the
+// first 120 samples, MRAG and the 40 bytes are there): probe frames with a packet found by its two Hamming bytes and 37+
+// of 40 bytes of odd parity; runIn counts the frames whose line has the usual run-in and framing code too
+int wstPayloadTestLine(const uint8_t* probe, int probeN, size_t frameBytes, size_t lineOff, int fmt, int samples, float fs, int& runIn);
+
 // slices the lines of one VBI line through the recording; the channel is learnt on the first lines
 // with data, then every line goes through the MLSE
 class Tvi3Slicer {
