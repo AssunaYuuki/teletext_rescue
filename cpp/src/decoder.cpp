@@ -1,4 +1,5 @@
 #include "decoder.h"
+#include "lab.h"
 #include "videocrypt.h"
 #include "antiope.h"
 #include "ui/util.h"
@@ -246,7 +247,17 @@ static bool decodeStream(const std::string& path, const DecodeOptions& opt, Deco
         res.geom.pal = !is525;
         res.slicerName = is525 ? "525-line teletext stream (.t34)" : "625-line teletext stream (.t42)";
         if (opt.progress) opt.progress(0, "Building the teletext pages");
-        if (!ttBuild(st, is525, ttPagesDir(path), path, res.teletext, note, err)) return false;
+        if (!ttBuild(st, is525, ttPagesDir(path), path, res.teletext, note, err)) {
+            // A clock, audio or IDL stream is valid without a single display page.
+            if (is525 || st.size()%42 || st.empty()) return false;
+            bool idl=false;
+            for(size_t i=0; i+42<=st.size(); i+=42)
+                if (st[i+1]==0xEA && (st[i]==0x15 || st[i]==0x64 || st[i]==0xA1 || st[i]==0x9B || st[i]==0x8C || st[i]==0xD0)) { idl=true; break; }
+            if (!idl) return false;
+            note("Data-only teletext stream: no display pages");
+            err.clear();
+            res.teletext = TtResult{};
+        }
         res.teletext.system = is525 ? "525-line WST (.t34)" : "625-line WST (.t42)";
         note("teletext: " + std::to_string(res.teletext.pages) + " pages, " + std::to_string(res.teletext.subpages) + " versions");
         li.kind = "Teletext stream";
@@ -744,14 +755,15 @@ template <class Note> static void recheckCharset(DecodeResult& res, Note& note)
     } catch (...) {}
 }
 
-// as in the original program: the report goes to "<recording>_vbi/report.txt" (the old engine's
-// report.json and service files sit next to it)
-static void saveReport(const DecodeResult& res, const DecodeOptions& opt, const std::string& path)
+static void saveAnalysis(DecodeResult& res, const DecodeOptions& opt, const std::string& path)
 {
     try {
         std::string dir = legacyReportDir(opt.sourcePath.empty() ? path : opt.sourcePath);
         make_dirs(dir);
-        write_text(path_join(dir, "report.txt"), summarize(res));
+        double labStart=now();
+        analyzeLab(res,opt,path_join(dir,"lab_data"));
+        res.totalSeconds+=now()-labStart;
+        if(opt.cancel && *opt.cancel) return;
         if (opt.maxFrames <= 0) saveResults(opt.sourcePath.empty() ? path : opt.sourcePath, res);   // a part of the recording is no result to keep
     } catch (...) {}
 }
@@ -1081,13 +1093,27 @@ static void applyVps(DecodeResult& res, const DecodeOptions& opt, const std::str
 
 bool decodeFile(const std::string& path, const DecodeOptions& opt, DecodeResult& res, std::string& err)
 {
-    if (ends_with_i(path, ".ts") || ends_with_i(path, ".mts") || ends_with_i(path, ".m2ts")) return decodeTs(path, opt, res, err);
+    if (ends_with_i(path, ".nicam")) {
+        res=DecodeResult{}; res.path=path; res.slicerName="NICAM 728";
+        if (!exists(path)) {err="Cannot read NICAM stream";return false;}
+        saveAnalysis(res,opt,path);
+        if (!opt.probeOnly && res.labViews.empty()) {err="NICAM requires VBI Lab, Python and NumPy";return false;}
+        return true;
+    }
+    if (ends_with_i(path, ".vanc")) {
+        res=DecodeResult{}; res.path=path; res.slicerName="SDI VANC";
+        if (!exists(path)) { err="Cannot read VANC dump";return false; }
+        saveAnalysis(res,opt,path);
+        if (!opt.probeOnly && res.labViews.empty()) { err="VANC requires VBI Lab and Python";return false; }
+        return true;
+    }
+    if (ends_with_i(path, ".ts") || ends_with_i(path, ".mts") || ends_with_i(path, ".m2ts")) { if(!decodeTs(path,opt,res,err)) return false; saveAnalysis(res,opt,path); return true; }
     // a transport stream under another name (GitHub issue 4: "...The Fall.ts.del" was read as a bttv VBI recording):
     // known by its sync bytes, not by the name
     if (!ends_with_i(path, ".vbi") && !ends_with_i(path, ".t42") && !ends_with_i(path, ".t34") && !ends_with_i(path, ".t33") && !is_flac(path) &&
         ts_packet_size(path))
-        return decodeTs(path, opt, res, err);
-    if (ends_with_i(path, ".t42") || ends_with_i(path, ".t34") || ends_with_i(path, ".t33")) return decodeStream(path, opt, res, err);
+        { if(!decodeTs(path,opt,res,err)) return false; saveAnalysis(res,opt,path); return true; }
+    if (ends_with_i(path, ".t42") || ends_with_i(path, ".t34") || ends_with_i(path, ".t33")) { if(!decodeStream(path,opt,res,err)) return false; if(ends_with_i(path,".t42")) saveAnalysis(res,opt,path); return true; }
     if (is_flac(path)) {
         // FLAC-compressed capture: unpacked once to x_vbi/x.vbi next to it, then read as a plain recording
         std::string raw;
@@ -1844,13 +1870,13 @@ bool decodeFile(const std::string& path, const DecodeOptions& opt, DecodeResult&
             applyAntiope(res, opt, path, antiope);
             recheckCharset(res, note);
             res.totalSeconds = now() - t0;
-            saveReport(res, opt, path);
+            saveAnalysis(res, opt, path);
             return true;
         }
         // nothing to decode: still a result, so the recording window and its VBI line viewer open
         note("no data lines found");
         res.totalSeconds = now() - t0;
-        saveReport(res, opt, path);
+        saveAnalysis(res, opt, path);
         return true;
     }
 
@@ -2780,7 +2806,7 @@ bool decodeFile(const std::string& path, const DecodeOptions& opt, DecodeResult&
     if (g.pal) applyAntiope(res, opt, path, antiope);
     recheckCharset(res, note);
     res.totalSeconds = now() - t0;
-    saveReport(res, opt, path);
+    saveAnalysis(res, opt, path);
     return true;
 }
 
@@ -2788,6 +2814,12 @@ bool isDvb(const DecodeResult& r) { return r.slicerName == "DVB transport stream
 
 std::vector<std::string> dvbInfoOf(const DecodeResult& r)
 {
+    if (r.slicerName=="SDI VANC" || r.slicerName=="NICAM 728") {
+        if(!r.labViews.empty()) {
+            auto fields=split(r.labViews.front(),'\x1e');
+            if(fields.size()>1)return split(fields[1],'\n');
+        }
+    }
     if (!r.dvbInfo.empty() || !isDvb(r)) return r.dvbInfo;
     std::vector<std::string> v;
     try {
@@ -2801,6 +2833,8 @@ std::vector<std::string> dvbInfoOf(const DecodeResult& r)
 std::vector<std::string> headline(const DecodeResult& r)
 {
     std::vector<std::string> h;
+    if (r.slicerName=="NICAM 728") return {"NICAM 728 audio stream"};
+    if (r.slicerName=="SDI VANC") return {"SDI ancillary data"};
     if (isDvb(r)) {   // a DVB stream: its programs, then the teletext
         auto info = dvbInfoOf(r);
         std::string prog, tt;
@@ -2911,7 +2945,13 @@ std::string summarize(const DecodeResult& r)
     }
     std::string s;
     char b[512];
-    if (isDvb(r)) snprintf(b, sizeof b, "File: %s\r\nDVB transport stream, read in %.2f s\r\n\r\n", r.path.c_str(), r.totalSeconds);
+    if (r.slicerName=="NICAM 728") {
+        std::string summary="File: "+r.path+"\nNICAM 728\n";
+        for(auto& line:dvbInfoOf(r)) summary+=line+"\n";
+        return summary;
+    }
+    if (r.slicerName=="SDI VANC") snprintf(b,sizeof b,"File: %s\r\nSDI VANC (10-bit words)\r\n",r.path.c_str());
+    else if (isDvb(r)) snprintf(b, sizeof b, "File: %s\r\nDVB transport stream, read in %.2f s\r\n\r\n", r.path.c_str(), r.totalSeconds);
     else
     snprintf(b, sizeof b, "File: %s\r\nFormat: %s, %lld frames (%.1f min)\r\nDecoder: %s, slicing %.2f s, total %.2f s\r\n\r\n",
              r.path.c_str(), formatName(r.geom.format), (long long)r.geom.frames,

@@ -53,8 +53,9 @@ bool gpuOn()
 enum {
     ID_DEVICE = 700, ID_INPUT, ID_STD, ID_CHANNEL, ID_TUNE, ID_START, ID_RECORD, ID_DECODE,
     ID_PAGE, ID_PREV, ID_NEXT, ID_SUBPREV, ID_SUBNEXT, ID_CHARSET, ID_REVEAL, ID_WATCH, ID_GPU, ID_PICTURE, ID_FINDS, ID_VPS, ID_NABTS, ID_JTES, ID_SSLIVE, ID_GEMLIVE, ID_WINKLIVE, ID_AMOLLIVE, ID_SERVICES, ID_SOUND, ID_MUTE, ID_TESTFILE,
-    ID_SAVE, ID_SYNCUP, ID_SYNCDN, ID_LINES, ID_SYNC0, ID_HSYNC, ID_VSYNC, ID_LAYOUT, ID_EPG,
+    ID_SAVE, ID_SYNCUP, ID_SYNCDN, ID_LINES, ID_SYNC0, ID_HSYNC, ID_VSYNC, ID_LAYOUT, ID_EPG, ID_LAB, ID_TELEINF, ID_PICTURE_CONTROLS,
 };
+#include "gui_teleinf.inc"
 constexpr int kAutoSub = INT_MIN;   // subShown: the subpage received last
 
 const std::vector<std::pair<std::string, std::string>> kCharsets = {
@@ -91,7 +92,22 @@ void paint_buffered(HWND h, const std::function<void(HDC, RECT)> &draw)
 
 inline uint8_t clamp8(int v) { return (uint8_t)(v < 0 ? 0 : v > 255 ? 255 : v); }
 
+#include "gui_audio_meter.inc"
+#include "gui_picture_controls.inc"
+
 struct CaptureWin : Window {
+    PictureControls preview;
+    HWND panelWindow=nullptr;
+    void picturePanel(){
+        if(IsWindow(panelWindow) && GetWindow(panelWindow,GW_OWNER)==hwnd){
+            ShowWindow(panelWindow,SW_RESTORE);SetForegroundWindow(panelWindow);return;
+        }
+        auto panel=new PicturePanel;
+        panel->state=&preview;
+        panelWindow=panel->create(L"TRPictureControls","Live — Настройка изображения",
+            WS_OVERLAPPED|WS_CAPTION|WS_SYSMENU,S(hwnd,455),S(hwnd,320),hwnd);
+        ShowWindow(panelWindow,SW_SHOW);
+    }
     Header hd;
     HWND c_dev = nullptr, c_input = nullptr, c_std = nullptr, c_cs = nullptr, e_chan = nullptr, b_tune = nullptr, l_chan = nullptr;
     HWND b_start = nullptr, b_watch = nullptr, b_rec = nullptr, b_decode = nullptr, e_page = nullptr, b_prev = nullptr, b_next = nullptr, b_sp = nullptr, b_sn = nullptr;
@@ -163,6 +179,9 @@ struct CaptureWin : Window {
     std::string saveDir;                 // the folder this session's pages were saved to (the next saves update it)
     std::atomic<bool> saving{false};
     std::string lastStatus;
+    HWND meterWindow=nullptr;
+    MeterDisplay meter;
+    ULONGLONG nextTunerPoll=0;
     RECT rVideo{}, rLines{}, rPage{}, rList{}, rText{};
     std::vector<std::pair<RECT, int>> listHits;
     int pageListRow = 0, pageListLastRow = 0;
@@ -256,6 +275,8 @@ struct CaptureWin : Window {
             }
             return;
         }
+        linesByHand=widenFailed=vbiRefused=false;
+        vbiShift=numShift=0;
         auto in = cap.inputs();
         Json st = load_state();
         int want = st["capture_input"].is_null() ? -1 : (int)st["capture_input"].integer();
@@ -341,6 +362,8 @@ struct CaptureWin : Window {
         if (i < 0 || i >= (int)sndSources.size()) return;
         bool was = cap.running(), card = sndSources[i] == "card" || cap.audio() == "card";
         cap.setAudio(sndSources[i]);
+        meter={};nextTunerPoll=0;
+        update_sound();
         if (was && card) dec.reset(cap.geom());   // the graph was built again
         Json st = load_state();
         int d = combo_sel(c_dev);
@@ -359,6 +382,7 @@ struct CaptureWin : Window {
     // files and texts found live: the button counts them, the window opens by itself at the first one
     void check_finds()
     {
+        if(finCount!=dec.teleinfCount()){finCount=dec.teleinfCount();services_button();}
         if (!cap.running() || GetTickCount64() - findsAt < 2000) return;
         findsAt = GetTickCount64();
         {   // the VPS / WSS button says what came (the window has the rest)
@@ -406,11 +430,14 @@ struct CaptureWin : Window {
         // one window for every service's finds (the table), by itself once when the first find comes
         if (!f.empty() && !findsOpened) { findsOpened = true; open_bt_files(); }
     }
+    int finCount=0;
+    HWND finWindow=nullptr;
     // "Services" says how many have something; the menu lists them all
     void services_button()
     {
         int n = 0;
         for (int i = 1; i < 7; i++) n += svcOn[i];
+        n+=finCount>0;
         set_text(b_services, n ? fmt("Services (%d) \xE2\x96\xBE", n) : std::string("Services \xE2\x96\xBE"));
     }
     void services_menu()
@@ -418,6 +445,10 @@ struct CaptureWin : Window {
         HMENU m = CreatePopupMenu();
         static const int ids[7] = {ID_VPS, ID_NABTS, ID_JTES, ID_SSLIVE, ID_GEMLIVE, ID_WINKLIVE, ID_AMOLLIVE};
         for (int i = 0; i < 7; i++) AppendMenuW(m, MF_STRING | (svcOn[i] ? 0 : MF_GRAYED), ids[i], W(svcText[i]).c_str());
+        AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(m, MF_STRING, ID_LAB, L"VBI Lab");
+        AppendMenuW(m, MF_STRING, ID_PICTURE_CONTROLS, L"Picture controls…");
+        AppendMenuW(m, MF_STRING, ID_TELEINF, finCount?W(fmt("TELEINF Financial Data   (%d/5)",finCount)).c_str():L"TELEINF Financial Data");
         RECT br;
         GetWindowRect(b_services, &br);
         TrackPopupMenu(m, TPM_LEFTALIGN | TPM_TOPALIGN, br.left, br.bottom, 0, hwnd, nullptr);
@@ -482,7 +513,7 @@ struct CaptureWin : Window {
         save_state(st);
     }
     // record = ask where to save and record at once; false = just watch (Record can still be pressed)
-    // lines 5-22 asked at the start: kept when VBI frames come, else the card's own lines again
+    // Try four extra lines above the standard 7-22 window.
     void check_widen()
     {
         if (!widenAt || GetTickCount64() - widenAt < 3000) return;
@@ -491,7 +522,7 @@ struct CaptureWin : Window {
             auto got = cap.vbiLines();
             int f2 = cap.geom().pal ? 313 : 263;
             if (got.first) note = fmt("VBI lines %d-%d / %d-%d (Lines\xE2\x80\xA6 chooses others)", got.first, got.second, got.first + f2, got.second + f2);
-            if (got.first && got.first != 5) vbiRefused = true;   // the driver keeps its window: Sync moves the numbering
+            if (got.first && got.first != 3) vbiRefused = true;
             return;
         }
         widenFailed = true;
@@ -500,7 +531,7 @@ struct CaptureWin : Window {
         stop();
         cap.setVbiLines(0, 0);
         start(false);
-        note = "the card gives no VBI with lines 5-22: its own lines";
+        note = "No frames with extended VBI, using the driver's range";
     }
     void start(bool record = true)
     {
@@ -514,15 +545,16 @@ struct CaptureWin : Window {
         std::string err;
         widenAt = 0;
         const bool replay = cap.isFile();
-        dec.setGpu(gpuWanted);
+        dec.enableLab(); dec.setGpu(gpuWanted);
         auto resetDecoder = [&] {
             dec.reset(cap.geom());
             dec.setLineOffset(numShift);
             dec.setManual(false);
         };
         if (replay) resetDecoder();   // file playback starts delivering frames as soon as run() returns
-        if (!replay && !cap.bt8x8() && !linesByHand && !widenFailed && !vbiShift && !cap.vbiLines().first) {
-            cap.setVbiLines(5, 22);   // bt8x8 sends no VBI at all when its lines are changed
+        if (!replay && !cap.bt8x8() && !linesByHand && !widenFailed && !vbiShift &&
+            (!cap.vbiLines().first || cap.wantedLayout()==VbiFormat::Saa713xPal20)) {
+            cap.setVbiLines(3, 22);
             widenAt = GetTickCount64();
         }
         if (!cap.run(err)) {
@@ -543,6 +575,8 @@ struct CaptureWin : Window {
         EnableWindow(b_rec, TRUE);
         save_choice();
         SetTimer(hwnd, 1, 200, nullptr);
+        nextTunerPoll=0;
+        SetTimer(hwnd, 2, 16, nullptr);
         start_presenter();
         if (!file.empty()) begin_record(file);
         else set_status("Not recording \xE2\x80\x94 press Record to write a file.");
@@ -555,6 +589,8 @@ struct CaptureWin : Window {
         dec.stopWorker();
         if (b_epg) update_epg_button(dec.pages525().get());
         KillTimer(hwnd, 1);
+        KillTimer(hwnd, 2);
+        update_sound();
         if (b_start) { set_text(b_start, "\xE2\x96\xB6  Start"); EnableWindow(b_rec, FALSE); EnableWindow(b_watch, TRUE); }
     }
     void toggle_record()
@@ -785,19 +821,27 @@ struct CaptureWin : Window {
         ShellExecuteW(hwnd, L"open", dir.wstring().c_str(), nullptr, nullptr, SW_SHOWNORMAL);
         (void)html;
     }
-    // Lines...: the VBI lines asked of the card, e.g. 5-22 when data sits above line 7 (a shifted tape).
-    // 16 lines a field (the card's window moved) or 18 (widened: recorded as the 18-line layout)
+    // Request a physical range. Do not change geometry during a recording.
     void choose_lines()
     {
-        if (!cap.running()) { note = "start the capture first, then choose the lines"; return; }
+        if (!cap.running()) { set_status("Start capture before selecting VBI lines."); return; }
+        if (cap.isFile() || dec.recording()) {
+            MessageBoxW(hwnd,cap.isFile()?L"В файле доступны только записанные строки.":L"Сначала завершите запись, чтобы изменить диапазон строк.",L"VBI",MB_OK);
+            return;
+        }
         auto got = cap.vbiLines();
-        std::string v = got.first ? fmt("%d-%d", got.first, got.second) : "5-22";
-        if (!input(hwnd, "VBI lines", "Lines of each field to capture, first-last (field 2 is the same + 313).\n"
-                   "16 lines (as the card gives, e.g. 6-21) or 18 lines (e.g. 5-22, 6-23).\nEmpty = the card's own.", v)) return;
+        bool extended=cap.geom().pal && cap.geom().lineBytes==1440;
+        std::string v = got.first ? fmt("%d-%d", got.first, got.second) : "3-22";
+        if (!input(hwnd, "VBI lines", extended?
+                   "3-22 — четыре дополнительные строки сверху. Второе поле 316-335.\n"
+                   "Если карта ограничена, попробуйте 3-18 (без строк 19-22).\nПустое поле — настройки драйвера.":
+                   "Lines per field, first-last (16 or 18 lines). Empty = driver default.", v)) return;
         int a = 0, b = 0;
+        char extra;
         if (strip(v).empty()) a = b = 0;
-        else if (sscanf(v.c_str(), "%d-%d", &a, &b) != 2 || a < 2 || b > 30 || (b - a + 1 != 16 && b - a + 1 != 18)) {
-            note = "lines not changed: give first-last, 16 or 18 lines (e.g. 5-22)";
+        else if (sscanf(v.c_str(), "%d-%d %c", &a, &b,&extra) != 2 || a < 2 || a>9 || b < a || b > 30 ||
+                 (b-a!=15 && b-a!=17 && !(extended && (b-a==18 || b-a==19)))) {
+            MessageBoxW(hwnd,extended?L"Укажите 16, 18, 19 или 20 строк, например 3-22.":L"Укажите 16 или 18 строк.",L"VBI",MB_OK);
             return;
         }
         stop();
@@ -805,10 +849,12 @@ struct CaptureWin : Window {
         linesByHand = true;
         vbiShift = numShift = 0; vbiRefused = false;
         start(false);
+        if(!cap.running())return;
+        if(a)widenAt=GetTickCount64();
         auto now = cap.vbiLines();
         if (a && now.first != a) note = fmt("the driver keeps its lines %d-%d (asked %d-%d); the field sync renumbers them when it shows in the window", now.first, now.second, a, b);
         else note = now.first ? fmt("VBI lines %d-%d / %d-%d", now.first, now.second, now.first + 313, now.second + 313) : "the card's own lines";
-        if (a) vbiOwn = {a, b};
+        if (now.first) vbiOwn = now;
     }
     std::string sync_text()
     {
@@ -835,18 +881,8 @@ struct CaptureWin : Window {
     void picture(const uint8_t *p, int w, int h, int stride)
     {
         Image im(w / 2 * 2, h);
-        for (int y = 0; y < h; y++) {
-            const uint8_t *s = p + (size_t)y * stride;
-            uint32_t *d = &im.px[(size_t)y * im.w];
-            for (int x = 0; x + 1 < w; x += 2, s += 4) {
-                int u = s[1] - 128, v = s[3] - 128;
-                int rv = (409 * v) >> 8, gu = (100 * u + 208 * v) >> 8, bu = (516 * u) >> 8;
-                for (int k = 0; k < 2; k++) {
-                    int Y = ((s[k * 2] - 16) * 298) >> 8;
-                    d[x + k] = (uint32_t)clamp8(Y + rv) << 16 | (uint32_t)clamp8(Y - gu) << 8 | clamp8(Y + bu);
-                }
-            }
-        }
+        auto settings=preview.get();
+        (settings.bypass?PictureValues{}:settings).convert(p,stride,im);
         // line 23 / 336 from the picture (luma) for the decoder - WSS sits there, just below the VBI window of cards
         // that stop at line 22 (Behold H8); the row is looked for, the card's sync may have moved it down;
         // 720 samples a row = 13.5 MHz
@@ -1149,6 +1185,17 @@ struct CaptureWin : Window {
     }
 
     // ------------------------------------------------------------ drawing
+    void update_sound()
+    {
+        if(!meterWindow)return;
+        auto now=GetTickCount64();
+        bool poll=now>=nextTunerPoll;
+        if(poll)nextTunerPoll=now+500;
+        auto next=cap.soundStatus(poll);
+        bool idle=!next.rate && meter.state.mode==next.mode && !meter.state.rate;
+        meter.update(std::move(next),now,poll);
+        if(!idle)InvalidateRect(meterWindow,nullptr,FALSE);
+    }
     void paint(HDC dc, RECT rc)
     {
         HFONT f = font(hwnd), fb = font(hwnd, 10, true), fm = font(hwnd, 9, false, L"Consolas");
@@ -1181,13 +1228,22 @@ struct CaptureWin : Window {
             for (int v = 0; v < 256; v++) { acc += hist[v]; if (acc <= tot / 100) lo = v; if (acc <= tot - tot / 400) hi = v; }
             if (hi <= lo + 8) hi = lo + 8;
             Image im(W, rowsAll * lh, 0x24262b);
+            auto adjust=preview.get();
+            if(adjust.bypass)adjust={};
+            std::vector<int> gray(W);
             for (int l = 0; l < L; l++) {
                 const uint8_t *src = &snap.frame[(size_t)l * g.lineBytes];
                 for (int x = 0; x < W; x++) {
                     int a0 = (int)((int64_t)x * n / W), a1 = std::max(a0 + 1, (int)((int64_t)(x + 1) * n / W));
                     int s = 0; for (int i = a0; i < a1; i++) s += is16 ? src[2 * i + 1] : src[i];
                     int v = std::clamp((s / (a1 - a0) - lo) * 255 / (hi - lo), 0, 255);
-                    uint32_t c = (uint32_t)v << 16 | v << 8 | v;
+                    gray[x]=128+(v-128)*adjust.contrast/100+adjust.brightness;
+                }
+                for(int x=0;x<W;x++){
+                    int v=gray[x];
+                    if(adjust.sharpness && x>0 && x+1<W)
+                        v+=std::clamp((2*v-gray[x-1]-gray[x+1])*adjust.sharpness/400,-32,32);
+                    uint32_t c=uint32_t(clamp8(v))*0x010101u;
                     for (int r = 0; r < lh - gap; r++) im.px[(size_t)(l * lh + r) * W + x] = c;
                 }
             }
@@ -1382,6 +1438,8 @@ struct CaptureWin : Window {
             c_pic = combo(hwnd, ID_PICTURE);
             c_lay = combo(hwnd, ID_LAYOUT);
             c_snd = combo(hwnd, ID_SOUND);
+            meterWindow=CreateWindowExW(0,L"STATIC",L"",WS_CHILD|WS_VISIBLE|SS_OWNERDRAW,
+                                        0,0,0,0,hwnd,nullptr,inst(),nullptr);
             b_mute = button(hwnd, ID_MUTE, "\xF0\x9F\x94\x87  Mute", BTN_CHECK);
             l_chan = label(hwnd, "Channel"); set_label_colour(l_chan, MUTED);
             e_chan = edit(hwnd, ID_CHANNEL, "", ES_NUMBER);
@@ -1422,9 +1480,13 @@ struct CaptureWin : Window {
             MoveWindow(l_chan, x, y + S(hwnd, 5), S(hwnd, 56), S(hwnd, 20), TRUE); x += S(hwnd, 58);
             MoveWindow(e_chan, x, y + 1, S(hwnd, 50), h - 2, TRUE); x += S(hwnd, 56);
             MoveWindow(b_tune, x, y, S(hwnd, 56), h, TRUE); x += S(hwnd, 64);
-            MoveWindow(c_snd, x, y, S(hwnd, 260), S(hwnd, 300), TRUE); x += S(hwnd, 268);
-            MoveWindow(b_mute, x, y, S(hwnd, 90), h, TRUE);
-            y += h + S(hwnd, 8);
+            y += h + S(hwnd, 7);
+            x = p;
+            MoveWindow(c_snd, x, y + S(hwnd, 14), S(hwnd, 260), S(hwnd, 300), TRUE); x += S(hwnd, 268);
+            MoveWindow(b_mute, x, y + S(hwnd, 14), S(hwnd, 90), h, TRUE);
+            int sx=x+S(hwnd,100);
+            MoveWindow(meterWindow,sx,y,std::clamp(int(rc.right-p-sx),0,S(hwnd,625)),S(hwnd,56),TRUE);
+            y += S(hwnd,64);
             MoveWindow(status, p, y, rc.right - 2 * p, S(hwnd, 20), TRUE);
             y += S(hwnd, 28);
             int lw = (rc.right - 3 * p) * 52 / 100, bottom = rc.bottom - p;
@@ -1487,13 +1549,30 @@ struct CaptureWin : Window {
         case WM_PAINT: paint_buffered(hwnd, [this](HDC dc, RECT rc) { paint(dc, rc); }); return 0;
         case WM_ERASEBKGND: return 1;
         case WM_CTLCOLOREDIT: case WM_CTLCOLORLISTBOX: case WM_CTLCOLORSTATIC: case WM_CTLCOLORBTN: return ctl_colour(m, w, l);
-        case WM_DRAWITEM: if (draw_item(l)) return TRUE; break;
+        case WM_DRAWITEM: {
+            auto *di=reinterpret_cast<DRAWITEMSTRUCT*>(l);
+            if(meterWindow && di->hwndItem==meterWindow){
+                RECT rc=di->rcItem;
+                HDC mem=CreateCompatibleDC(di->hDC);
+                HBITMAP bmp=CreateCompatibleBitmap(di->hDC,rc.right,rc.bottom);
+                auto old=SelectObject(mem,bmp);
+                fill(mem,rc,BG);
+                draw_audio_meter(hwnd,mem,rc,meter.state,cap.running());
+                BitBlt(di->hDC,0,0,rc.right,rc.bottom,mem,0,0,SRCCOPY);
+                SelectObject(mem,old);DeleteObject(bmp);DeleteDC(mem);
+                return TRUE;
+            }
+            if(draw_item(l))return TRUE;
+            break;
+        }
         case WM_TIMER:
             // pages, lines and the status 5 times a second; the picture comes with WM_VIDEO
+            if(w==2 && cap.running() && !IsIconic(hwnd))update_sound();
             if (w == 1) { refresh(); update_status(); check_finds(); check_widen(); gpu_label(); }
             return 0;
         case WM_RBUTTONUP: {
             POINT pt{GET_X_LPARAM(l), GET_Y_LPARAM(l)};
+            if(PtInRect(&rVideo,pt) || (PtInRect(&rLines,pt) && pt.y<rLines.top+S(hwnd,22))){picturePanel();return 0;}
             for (auto &h : lineHits) if (PtInRect(&h.first, pt)) { line_menu(h.second, pt); break; }
             return 0;
         }
@@ -1587,10 +1666,20 @@ struct CaptureWin : Window {
                 break;
             case ID_LAYOUT:
                 if (code == CBN_SELCHANGE) {
+                    if(dec.recording() || cap.isFile()){
+                        auto it=std::find(layList.begin(),layList.end(),cap.wantedLayout());
+                        SendMessageW(c_lay,CB_SETCURSEL,it==layList.end()?0:1+(it-layList.begin()),0);
+                        MessageBoxW(hwnd,L"Изменение формата доступно при просмотре с карты без записи.",L"VBI",MB_OK);
+                        break;
+                    }
                     int i = combo_sel(c_lay);
                     VbiFormat f = i > 0 && i <= (int)layList.size() ? layList[i - 1] : VbiFormat::Unknown;
                     bool was = cap.running();
                     if (was) stop();
+                    if(f==VbiFormat::Saa713xPal20){
+                        linesByHand=widenFailed=false;
+                        cap.setVbiLines(3,22);
+                    }
                     cap.setLayout(f);
                     Json st = load_state();
                     st["capture_layout"] = f == VbiFormat::Unknown ? std::string() : std::string(formatKey(f));
@@ -1606,6 +1695,26 @@ struct CaptureWin : Window {
             case ID_WINKLIVE: if (auto r = dec.pages525()) data_window(hwnd, r, "Wink Interactive TV"); break;
             case ID_AMOLLIVE: if (auto r = dec.pages525()) amol_window(hwnd, r); break;
             case ID_SERVICES: services_menu(); break;
+            case ID_PICTURE_CONTROLS: picturePanel();break;
+            case ID_TELEINF:
+                if(IsWindow(finWindow) && GetWindow(finWindow,GW_OWNER)==hwnd){
+                    ShowWindow(finWindow,SW_RESTORE);
+                    SetForegroundWindow(finWindow);
+                }else{
+                    auto *win=new TeleinfWindow;
+                    win->decoder=&dec;
+                    finWindow=win->create(L"TRTeleinf","TELEINF Financial Data",WS_OVERLAPPEDWINDOW|WS_CLIPCHILDREN,
+                        std::min(GetSystemMetrics(SM_CXSCREEN)-40,S(hwnd,960)),
+                        std::min(GetSystemMetrics(SM_CYSCREEN)-80,S(hwnd,650)),hwnd);
+                    ShowWindow(finWindow,SW_SHOW);
+                }
+                break;
+            case ID_LAB: {
+                LiveDecoder *d=&dec;
+                HWND me=hwnd;
+                lab_window_live(hwnd,[d,me]{return IsWindow(me)?d->labSnapshot():ResultPtr{};});
+                break;
+            }
             case ID_EPG: epg_menu(); break;
             case ID_VPS: { LiveDecoder *d = &dec; HWND me = hwnd; vps_window_live(hwnd, [d, me] { return IsWindow(me) ? d->vpsInfo() : LiveVps(); }); break; }
             case ID_SAVE: save_pages(); lastStatus.clear(); if (cap.running()) update_status(); else set_status(note); break;
@@ -1621,7 +1730,7 @@ struct CaptureWin : Window {
             case ID_WATCH: if (!cap.running()) start(false); break;
             case ID_GPU: {   // the teletext lines on the graphics card (OpenCL) or on the processor
                 gpuWanted = !gpuWanted;
-                dec.setGpu(gpuWanted);
+                dec.enableLab(); dec.setGpu(gpuWanted);
                 { Json st = load_state(); st["live_gpu"] = gpuWanted ? 1.0 : 0.0; save_state(st); }
                 gpuText.clear(); gpu_label();
                 note = gpuWanted

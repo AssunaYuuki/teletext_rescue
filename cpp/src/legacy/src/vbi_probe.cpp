@@ -26,6 +26,7 @@ const std::vector<VbiFormat> &vbi_formats() {
         {"cx88-ntsc",       "cx2388x (cx88), NTSC",                       28636363.0, 2048, 2048, 1, 24,  false, true,  10, 12, 273, 12, 0, 0, 1,   0, 8.52},
         {"saa7131",         "saa713x (saa7134/7131), PAL/SECAM",          27e6,       1440, 1440, 1, 32,  false, false,  7, 16, 320, 16, 0, 0, 1,   0, 9.48},
         {"saa7131-19",      "saa713x PAL/SECAM, 19 lines per field",  27e6,       1440, 1440, 1, 38,  false, false,  6, 19, 319, 19, 0, 0, 1,   0, 9.48},
+        {"saa7131-20",      "saa713x PAL/SECAM, 20 lines per field",  27e6,       1440, 1440, 1, 40,  false, false,  3, 20, 316, 20, 0, 0, 1,   0, 9.48},
         {"d27-pal",         "ivtv / cx18 (27 MHz), PAL/SECAM",            27e6,       1440, 1440, 1, 36,  false, false,  6, 18, 318, 18, 0, 0, 1,   0, 9.19},
         {"cx23885",         "cx23885 / ivtv / cx18 / saa713x (27 MHz), NTSC", 27e6,   1440, 1440, 1, 12,  true,  true,  10, 12,   0,  0, 0, 0, 1,   0, 9.29},
         {"em28xx-pal",      "em28xx (13.5 MHz), PAL/SECAM",               13.5e6,      720,  720, 1, 36,  false, false,  6, 18, 318, 18, 0, 0, 1,   0, 9.3},

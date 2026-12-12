@@ -295,7 +295,6 @@ struct GuideWin : Window {
                                                 (R->db.programs.empty() ? std::string("no titles in this recording \xC2\xB7 ") : std::string()) + file_name(*R));
             hd.add(hwnd, 401, "Now", 80);
             hd.add(hwnd, 402, "Export JSON\xE2\x80\xA6", 130);
-            hd.add(hwnd, 403, "Text report", 120);
             return 0;
         case WM_SIZE: {
             RECT rc; GetClientRect(hwnd, &rc);
@@ -514,7 +513,6 @@ struct CapWin : Window {
             for (auto &li : R->lines) if (li.kind == "Captions" || li.kind.rfind("XDS", 0) == 0) where += (where.empty() ? "" : ", ") + fmt("line %d field %d", li.lineNo, li.field);
             hd.create(hwnd, "CC captions", where + "  \xC2\xB7  " + file_name(*R));
             hd.add(hwnd, 403, "Save .srt\xE2\x80\xA6", 110);
-            hd.add(hwnd, 402, "Text report", 120);
             summary = label(hwnd, ""); set_label_colour(summary, ACCENT2);
             lst = listview(hwnd, 10, {{"#", -60}, {"Time", 110}, {"Service", 70}, {"Text", 600}});
             load();
@@ -648,7 +646,6 @@ struct XdsWin : Window {
             dark_window(hwnd);
             load();
             hd.create(hwnd, "XDS", "extended data services \xC2\xB7 line 21 field 2 \xC2\xB7 " + file_name(*R));
-            hd.add(hwnd, 402, "Text report", 120);
             lst = listview(hwnd, 10, {{"Class", 90}, {"Packet", 170}, {"Value", 460}, {"Times", -60}});
             // repeats folded: one row per packet and value, with how often it came
             std::vector<std::pair<Ev, int>> rows;
@@ -977,7 +974,6 @@ struct AmolWin : Window {
             if (!A) A = &none;
             stamps = !A->stamps.empty();
             hd.create(hwnd, "AMOL", fmt("Nielsen automated measurement of lineups \xC2\xB7 line %d field %d \xC2\xB7 ", A->lineNo, A->field) + file_name(*R));
-            hd.add(hwnd, 402, "Text report", 120);
             double fr = frame_rate(*R);
             if (stamps) {
                 lst = listview(hwnd, 10, {{"Recording", 110}, {"Source", 90}, {"Date", 80}, {"Station time", 120}, {"Parity", -60}});
@@ -1439,7 +1435,6 @@ struct GemWin : Window {
             build();
             hd.create(hwnd, "Gemstar", (shows.empty() ? std::string("VCR Plus+ / GUIDE Plus+ data") : fmt("programme guide \xC2\xB7 %zu programmes on %zu channels", shows.size(), all.size())) + " \xC2\xB7 " + file_name(*R));
             if (!shows.empty()) { hd.add(hwnd, 401, "Home", 80); spanBtn = hd.add(hwnd, 404, fmt("%d hours", span / 60), 100); busyBtn = hd.add(hwnd, 405, "All channels", 120); }
-            hd.add(hwnd, 403, "Text report", 120);
             if (shows.empty()) {
                 lst = listview(hwnd, 10, {{"Recording", 96}, {"Line / field", 84}, {"Packet", 190}, {"Block", 64}, {"HostID", 64}, {"Payload (scrambled) / content", 560}, {"Copies", -56}});
                 fill_list();
@@ -1622,7 +1617,6 @@ struct JtesWin : Window {
             soundBtn = hd.add(hwnd, 405, "Sound: on", 110);
             hd.add(hwnd, 406, "Play", 70);
             hd.add(hwnd, 402, "Export\xE2\x80\xA6", 100);
-            hd.add(hwnd, 403, "Text report", 110);
             lst = listview(hwnd, 10, {{"Page", 64}, {"\xE2\x99\xAA", 28}, {"Title", -60}});
             HFONT jf = CreateFontW(-S(hwnd, 14), 0, 0, 0, FW_NORMAL, 0, 0, 0, SHIFTJIS_CHARSET, 0, 0, CLEARTYPE_QUALITY, FIXED_PITCH, L"MS Gothic");
             SendMessageW(lst, WM_SETFONT, (WPARAM)jf, TRUE);
@@ -1744,7 +1738,6 @@ struct AntiopeWin : Window {
                                                      A.channel.c_str(), nums.size(), A.pages.size()) + file_name(*R));
             revealBtn = hd.add(hwnd, 405, "Reveal: off", 110);
             hd.add(hwnd, 402, "Export\xE2\x80\xA6", 100);
-            hd.add(hwnd, 403, "Text report", 110);
             lst = listview(hwnd, 10, {{"Page", 64}, {"Copies", 60}, {"Title", -60}});
             for (size_t i = 0; i < A.pages.size(); i++) {
                 lv_set(lst, (int)i, 0, names[i]);
@@ -1978,7 +1971,6 @@ struct TviWin : Window {
             hd.create(hwnd, "\xD0\xA2\xD0\x92-\xD0\xB8\xD0\xBD\xD1\x84\xD0\xBE\xD1\x80\xD0\xBC",
                       fmt("Russian VBI datacast (GOST R 50822-95) \xC2\xB7 %zu lines \xC2\xB7 ", sum.size()) + file_name(*R));
             pkb = hd.add(hwnd, 401, "Packets", 100);
-            hd.add(hwnd, 402, "Report", 90);
             hd.add(hwnd, 403, "Save text\xE2\x80\xA6", 110);
             hd.add(hwnd, 407, "Found files\xE2\x80\xA6", 120);
             flist = listview(hwnd, 11, {{"File", 260}});
@@ -2899,7 +2891,6 @@ struct WinkWin : Window {
             dark_window(hwnd);
             buildMenuModel();
             hd.create(hwnd, "Wink Interactive TV", appName + " \xC2\xB7 " + addrStr + " \xC2\xB7 " + file_name(*R));
-            hd.add(hwnd, 410, "Text report", 120);
             lst = listview(hwnd, 10, {{"#", 50}, {"Decoded Wink UI string (55 55 2D)", 880}});
             for (size_t i = 0; i < cleanLines.size(); i++) {
                 lv_set(lst, (int)i, 0, fmt("%zu", i + 1));

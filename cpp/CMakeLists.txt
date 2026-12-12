@@ -33,6 +33,7 @@ set_source_files_properties(${LEGACY} PROPERTIES COMPILE_OPTIONS "-w")
 
 # OpenCL is loaded at run time (OpenCL.dll / libOpenCL / OpenCL.framework), no SDK needed.
 set(CORE
+  src/lab.cpp
   src/amol.cpp src/vitc.cpp src/gemstar.cpp src/gemguide.cpp src/jtes.cpp src/jtesrx.cpp src/tvinform.cpp src/tvinorpak.cpp src/norpak26dec.cpp src/nlteletext.cpp src/tviftr3.cpp src/tvimeteo.cpp src/biznestext.cpp src/itsidl.cpp src/en300708.cpp src/rar.cpp src/arjcheck.cpp src/finds.cpp src/pcxfix.cpp src/faxg4.cpp src/onair.cpp src/ttpages.cpp src/ttsquash.cpp src/vbirepair.cpp src/export.cpp
   src/decoder.cpp src/ttdata.cpp src/teledata.cpp src/eurodata.cpp src/videocrypt.cpp src/antiope.cpp src/telesoft.cpp src/bbcmicro.cpp src/starsight.cpp src/textservices.cpp src/silentradio.cpp src/ssjson.cpp src/rescache.cpp src/colour.cpp src/legacy_bridge.cpp src/services.cpp src/linecolour.cpp
   src/live.cpp src/onyxlive.cpp src/tvtime.cpp src/vbicodes.cpp src/vbiextra.cpp src/nextview.cpp
@@ -94,10 +95,7 @@ else()
   file(WRITE ${GEN} "${OUT}${TABLE}")
   set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${CMAKE_SOURCE_DIR}/src/app.rc ${DEPS})
 
-  add_library(trcore STATIC ${CORE} ${LEGACY} ${GEN})
-  if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
-    target_sources(trcore PRIVATE src/linux_live.cpp)
-  endif()
+  add_library(trcore STATIC ${CORE} ${LEGACY} ${GEN} src/capture_linux.cpp)
   target_include_directories(trcore PUBLIC src src/ui src/nabts)
   find_package(Threads REQUIRED)
   add_executable(trcli src/cli.cpp)
@@ -141,6 +139,6 @@ if(NOT WIN32 OR TR_XGUI)
   endif()
   if(APPLE)
     set_target_properties(${XNAME} PROPERTIES MACOSX_BUNDLE TRUE MACOSX_BUNDLE_BUNDLE_NAME "Teletext Rescue"
-      MACOSX_BUNDLE_GUI_IDENTIFIER "io.github.assunayuuki.teletextrescue" MACOSX_BUNDLE_BUNDLE_VERSION "1.7.7" MACOSX_BUNDLE_SHORT_VERSION_STRING "1.7.7")
+      MACOSX_BUNDLE_GUI_IDENTIFIER "io.github.assunayuuki.teletextrescue" MACOSX_BUNDLE_BUNDLE_VERSION "1.7.7.1" MACOSX_BUNDLE_SHORT_VERSION_STRING "1.7.7.1")
   endif()
 endif()

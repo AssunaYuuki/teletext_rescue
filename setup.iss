@@ -2,7 +2,7 @@
 ; Сначала: ninja в cppuild, затем strip TeletextRescue.exe и trcli.exe в dist\Teletext Rescue <версия>\n; Потом:   ISCC.exe setup.iss  -> dist\TeletextRescue-Setup-<версия>.exe
 
 #define AppName "Teletext Rescue"
-#define AppVersion "1.7.7"
+#define AppVersion "1.7.7.1"
 ; ISCC /DArch=x86 setup.iss: the 32-bit build
 #ifndef Arch
 #define Arch "x64"
@@ -71,6 +71,7 @@ Source: "{#Stage}\README.txt"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#Stage}\unifont-LICENSE.txt"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#Stage}\roms\os12.rom"; DestDir: "{app}\roms"; Flags: ignoreversion
 Source: "{#Stage}\roms\basic2.rom"; DestDir: "{app}\roms"; Flags: ignoreversion
+Source: "{#Stage}\tools\lab\*"; DestDir: "{app}\tools\lab"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
 Name: "{group}\{#AppName}"; Filename: "{app}\{#AppExe}"

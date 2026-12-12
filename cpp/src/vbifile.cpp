@@ -48,8 +48,8 @@ const FormatInfo kFormats[] = {
     {VbiFormat::TbcPal, "tbc-pal", "TBC VBI PAL, vhs-decode/ld-decode (4fsc, 1135 x u16)", 1, 1135, 17734475.0, 16, 7, true},
     {VbiFormat::TbcFull, "tbc-full", "TBC full fields NTSC, ld-decode (4fsc, 263 x 910 x u16)", 1, 910, 14318181.8, 16, 9, false, 263, 8},
     {VbiFormat::TbcFullPal, "tbc-full-pal", "TBC full fields PAL, ld-decode (4fsc, 313 x 1135 x u16)", 1, 1135, 17734475.0, 18, 6, true, 313, 5},
-    {VbiFormat::Saa713xPal17, "saa713x-pal-17", "Philips SAA713x PAL (27 MHz, 1440 x u8, 17 lines)", 0, 1440, 27000000.0, 17, 7, true},
     {VbiFormat::Saa713xPal19, "saa713x-pal-19", "Philips SAA713x PAL (27 MHz, 1440 x u8, 19 lines)", 0, 1440, 27000000.0, 19, 6, true},
+    {VbiFormat::Saa713xPal20, "saa713x-pal-20", "Philips SAA713x PAL (27 MHz, 1440 x u8, 20 lines)", 0, 1440, 27000000.0, 20, 3, true},
 };
 
 const FormatInfo* info(VbiFormat f)

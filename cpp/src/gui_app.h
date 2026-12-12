@@ -72,6 +72,7 @@ void bt_files_window(HWND owner, const std::vector<Find> &items, const std::stri
 void finds_window_items(HWND owner, const std::vector<Find> &items, const std::string &subtitle);   // the list window of these finds
 void bt_files_window_live(HWND owner, std::function<std::vector<Find>()> source, std::function<std::string()> activity,
                           const std::string &subtitle);
+void lab_window_live(HWND owner, std::function<ResultPtr()> source);
 void vps_window_live(HWND owner, std::function<LiveVps()> source);   // VPS / WSS of the capture
 void teletext_window(HWND owner, const ResultPtr &r);
 void nabts_window(HWND owner, const ResultPtr &r);

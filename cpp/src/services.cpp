@@ -235,6 +235,8 @@ std::vector<Service> services_of(const DecodeResult &r)
             out.insert(out.begin(), s);
         }
     }
+    if (!r.labViews.empty())
+        out.insert(out.begin(),Service{"VBI Lab","lab","Analysis",fmt("%zu sections",r.labViews.size()),ServiceWindow::Lab,""});
     // everything else the Teletext Rescue engine saved in the results folder (VPS, Syster, TOP, ...)
     for (auto &x : r.legacy.results) {
         if (x.kind == "teletext_project") continue;

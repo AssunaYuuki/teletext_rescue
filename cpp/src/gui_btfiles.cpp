@@ -494,10 +494,10 @@ struct BtFilesWin : Window {
     void paint_picture(HDC dc)
     {
         if (img.w <= 0 || pic.right <= pic.left) return;
-        HFONT small = font(hwnd, 9);
+        HFONT fsmall = font(hwnd, 9);
         fill(dc, pic, RGB(0x11, 0x11, 0x11));
         int ch = S(hwnd, 22);
-        text_out(dc, pic.left + S(hwnd, 8), pic.top + S(hwnd, 4), picNote, MUTED, small);
+        text_out(dc, pic.left + S(hwnd, 8), pic.top + S(hwnd, 4), picNote, MUTED, fsmall);
         int aw = pic.right - pic.left - S(hwnd, 16), ah = pic.bottom - pic.top - ch - S(hwnd, 8);
         if (aw <= 0 || ah <= 0) return;
         double ar = (double)img.w / img.h;

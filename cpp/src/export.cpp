@@ -187,11 +187,6 @@ std::string exportResult(const DecodeResult& r, const std::string& dir, Progress
         done.push_back(name);
     };
 
-    pr.step("report");
-    std::string rep = summarize(r);
-    for (size_t p; (p = rep.find('\r')) != std::string::npos;) rep.erase(p, 1);
-    put("report.txt", rep);
-
     if (!r.captions.empty()) put("captions.txt", join(captionsTimed(r)));
     {   // one subtitle file per caption service, timed by the tape's VITC or the place in the recording
         std::set<std::string> svcs;
@@ -309,20 +304,13 @@ std::string exportResult(const DecodeResult& r, const std::string& dir, Progress
                          a.field, t.sid, amolSourceName(t.sid).c_str(), t.month, t.day, t.hour, t.minute, t.second, t.pm ? "PM" : "AM",
                          t.parityOk ? "ok" : "error");
         put("amol.csv", s);
-        std::string w;
-        for (auto& a : r.amol) w += join(a.report);
-        put("amol_report.txt", w);
     }
     if (!r.gemstar.empty()) {
-        std::string s = "recording,frame,line,field,framing,bytes,ok\n", w;
+        std::string s = "recording,frame,line,field,framing,bytes,ok\n";
         for (auto& g : r.gemstar) {
             for (auto& x : g.words)
                 s += fmt("%s,%lld,%d,%d,%s,%s,%s\n", clockText(x.frame / fps).c_str(), (long long)x.frame, g.lineNo, g.field,
                          x.x2 ? "2x" : "1x", x.hex().c_str(), x.ok ? "ok" : "parity");
-            w += join(g.report);
-            for (auto& m : g.messages)
-                w += "[" + clockText(m.frame / fps) + "] " + (m.x2 ? "2x " : "1x ") + m.hex() + (m.copies > 1 ? fmt("  (x%d)", m.copies) : "") + "\n";
-            w += "\n";
         }
         put("gemstar_words.csv", s);
         std::string sh = "recording,channel,date,start_utc,minutes,theme,misc,number,title,line1,line2\n";
@@ -341,13 +329,11 @@ std::string exportResult(const DecodeResult& r, const std::string& dir, Progress
                       q(x.title) + "," + q(x.line1) + "," + q(x.line2) + "\n";
             }
         if (nshows) put("gemstar_guide.csv", sh);
-        put("gemstar_report.txt", w);
+
     }
     if (!r.tvinform.empty()) {
-        std::string rep, raw, serial, text;
+        std::string raw, serial, text;
         for (auto& t : r.tvinform) {
-            rep += join(t.report);
-            rep += "\n";
             serial += tviSerialText(t, fps);
             std::string tx = tviText(t);
             if (!tx.empty() && !t.words.empty())
@@ -358,7 +344,7 @@ std::string exportResult(const DecodeResult& r, const std::string& dir, Progress
                 raw += "\n";
             }
         }
-        put("tvinform_report.txt", rep);
+
         put("tvinform_lines.csv", "recording,frame,line,field,bytes\n" + raw);
         if (!serial.empty()) put("tvinform_serial.txt", "recording    frame    kind    hdr  chars (levels inverted; async = KOI-7, hamming = KOI8-R or CP866)\n" + serial);
         if (!text.empty()) put("tvinform_text.txt", text);

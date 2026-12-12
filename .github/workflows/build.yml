@@ -75,9 +75,11 @@ jobs:
             cp -R "$B/TeletextRescue.app" "pkg/$N/Teletext Rescue.app"
             mkdir -p "pkg/$N/Teletext Rescue.app/Contents/Resources"
             cp -R roms "pkg/$N/Teletext Rescue.app/Contents/Resources/"
+            mkdir -p "pkg/$N/tools" && cp -R cpp/tools/lab "pkg/$N/tools/"
           else
             cp $B/TeletextRescue pkg/$N/
             cp -R roms pkg/$N/
+            mkdir -p "pkg/$N/tools" && cp -R cpp/tools/lab "pkg/$N/tools/"
             cp icon.png pkg/$N/ 2>/dev/null || true
           fi
           chmod +x pkg/$N/trcli
@@ -135,6 +137,7 @@ jobs:
           cp LICENSE README.txt cpp/src/fonts/unifont-LICENSE.txt "$STAGE/"
           # the BBC Micro window needs MOS 1.20 and BASIC II (roms/README.md)
           mkdir -p "$STAGE/roms" && cp roms/os12.rom roms/basic2.rom "$STAGE/roms/"
+          mkdir -p "$STAGE/tools" && cp -R cpp/tools/lab "$STAGE/tools/"
           N=TeletextRescue-windows-${{ matrix.arch }}
           (cd dist && zip -r -9 ../$N.zip "$(basename "$STAGE")")
           cp cpp/build/liblegacy.a "$STAGE/"

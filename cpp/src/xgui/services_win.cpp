@@ -151,7 +151,7 @@ struct GuideWin : Win {
     void draw() override
     {
         header("StarSight", fmt("programme guide \xC2\xB7 %zu channels", chans.size()));
-        int b = header_buttons({"Now", "Export JSON\xE2\x80\xA6", "Text report"}, {80, 130, 120});
+        int b = header_buttons({"Now", "Export JSON\xE2\x80\xA6"}, {80, 130});
         if (b == 0) now();
         if (b == 1) {
             ResultPtr r = R;
@@ -159,11 +159,6 @@ struct GuideWin : Win {
                 std::string err, p = path_join(d, stem_path(ui::file_name(*r)) + ".json");
                 if (!ssExportJson(p, r->db, r.get(), err)) message("Export", err); else message("Export", "Written: " + p);
             });
-        }
-        if (b == 2) {
-            std::string s = summarize(*R) + "\n=== StarSight command log ===\n";
-            for (auto &l : R->db.log) s += l + "\n";
-            text_window("StarSight \xE2\x80\x94 " + ui::file_name(*R), "packets, repairs and every command received", replace_all(s, "\r\n", "\n"));
         }
         if (focused()) {
             if (key(ImGuiKey_UpArrow)) move(-1, 0);
@@ -356,11 +351,6 @@ struct CapWin : Win {
     void draw() override
     {
         header("CC captions", where);
-        if (header_buttons({"Text report"}, {120}) == 0) {
-            std::string s;
-            for (auto &x : R->captions) s += x + "\n";
-            text_window("CC captions \xE2\x80\x94 " + ui::file_name(*R), "every caption and text-mode line in the order received", s);
-        }
         for (size_t i = 0; i < svcs.size(); i++) {
             if (i) ImGui::SameLine();
             bool on = svcs[i] == cur;
@@ -400,7 +390,7 @@ struct CapWin : Win {
                     Rc cr{x0 + c * cellW, y0 + r * cellH, x0 + (c + 1) * cellW, y0 + (r + 1) * cellH};
                     fillr(cr, toCol(cell.bg, (cell.attr & kCcSemiBg) != 0));
                     if (cell.ch != U' ' && cell.ch != 0) {
-                        std::string ch = from_cp(cell.ch);
+                        std::string ch = to_utf8(std::u32string(1, cell.ch));
                         ImU32 fg = toCol(cell.fg, false);
                         text(cr.l + cellW * 0.5f, cr.t + (cellH - fs) * 0.4f, ch, fg, MONO, fs / px(1), CENTER);
                         if (cell.attr & kCcUnderline)
@@ -472,11 +462,6 @@ struct XdsWin : Win {
     void draw() override
     {
         header("XDS", "extended data services \xC2\xB7 line 21 field 2");
-        if (header_buttons({"Text report"}, {120}) == 0) {
-            std::string s;
-            for (auto &x : R->xds) s += x + "\n";
-            text_window("XDS \xE2\x80\x94 " + ui::file_name(*R), "every XDS packet in the order received", s);
-        }
         Rc top = take(px(140));
         float cw = std::max(px(300), top.w() * 2 / 5);
         Rc card{top.l, top.t, top.l + cw, top.b}, clock{card.r + px(10), top.t, top.r, top.b};
@@ -638,13 +623,6 @@ struct AmolWin : Win {
     void draw() override
     {
         header("AMOL", fmt("Nielsen automated measurement of lineups \xC2\xB7 line %d field %d", A->lineNo, A->field));
-        if (header_buttons({"Text report"}, {120}) == 0) {
-            std::string s;
-            for (auto &a : R->amol) for (auto &x : a.report) s += x + "\n";
-            s += "\n";
-            for (auto &a : R->amol) for (auto &t : a.stamps) s += ui::rec_time(t.frame / ui::frame_rate(*R)) + "  " + t.text() + (t.parityOk ? "" : "  (parity error, copies agree)") + "\n";
-            text_window("AMOL \xE2\x80\x94 " + ui::file_name(*R), "Nielsen AMOL I words, timestamps and other frame addresses", s);
-        }
         const AmolStamp *t = cur();
         Rc top = take(px(140));
         float cw = std::max(px(300), top.w() / 2);
@@ -961,12 +939,11 @@ struct GemWin : Win {
     void draw() override
     {
         header("Gemstar", shows.empty() ? std::string("VCR Plus+ / GUIDE Plus+ data") : fmt("programme guide \xC2\xB7 %zu programmes on %zu channels", shows.size(), all.size()));
-        int b = shows.empty() ? header_buttons({"Text report"}, {120}) + 3
-                              : header_buttons({"Home", fmt("%d hours", span / 60), busy ? "All channels" : "Busy channels", "Text report"}, {80, 100, 120, 120});
+        int b = shows.empty() ? -1
+                              : header_buttons({"Home", fmt("%d hours", span / 60), busy ? "All channels" : "Busy channels"}, {80, 100, 120});
         if (b == 0) home();
         if (b == 1) set_span(span >= 480 ? 120 : span * 2);
         if (b == 2) { busy = !busy; fit(); }
-        if (b == 3) text_window("Gemstar \xE2\x80\x94 " + ui::file_name(*R), "Type A packets, Type B guide data decrypted as Gemstar's own monitor program FREQCCD_ does it, then the raw words", ui::gemstar_text(*R));
         ImU32 gem = service_colour("Gemstar");
         Rc card = take(px(110));
         fillr(card, PANEL);
@@ -1184,7 +1161,7 @@ struct JtesWin : Win {
     void draw() override
     {
         header("Japanese teletext", sub);
-        int b = header_buttons({sound ? "Sound: on" : "Sound: off", "Play", "Export\xE2\x80\xA6", "Text report"}, {110, 70, 100, 110});
+        int b = header_buttons({sound ? "Sound: on" : "Sound: off", "Play", "Export\xE2\x80\xA6"}, {110, 70, 100});
         if (b == 0) { sound = !sound; if (sound) play(); else stop_sound(); }
         if (b == 1) { play(); show(0); }
         if (b == 2) {
@@ -1193,13 +1170,6 @@ struct JtesWin : Win {
                 int n = jtesExport(r->jtes, path_join(d, stem_path(ui::file_name(*r)) + "_jtes"));
                 message("Export", fmt("%d pages written (PNG, text, WAV for the tunes).", n));
             });
-        }
-        if (b == 3) {
-            std::string s;
-            for (auto &x : R->jtes.report) s += x + "\n";
-            s += "\n";
-            for (auto &p : R->jtes.pages) s += "=== " + jtesPageName(p) + "  " + p.title + "\n" + jtesText(p) + "\n\n";
-            text_window("Japanese teletext \xE2\x80\x94 " + ui::file_name(*R), "every page as text", s);
         }
         if (!frames.empty() && SDL_GetTicks() / 1000.0 >= frameAt) show(frame + 1);
         int n = (int)R->jtes.pages.size();

@@ -112,7 +112,6 @@ struct RecWin : Win {
         if (svc.empty()) wrapped(MUTED, "Nothing the program can decode\nwas found in this recording.");
         ImGui::EndChild();
         if (accent_button("Export everything decoded\xE2\x80\xA6", ImVec2(-1, 32))) export_all(R);
-        if (ImGui::Button("Report (text)", ImVec2(-1, 32))) open_service(R, Service{"Report", "", "", "", ui::ServiceWindow::Report, ""});
         ImGui::BeginDisabled(R->db.empty());
         if (ImGui::Button("Export StarSight JSON\xE2\x80\xA6", ImVec2(-1, 32))) {
             ResultPtr r = R;

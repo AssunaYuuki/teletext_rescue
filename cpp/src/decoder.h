@@ -84,6 +84,7 @@ struct DecodeResult {
     std::vector<std::string> timeCode;     // the time code line of ORT (line 6: 1 MHz burst + 25 symbols a second)
     std::vector<std::string> vpsReport;    // VPS (line 16): [0] = the headline, then everything the line tells (vpsAnalyse)
     std::vector<std::string> wss525Report; // WSS 525 / CGMS-A (IEC 61880 / EIA-J CPR-1204, NTSC line 20/283)
+    std::vector<std::string> labViews; // title, text and normalized traces separated by RS
     std::vector<std::string> extraVbiReport; // LaserDisc IEC 60857, GCR, short WST-clocked VBI cue/ID packets, D2-MAC
     std::vector<std::string> videocrypt;   // VideoCrypt I / II data lines: [0] = the headline, then the report (videocrypt.h)
     std::vector<std::string> antiope;      // Antiope (Didon) pages: [0] = the headline, then the report (antiope.h)

@@ -73,9 +73,9 @@ int bar_hit(RECT r, size_t n, POINT p, HWND ref)
 namespace {
 enum {
     ID_SEARCH = 100, ID_LIST, ID_SAVE, ID_EXPORT, ID_UNDO, ID_OPENHTML, ID_TAB_PAGE, ID_TAB_QUAL, ID_SQUASH, ID_WORDS, ID_VSQUASH,
-    ID_PREV, ID_PNUM, ID_NEXT, ID_VPREV, ID_VNEXT, ID_REVEAL, ID_FULL, ID_TV, ID_CODES, ID_PENCIL,
+    ID_PREV, ID_PNUM, ID_NEXT, ID_VPREV, ID_VNEXT, ID_REVEAL, ID_TV, ID_CODES, ID_PENCIL,
     ID_KEY0 = 130, ID_ACT0 = 140, ID_PAL0 = 160, ID_PAL2_0 = 180, ID_QLIST = 200,
-    M_SAVE = 1000, M_EXPORT, M_EXPORT_FULL, M_EXPORT_SRT, M_PNG, M_OPEN_FOLDER, M_CLOSE, M_SQUASH, M_WORDS, M_VSQUASH,
+    M_SAVE = 1000, M_EXPORT, M_EXPORT_FULL, M_EXPORT_SRT, M_PNG, M_OPEN_FOLDER, M_CLOSE, M_SQUASH, M_WORDS, M_VSQUASH, M_ORIGINAL_VERSIONS,
     M_CS0 = 1200, M_CS2_0 = 1300,
 };
 const COLORREF TT[8] = {RGB(0, 0, 0), RGB(255, 0, 0), RGB(0, 255, 0), RGB(255, 255, 0), RGB(0, 0, 255), RGB(255, 0, 255), RGB(0, 255, 255), RGB(255, 255, 255)};
@@ -106,9 +106,10 @@ struct TeletextWin : Window {
     std::string kpage, clean_note;
     int left_w = 0; bool dragging = false, tab_quality = false;
     Json quality;
-    HMENU menu = nullptr, csmenu = nullptr;
+    HMENU menu = nullptr, csmenu = nullptr, tools_menu = nullptr;
+    bool original_versions = false;
     HWND b_save, b_export, b_undo, b_html, b_squash, b_vsquash, b_words, msg, search, hint, list, tab_page, tab_qual;
-    HWND b_prev, pnum, b_next, b_vprev, vinfo, b_vnext, c_reveal, c_full, c_tv, c_codes, note;
+    HWND b_prev, pnum, b_next, b_vprev, vinfo, b_vnext, c_reveal, c_tv, c_codes, note;
     Screen screen; Chart chart;
     HWND keys_l, keys[5], keys_hint, acts[6], pal[14], pal_l1, pal_l2, pal2[7], c_pencil, stat, help;
     bool stroke = false, stroke_saved = false;   // a pencil stroke goes on (one undo step for all of it)
@@ -135,7 +136,9 @@ struct TeletextWin : Window {
         AppendMenuW(csmenu, MF_STRING | MF_GRAYED, 0, L"Second set (ESC code):");
         for (size_t i = 0; i < CS2.size(); i++) AppendMenuW(csmenu, MF_STRING, M_CS2_0 + i, W("   " + CS2[i].second).c_str());
         AppendMenuW(menu, MF_POPUP, (UINT_PTR)csmenu, L"Character set");
-        HMENU tm = CreatePopupMenu();
+        tools_menu = CreatePopupMenu();
+        HMENU tm = tools_menu;
+        AppendMenuW(tm, MF_STRING, M_ORIGINAL_VERSIONS, L"Edit original versions");
         AppendMenuW(tm, MF_STRING, M_SQUASH, L"Clean (Teletext Rescue) \x2192 clean.t42");
         AppendMenuW(tm, MF_STRING, M_VSQUASH, L"Squash (VHSTTX: V1 / V3 / Auto)\x2026");
         AppendMenuW(tm, MF_STRING, M_WORDS, L"Restore words\x2026");
@@ -154,7 +157,7 @@ struct TeletextWin : Window {
         tab_page = button(hwnd, ID_TAB_PAGE, "Page"); tab_qual = button(hwnd, ID_TAB_QUAL, "Tape quality");
         b_prev = button(hwnd, ID_PREV, "\xE2\x97\x80 page"); pnum = edit(hwnd, ID_PNUM, "", ES_CENTER); b_next = button(hwnd, ID_NEXT, "page \xE2\x96\xB6");
         b_vprev = button(hwnd, ID_VPREV, "\xE2\x97\x80"); vinfo = label(hwnd, "", 0, SS_CENTER | SS_CENTERIMAGE | SS_ENDELLIPSIS); b_vnext = button(hwnd, ID_VNEXT, "\xE2\x96\xB6");
-        c_reveal = button(hwnd, ID_REVEAL, "concealed text", BTN_CHECK); c_full = button(hwnd, ID_FULL, "complete page", BTN_CHECK); c_tv = button(hwnd, ID_TV, "as on a TV screen", BTN_CHECK); c_codes = button(hwnd, ID_CODES, "show control codes", BTN_CHECK);
+        c_reveal = button(hwnd, ID_REVEAL, "concealed text", BTN_CHECK); c_tv = button(hwnd, ID_TV, "as on a TV screen", BTN_CHECK); c_codes = button(hwnd, ID_CODES, "show control codes", BTN_CHECK);
         note = label(hwnd, ""); set_label_colour(note, ACCENT);
         Window::register_class(L"TRTtScreen", brBG);
         screen.app = this;
@@ -183,7 +186,7 @@ struct TeletextWin : Window {
     }
     std::vector<HWND> page_ctrls()
     {
-        std::vector<HWND> v = {b_prev, pnum, b_next, b_vprev, vinfo, b_vnext, c_reveal, c_full, c_tv, c_codes, note, screen.hwnd, keys_l, keys_hint, stat, help, pal_l1, pal_l2, c_pencil};
+        std::vector<HWND> v = {b_prev, pnum, b_next, b_vprev, vinfo, b_vnext, c_reveal, c_tv, c_codes, note, screen.hwnd, keys_l, keys_hint, stat, help, pal_l1, pal_l2, c_pencil};
         for (auto h : keys) v.push_back(h);
         for (auto h : acts) v.push_back(h);
         for (auto h : pal) v.push_back(h);
@@ -245,7 +248,7 @@ struct TeletextWin : Window {
             place(b_prev, S(hwnd, 72)); place(pnum, S(hwnd, 52), S(hwnd, 30)); place(b_next, S(hwnd, 72)); x += S(hwnd, 8);
             place(b_vprev, S(hwnd, 34)); place(vinfo, std::min(S(hwnd, 380), std::max(S(hwnd, 200), rw - (x - rx) - S(hwnd, 50))), bh); place(b_vnext, S(hwnd, 34));
             y += bh + S(hwnd, 4); x = rx;
-            place(c_reveal, tw(c_reveal) + S(hwnd, 6)); place(c_full, tw(c_full) + S(hwnd, 6)); place(c_tv, tw(c_tv) + S(hwnd, 6)); place(c_codes, tw(c_codes) + S(hwnd, 6));
+            place(c_reveal, tw(c_reveal) + S(hwnd, 6)); place(c_tv, tw(c_tv) + S(hwnd, 6)); place(c_codes, tw(c_codes) + S(hwnd, 6));
             MoveWindow(note, x + S(hwnd, 8), y + S(hwnd, 5), std::max(0, rx + rw - x - S(hwnd, 8)), S(hwnd, 20), TRUE);
             y += bh + S(hwnd, 4);
             int bottom_h = hk + ha + hp + h2 + S(hwnd, 44) + S(hwnd, 6);
@@ -357,10 +360,11 @@ struct TeletextWin : Window {
 
     // ---------------------------------------------------------------- navigation and view
     Page &page() { return pages[cur]; }
+    bool assembled_view() { return !original_versions && page().versions.size() > 1; }
     const std::vector<Version> &versions()
     {
         Page &pg = page();
-        if (!checked(c_full)) return pg.versions;
+        if (!assembled_view()) return pg.versions;
         auto it = full_cache.find(cur);
         if (it == full_cache.end()) it = full_cache.emplace(cur, P.full_versions(pg)).first;
         return it->second;
@@ -383,7 +387,12 @@ struct TeletextWin : Window {
     void step_ver(int d) { if (cur.empty()) return; size_t n = versions().size(); if (!n) return; ver = (ver + d + n) % n; draw(); }
     Version &snap_mut() { auto &V = page().versions; return V[std::min(ver, V.size() - 1)]; }
     const Version &snap() { auto &V = versions(); return V[std::min(ver, V.size() - 1)]; }
-    bool editable() { if (checked(c_full)) { status("the complete page is assembled from versions \xE2\x80\x94 untick \xE2\x80\x9C" "complete page\xE2\x80\x9D to edit"); return false; } return true; }
+    bool editable()
+    {
+        if (!assembled_view()) return true;
+        status("Choose Tools > Edit original versions to edit this page");
+        return false;
+    }
     Image current_image()
     {
         const Version &s = snap(); Page &pg = page();
@@ -896,7 +905,13 @@ struct TeletextWin : Window {
             case ID_VPREV: step_ver(-1); break; case ID_VNEXT: step_ver(1); break;
             case ID_REVEAL: case ID_TV: case ID_CODES: draw(); break;
             case ID_PENCIL: status(checked(c_pencil) ? "pencil: left button draws the mosaic pixels in its colour (the M buttons choose it, Ctrl+click or the middle button takes it from the page), right button erases anything; Ctrl+Z undoes a stroke" : "pencil off: click a character and type"); SetFocus(screen.hwnd); break;
-            case ID_FULL: ver = 0; draw(); break;
+            case M_ORIGINAL_VERSIONS:
+                original_versions = !original_versions;
+                ModifyMenuW(tools_menu, M_ORIGINAL_VERSIONS, MF_BYCOMMAND | MF_STRING, M_ORIGINAL_VERSIONS,
+                            original_versions ? L"View assembled pages" : L"Edit original versions");
+                ver = 0;
+                draw();
+                break;
             }
             return 0;
         }

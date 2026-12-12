@@ -4,7 +4,6 @@
 #include "xgui.h"
 #include "draw.h"
 #include "version.h"
-#include "release_update.h"
 #include "export.h"
 #include "finds.h"
 #include "nextview.h"
@@ -147,7 +146,6 @@ struct Dialog {
     bool input = false;
     char buf[256] = "";
     std::function<void(std::string)> got;
-    std::string details;
 };
 static std::deque<Dialog> g_dialogs;
 void message(const std::string &title, const std::string &text) { g_dialogs.push_back({title, text, {"OK"}, nullptr}); }
@@ -160,49 +158,6 @@ void choose(const std::string &title, const std::string &text, const std::vector
 static std::mutex g_cbmu;
 static std::vector<std::function<void()>> g_callbacks;
 static void post(std::function<void()> f) { std::lock_guard<std::mutex> l(g_cbmu); g_callbacks.push_back(std::move(f)); }
-
-struct UpdateRequest {
-    std::atomic<bool> done{false};
-    bool manual = false;
-    ReleaseUpdate release;
-};
-static std::shared_ptr<UpdateRequest> updateRequest;
-
-static void check_updates(bool manual)
-{
-    if (updateRequest) {
-        updateRequest->manual |= manual;
-        return;
-    }
-    auto request = std::make_shared<UpdateRequest>();
-    request->manual = manual;
-    updateRequest = request;
-    std::thread([request] {
-        request->release = checkReleaseUpdate();
-        request->done = true;
-    }).detach();
-}
-
-static void poll_updates()
-{
-    if (!updateRequest || !updateRequest->done) return;
-    auto request = std::exchange(updateRequest, {});
-    const auto &release = request->release;
-    if (release.status == UpdateStatus::Available) {
-        const bool direct = !release.assetUrl.empty();
-        std::string url = direct ? release.assetUrl : release.page;
-        choose("Update available", "Teletext Rescue " + release.tag.substr(1) + " is available.",
-               {direct ? "Download" : "Open release"}, [url = std::move(url)](int button) {
-                   if (button == 0 && !SDL_OpenURL(url.c_str()))
-                       message("Updates", "Could not open the browser.");
-               });
-        g_dialogs.back().details = release.notes.empty() ? "No release notes were published." : release.notes;
-    } else if (request->manual) {
-        message("Updates", release.status == UpdateStatus::Current
-                          ? "Teletext Rescue " TR_VERSION " is up to date."
-                          : "Could not check GitHub Releases. Check your connection and that curl is installed.");
-    }
-}
 struct DlgCtx { std::function<void(std::string)> then; };
 static void SDLCALL dlg_done(void *ud, const char *const *files, int)
 {
@@ -479,6 +434,13 @@ void open_service(const ResultPtr &r, const Service &s)
     case ServiceWindow::Teletext: teletext_window(r); break;
     case ServiceWindow::Data: data_window(r, s.dataKind); break;
     case ServiceWindow::Gemstar: gemstar_window(r); break;
+    case ServiceWindow::Nextview: {
+        if (!s.nextview) break;
+        std::string body;
+        for (const auto& line : nextviewText(*s.nextview)) body += line + "\n";
+        text_window("NexTView EPG", s.note, body);
+        break;
+    }
     case ServiceWindow::Jtes: jtes_window(r); break;
     case ServiceWindow::Vitc: {
         std::string t;
@@ -515,24 +477,26 @@ void open_service(const ResultPtr &r, const Service &s)
         text_window("Antiope \xE2\x80\x94 " + ui::file_name(*r), "French teletext pages", t);
         break;
     }
+    case ServiceWindow::Lab: {
+        std::string t;
+        for(auto& v:r->labViews) {
+            auto parts=split(v,'\x1e');
+            if(parts.size()>1) t+=parts[0]+"\n"+parts[1]+"\n\n";
+        }
+        text_window("VBI Lab",ui::file_name(*r),t);
+        break;
+    }
     case ServiceWindow::LegacyFile:
         if (ends_with_i(s.dataKind, ".txt")) text_window(s.name + " \xE2\x80\x94 " + ui::file_name(*r), s.note, read_text(s.dataKind));
         else open_path(s.dataKind);
         break;
-    case ServiceWindow::Nextview: {
-        std::string t;
-        if (s.nextview) for (auto &ln : nextviewText(*s.nextview)) t += ln + "\n";
-        text_window(s.name + " \xE2\x80\x94 " + ui::file_name(*r), s.note, t);
-        break;
-    }
-    case ServiceWindow::Report: text_window("Report \xE2\x80\x94 " + ui::file_name(*r), "everything the decoder found and did", ui::full_report(*r)); break;
     }
 }
 
 // ---------------------------------------------------------------- the main window
 static void open_vbi_dialog()
 {
-    open_file_dialog("VBI recording or stream", "vbi;tbc;flac;t42;t34;t33;ts;mts;m2ts", [](std::string f) { open_recording(f); });
+    open_file_dialog("VBI recording or stream", "vbi;tbc;flac;t42;t34;t33;ts;mts;m2ts;vanc", [](std::string f) { open_recording(f); });
 }
 static void open_packets_dialog()
 {
@@ -567,9 +531,7 @@ static void main_window()
         if (ImGui::BeginMenu("File")) {
             if (ImGui::MenuItem("Open .vbi recording\xE2\x80\xA6")) open_vbi_dialog();
             if (ImGui::MenuItem("Open teletext / NABTS packets (.t42, .t34, .t33)\xE2\x80\xA6")) open_packets_dialog();
-#ifdef __linux__
-            if (ImGui::MenuItem("Live VBI capture...")) live_vbi_window();
-#endif
+            if (ImGui::MenuItem("Live VBI capture (TV card / .vbi)\xE2\x80\xA6")) capture_window();
             if (ImGui::BeginMenu("Recent")) {
                 Json &rec = state()["recent"];
                 if (rec.size() == 0) ImGui::MenuItem("(empty)", nullptr, false, false);
@@ -607,7 +569,6 @@ static void main_window()
             ImGui::EndMenu();
         }
         if (ImGui::BeginMenu("Help")) {
-            if (ImGui::MenuItem("Check for updates…")) check_updates(true);
             if (ImGui::MenuItem("About Teletext Rescue"))
                 message("About", "Teletext Rescue " TR_VERSION "\n\nRecovers data hidden in the vertical blanking interval of VBI recordings:\n"
                                  "WST teletext (625 and 525 lines, DVB), Japanese teletext (JTES), NABTS / NAPLPS,\n"
@@ -627,14 +588,13 @@ static void main_window()
     ImGui::TextUnformatted("Teletext, programme guides, captions and data\nhidden in the vertical blanking interval");
     ImGui::PopStyleColor();
     ImGui::Dummy(ImVec2(0, 14));
-    if (accent_button("  Open .vbi recording\xE2\x80\xA6  ", ImVec2(260, 44))) open_vbi_dialog();
-    ImGui::SameLine(0, 12);
-    if (ImGui::Button("Open packets .t42 / .t34 / .t33\xE2\x80\xA6", ImVec2(280, 44))) open_packets_dialog();
-    ImGui::SameLine(0, 12);
-    if (ImGui::Button("Decode on: graphics card or processor\xE2\x80\xA6", ImVec2(340, 44))) pick_device(true, [](bool) {});
-#ifdef __linux__
-    if (ImGui::Button("Live VBI capture...", ImVec2(260, 36))) live_vbi_window();
-#endif
+    if (accent_button("  Open .vbi recording\xE2\x80\xA6  ", ImVec2(230, 44))) open_vbi_dialog();
+    ImGui::SameLine(0, 10);
+    if (ImGui::Button("Open .t42 / .t34 / .t33\xE2\x80\xA6", ImVec2(210, 44))) open_packets_dialog();
+    ImGui::SameLine(0, 10);
+    if (ImGui::Button("Live VBI capture\xE2\x80\xA6", ImVec2(175, 44))) capture_window();
+    ImGui::SameLine(0, 10);
+    if (ImGui::Button("Decode on: GPU / CPU\xE2\x80\xA6", ImVec2(195, 44))) pick_device(true, [](bool) {});
     ImGui::Dummy(ImVec2(0, 6));
     ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + 760);
     wrapped(MUTED, "A recording is examined automatically: the capture chip and format (bt8x8, cx88, saa713x, cx23885, ivtv/cx18, em28xx, 4fsc .tbc) "
@@ -702,7 +662,6 @@ static void draw_tasks()
         ImGui::SetNextWindowSize(ImVec2(640, 380), ImGuiCond_Appearing);
         ImGuiWindowClass wc;   // a window of its own, as the others
         wc.ViewportFlagsOverrideSet = ImGuiViewportFlags_NoAutoMerge;
-        wc.ParentViewportId = vp->ID;   // stays above the main window (see ConfigViewportsNoDefaultParent)
         ImGui::SetNextWindowClass(&wc);
         ImGui::Begin((t->title + "##task" + std::to_string((intptr_t)t.get())).c_str(), nullptr, ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoTitleBar);
         std::string step;
@@ -731,10 +690,8 @@ static void draw_tasks()
     }
 }
 
-static Uint32 g_dialog_window = 0;   // the system's window of the dialog open now, 0 if none
 static void draw_dialogs()
 {
-    g_dialog_window = 0;
     if (g_dialogs.empty()) return;
     Dialog &d = g_dialogs.front();
     std::string id = d.title + "##dlg";
@@ -742,19 +699,9 @@ static void draw_dialogs()
     ImGuiViewport *vp = ImGui::GetMainViewport();
     ImGui::SetNextWindowPos(ImVec2(vp->WorkPos.x + vp->WorkSize.x / 2, vp->WorkPos.y + vp->WorkSize.y / 2), ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
     if (ImGui::BeginPopupModal(id.c_str(), nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
-        g_dialog_window = (Uint32)(intptr_t)ImGui::GetWindowViewport()->PlatformHandle;
         ImGui::PushTextWrapPos(560);
         ImGui::TextUnformatted(d.text.c_str());
         ImGui::PopTextWrapPos();
-        if (!d.details.empty()) {
-            ImGui::TextUnformatted("What's new");
-            if (ImGui::BeginChild("##release_notes", ImVec2(560, 240), ImGuiChildFlags_Borders)) {
-                ImGui::PushTextWrapPos();
-                ImGui::TextUnformatted(d.details.c_str());
-                ImGui::PopTextWrapPos();
-            }
-            ImGui::EndChild();
-        }
         ImGui::Dummy(ImVec2(0, 8));
         int picked = -2;
         if (d.input) {
@@ -766,10 +713,7 @@ static void draw_dialogs()
         }
         for (size_t i = 0; i < d.opts.size(); i++)
             if (i == 0 ? accent_button(d.opts[i].c_str(), ImVec2(d.opts.size() > 1 ? 560 : 120, 0)) : ImGui::Button(d.opts[i].c_str(), ImVec2(560, 0))) picked = (int)i;
-        if (!d.details.empty()) {
-            ImGui::SameLine();
-            if (ImGui::Button("Later", ImVec2(120, 0))) picked = -1;
-        } else if (d.opts.size() > 1 && ImGui::Button("Cancel", ImVec2(560, 0))) picked = -1;
+        if (d.opts.size() > 1 && ImGui::Button("Cancel", ImVec2(560, 0))) picked = -1;
         if (d.input && picked == 0) {
             ImGui::CloseCurrentPopup();
             ImGui::EndPopup();
@@ -984,11 +928,6 @@ int run()
     io.ConfigViewportsNoAutoMerge = true;
     io.ConfigViewportsNoTaskBarIcon = false;
     io.ConfigViewportsNoDecoration = false;   // the system's own title bar, buttons and resizing
-#ifdef __APPLE__
-    // not children of the main window: macOS keeps the children of a window in the order they were attached, so one
-    // that was clicked became active but stayed under the others
-    io.ConfigViewportsNoDefaultParent = true;
-#endif
     setup_style(scale);
     setup_fonts(scale);
     ImGui_ImplSDL3_InitForOpenGL(g_window, g_gl);
@@ -1002,24 +941,18 @@ int run()
         if (loadResults(f, *res, err)) open_results(res);
         else fprintf(stderr, "TR_XOPEN: %s\n", err.c_str());
     }
-    if (!shot) check_updates(false);
     int frames = 0;
     while (!g_quit) {
-        poll_updates();
         SDL_Event e;
         while (SDL_PollEvent(&e)) {
             ImGui_ImplSDL3_ProcessEvent(&e);
             if (e.type == SDL_EVENT_QUIT) g_quit = true;
             if (e.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED && e.window.windowID == SDL_GetWindowID(g_window)) g_quit = true;
             if (e.type == SDL_EVENT_DROP_FILE && e.drop.data) open_recording(e.drop.data);
-#ifdef __APPLE__
-            // the system itself brings the clicked window to the front; an open dialog, which the other windows
-            // wait for, must not be left under it
-            // (macOS only, and only the dialog: on X11 raising also asks for the focus, answered later, so windows that
-            // raised themselves when focused gave it back and forth without end)
-            if (e.type == SDL_EVENT_WINDOW_FOCUS_GAINED && g_dialog_window && g_dialog_window != e.window.windowID)
-                if (SDL_Window *w = SDL_GetWindowFromID(g_dialog_window)) SDL_RaiseWindow(w);
-#endif
+            // a window of the program that the user clicks comes to the front, as on Windows (macOS keeps the windows
+            // of one parent in the order they were attached: the one clicked stayed under the others)
+            if (e.type == SDL_EVENT_WINDOW_FOCUS_GAINED && e.window.windowID != SDL_GetWindowID(g_window))
+                if (SDL_Window *w = SDL_GetWindowFromID(e.window.windowID)) SDL_RaiseWindow(w);
         }
         if (SDL_GetWindowFlags(g_window) & SDL_WINDOW_MINIMIZED) SDL_Delay(15);   // the other windows still work
         ImGui_ImplOpenGL3_NewFrame();
@@ -1037,7 +970,8 @@ int run()
         // the windows of their own: drawn by ImGui into theirs, then the main window's context again
         ImGui::UpdatePlatformWindows();
         ImGui::RenderPlatformWindowsDefault();
-        // a window just opened goes on top of the others
+        // a window just opened goes on top of the others (macOS attaches a new one right above the main window,
+        // under the windows opened before it)
         {
             static std::set<Uint32> shown;
             std::set<Uint32> now;

@@ -2,7 +2,7 @@
 // Bridge to the engine of the original Teletext Rescue (src/legacy, compiled inside namespace legacy).
 // Its 625-line machinery is used as is: format detection, the line map (WST PAL teletext, VPS, WSS,
 // Nagravision/Syster, SECAM identification, test signals), the teletext tape decoder and the
-// results folder "<recording>_vbi" (report.txt, report.json, teletext project, files per service).
+// results folder "<recording>_vbi" (decoder.cache, teletext project, files per service).
 #include "vbifile.h"
 #include <atomic>
 #include <functional>

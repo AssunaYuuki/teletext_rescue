@@ -340,7 +340,7 @@ Json vbi_auto(const std::string &src_in, bool again, Progress &pr) {
     if (res["format"].is_null()) {
         pr.log("Unknown recording format");
         Json r = Json::object(); r["file"] = orig; r["format"] = Json(); r["results"] = Json::array();
-        save_json(path_join(rep_dir, "report.json"), r);
+        save_json(path_join(rep_dir, "decoder.cache"), r);
         return r;
     }
     for (auto &L : res["lines"].a) {
@@ -681,11 +681,10 @@ Json vbi_auto(const std::string &src_in, bool again, Progress &pr) {
     lines.push_back(results.size() ? "Results:" : "Nothing that the program can decode was found.");
     for (auto &r : results.a) lines.push_back("  " + r["service"].str() + ": " + r["path"].str() + (r.has("note") ? " \xE2\x80\x94 " + r["note"].str() : ""));
     std::string txt; for (auto &l : lines) txt += l + "\n";
-    write_text(path_join(rep_dir, "report.txt"), txt);
     Json rep = Json::object();
     rep["file"] = orig; rep["format"] = fmtname; if (orig != src) rep["unpacked"] = src; rep["probe"] = res; rep["results"] = results; rep["vits"] = vt;
     Json vtj = Json::array(); for (auto &l : vt_text) vtj.push(l); rep["vits_text"] = vtj;
-    save_json(path_join(rep_dir, "report.json"), rep, 1);
+    save_json(path_join(rep_dir, "decoder.cache"), rep, 1);
     pr.log(txt);
     return rep;
 }
@@ -693,7 +692,7 @@ Json vbi_auto(const std::string &src_in, bool again, Progress &pr) {
 std::string nabts_stream_of(const std::string &file, Progress &pr) {
     std::string f = abspath(file);
     if (ends_with_i(f, ".t33")) return f;
-    Json R = load_json(path_join(vbi_report_dir(f), "report.json"), Json());
+    Json R = load_json(path_join(vbi_report_dir(f), "decoder.cache"), Json());
     if (R.is_null() || R["results"].is_null()) R = vbi_auto(f, false, pr);
     for (auto &r : R["results"].a) if (r.get_str("kind") == "t33" && exists(r.get_str("path"))) return r.get_str("path");
     throw std::runtime_error("there is no NABTS teletext in " + basename(f));

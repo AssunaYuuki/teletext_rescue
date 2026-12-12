@@ -268,6 +268,51 @@ struct Capture::Impl {
     IMediaControl* amc = nullptr;
     IBasicAudio* aba = nullptr;
 
+    AudioMeter meter;
+    Grab audioCallback;
+    IBaseFilter *cardTap=nullptr,*deviceTap=nullptr;
+    IAMTVAudio *tvAudio=nullptr;
+
+    // Tap PCM before the renderer, so muting the speakers does not mute the meter.
+    HRESULT renderAudio(IGraphBuilder *graph,ICaptureGraphBuilder2 *builder,
+                        IBaseFilter *src,IBaseFilter *renderer,IBaseFilter *&tap) {
+        meter.reset();
+        IGrabber* grab=nullptr;
+        CoCreateInstance(kSampleGrabber,nullptr,CLSCTX_INPROC_SERVER,IID_IBaseFilter,(void**)&tap);
+        if(tap && SUCCEEDED(tap->QueryInterface(kIID_ISampleGrabber,(void**)&grab))){
+            AM_MEDIA_TYPE mt{};
+            mt.majortype=MEDIATYPE_Audio;
+            mt.subtype=MEDIASUBTYPE_PCM;
+            mt.formattype=FORMAT_WaveFormatEx;
+            if(SUCCEEDED(grab->SetMediaType(&mt)) && SUCCEEDED(graph->AddFilter(tap,L"Audio monitor"))){
+                HRESULT hr=builder->RenderStream(&PIN_CATEGORY_CAPTURE,&MEDIATYPE_Audio,src,tap,renderer);
+                if(SUCCEEDED(hr)){
+                    AM_MEDIA_TYPE media{};
+                    if(SUCCEEDED(grab->GetConnectedMediaType(&media))){
+                        if(media.formattype==FORMAT_WaveFormatEx && media.pbFormat && media.cbFormat>=16){
+                            auto f=(WAVEFORMATEX*)media.pbFormat;
+                            int rate=f->nSamplesPerSec,channels=f->nChannels,bits=f->wBitsPerSample;
+                            if(f->nBlockAlign==channels*(bits/8)){
+                                audioCallback.fn=[this,rate,channels,bits](IMediaSample* sample){
+                                    BYTE *p=nullptr;
+                                    if(SUCCEEDED(sample->GetPointer(&p)))
+                                        meter.feed(p,sample->GetActualDataLength(),rate,channels,bits);
+                                };
+                                grab->SetCallback(&audioCallback,0);
+                            }
+                        }
+                        freeType(media);
+                    }
+                    release(grab);
+                    return hr;
+                }
+                graph->RemoveFilter(tap);
+            }
+        }
+        release(grab);release(tap);
+        return builder->RenderStream(&PIN_CATEGORY_CAPTURE,&MEDIATYPE_Audio,src,nullptr,renderer);
+    }
+
     void applyMute()
     {
         for (IBasicAudio* b : {ba, aba}) if (b) b->put_Volume(mute ? -10000 : 0);
@@ -285,13 +330,14 @@ struct Capture::Impl {
             ALLOCATOR_PROPERTIES ap{}; ap.cBuffers = 8; ap.cbBuffer = 48000 * 4 / 25; ap.cbAlign = -1; ap.cbPrefix = -1;
             bn->SuggestAllocatorProperties(&ap); bn->Release();
         }
-        if (FAILED(cg->RenderStream(&PIN_CATEGORY_CAPTURE, &MEDIATYPE_Audio, cap, nullptr, arend))) { gb->RemoveFilter(arend); release(arend); return; }
+        if (FAILED(renderAudio(gb,cg,cap,arend,cardTap))) { gb->RemoveFilter(arend); release(arend); return; }
         arend->QueryInterface(IID_IBasicAudio, (void**)&ba);
         applyMute();
     }
     void removeCardAudio()
     {
         release(ba);
+        if(cardTap){if(gb)gb->RemoveFilter(cardTap);release(cardTap);}
         if (arend) { if (gb) gb->RemoveFilter(arend); release(arend); }
     }
     // a sound card input, in its own graph, while the capture runs
@@ -316,7 +362,7 @@ struct Capture::Impl {
                 ALLOCATOR_PROPERTIES ap{}; ap.cBuffers = 8; ap.cbBuffer = 48000 * 4 / 25; ap.cbAlign = -1; ap.cbPrefix = -1;
                 bn->SuggestAllocatorProperties(&ap); bn->Release();
             }
-            ok = SUCCEEDED(acg->RenderStream(&PIN_CATEGORY_CAPTURE, &MEDIATYPE_Audio, src, nullptr, nullptr));
+            ok = SUCCEEDED(renderAudio(agb,acg,src,nullptr,deviceTap));
         }
         release(acg); src->Release();
         if (ok) {
@@ -330,7 +376,7 @@ struct Capture::Impl {
     void stopDeviceAudio()
     {
         if (amc) amc->Stop();
-        release(aba); release(amc); release(agb);
+        release(aba); release(amc); release(agb); release(deviceTap);
     }
 
     // a .vbi file instead of a card
@@ -379,7 +425,7 @@ struct Capture::Impl {
         running = false; connected = false;
         stopDeviceAudio(); removeCardAudio();
         release(vgrab); release(vnull); release(pgrab); release(pnull);
-        release(xb); release(tuner); release(dec); release(cap); release(mc); release(cg); release(gb);
+        release(tvAudio); release(xb); release(tuner); release(dec); release(cap); release(mc); release(cg); release(gb);
         inputPins.clear(); outVideo = outAudio = -1;
     }
 
@@ -506,6 +552,10 @@ struct Capture::Impl {
         // another range of lines per field (data outside 7-22): setVbiLines(), or TR_VBI_LINES=a-b
         unsigned a = vbiFirst, b = vbiLast;
         if (!a) if (const char* e = getenv("TR_VBI_LINES")) sscanf(e, "%u-%u", &a, &b);
+        auto* native = (KS_VBIINFOHEADER*)chosen.pbFormat;
+        const bool extended = !vbi525(native) && native->SamplesPerLine==1440 &&
+            std::abs(double(native->SamplingFrequency)-27000000.)<2000;
+        if (a && b==a+19 && !extended) a=b=0;
         bool otherLines = a && b >= a;
         if (otherLines) {
             auto* h = (KS_VBIINFOHEADER*)chosen.pbFormat;
@@ -537,6 +587,16 @@ struct Capture::Impl {
         }
         if (!viaTee) {
             hr = gb->ConnectDirect(vp, gin, &chosen);
+            if (FAILED(hr) && extended && a==3 && b==22) {
+                // Preserve the bottom of the field if 20 rows are unsupported.
+                for (unsigned first : {4u,5u}) {
+                    native->StartLine=first;
+                    native->BufferSize=native->StrideInBytes*(23-first)*2;
+                    chosen.lSampleSize=native->BufferSize;
+                    hr=gb->ConnectDirect(vp,gin,&chosen);
+                    if(SUCCEEDED(hr))break;
+                }
+            }
             if (FAILED(hr)) hr = gb->Connect(vp, gin);
         }
         release(gin);
@@ -563,12 +623,14 @@ struct Capture::Impl {
         // 18 lines a field asked for (Lines..., e.g. 5-22): the 18-line layouts of the same sampling, so a
         // recording opens as cx88-pal / cx23885-pal (the first line is written next to it in <recording>.lines)
         if (!is525 && fieldLines == 18 && (bt8x8 || srcBytes == 1440)) lay = bt8x8 ? VbiFormat::Cx88Pal : VbiFormat::Cx23885Pal;
+        if (!is525 && !bt8x8 && srcBytes==1440 && fieldLines==19) lay=VbiFormat::Saa713xPal19;
+        if (!is525 && !bt8x8 && srcBytes==1440 && fieldLines==20) lay=VbiFormat::Saa713xPal20;
         // 17 lines from line 7 (AVerMedia SAA7134 / SAA7130 PAL): one empty line above -> 6-23, the 18-line layout
         padTop = !is525 && !bt8x8 && srcBytes == 1440 && fieldLines == 17 && h->StartLine == 7 ? 1 : 0;
         if (padTop) lay = VbiFormat::Cx23885Pal;
         // a layout set by hand: the same bytes a line and at least the card's lines a field (padded above)
         padLay = 0;
-        if (wantLay != VbiFormat::Unknown) {
+        if (wantLay != VbiFormat::Unknown && wantLay != VbiFormat::Saa713xPal20) {
             VbiGeometry fg = formatGeometry(wantLay);
             const int bytes = bt8x8 ? 2048 : srcBytes, lf = fg.linesPerFrame / 2;
             if (fg.lineBytes == bytes && lf >= fieldLines + padTop) { lay = wantLay; padLay = lf - fieldLines - padTop; }
@@ -591,6 +653,8 @@ struct Capture::Impl {
         frame.assign((size_t)g.frameBytes(), 0);
         have1 = false; nextField = 1;
         info = fmt_info(h);
+        if (otherLines && (h->StartLine!=a || h->EndLine!=b))
+            info="requested "+std::to_string(a)+"-"+std::to_string(b)+", received "+info;
         if (btShift) info += ", lines moved " + std::to_string(btShift) + " samples to the Linux bttv place";
         freeType(chosen);
         // the picture (optional: VBI works without it)
@@ -747,6 +811,7 @@ bool Capture::open(int index, std::string& err)
     d->gb->QueryInterface(IID_IMediaControl, (void**)&d->mc);
     d->cg->FindInterface(&LOOK_UPSTREAM_ONLY, nullptr, d->cap, IID_IAMCrossbar, (void**)&d->xb);
     d->cg->FindInterface(&LOOK_UPSTREAM_ONLY, nullptr, d->cap, IID_IAMTVTuner, (void**)&d->tuner);
+    d->cg->FindInterface(&LOOK_UPSTREAM_ONLY,nullptr,d->cap,IID_IAMTVAudio,(void**)&d->tvAudio);
     d->cap->QueryInterface(IID_IAMAnalogVideoDecoder, (void**)&d->dec);
     if (d->xb) {
         long no = 0, ni = 0;
@@ -882,6 +947,25 @@ bool Capture::bt8x8() const { return d->bt8x8; }
 bool Capture::cardAudio() const { return d->cardAud; }
 const std::string& Capture::audio() const { return d->audioSrc; }
 bool Capture::audioPlaying() const { return d->running && (d->ba || d->amc); }
+LiveSound Capture::soundStatus(bool pollTuner) const
+{
+    LiveSound s;
+    if(!d->running || isFile() || d->audioSrc.empty()){
+        s.mode=isFile()?"VBI file / no audio":d->audioSrc.empty()?"Sound off":"Stopped";
+        return s;
+    }
+    s=d->meter.get();
+    if(!audioPlaying())s.mode="Audio unavailable";
+    if(pollTuner && d->audioSrc=="card" && d->tvAudio && isTunerInput(input())){
+        LONG flags=0;
+        if(d->tvAudio->GetAvailableTVAudioModes(&flags)==S_OK){
+            if((flags&AMTVAUDIO_MODE_LANG_A) && (flags&AMTVAUDIO_MODE_LANG_B))s.tuner="TV: Dual";
+            else if(flags&AMTVAUDIO_MODE_STEREO)s.tuner="TV: Stereo";
+            else if(flags&AMTVAUDIO_MODE_MONO)s.tuner="TV: Mono";
+        }
+    }
+    return s;
+}
 bool Capture::muted() const { return d->mute; }
 void Capture::setMute(bool m) { d->mute = m; d->applyMute(); }
 
@@ -912,7 +996,8 @@ void Capture::setVbiLines(int first, int last)
 std::pair<int, int> Capture::vbiLines() const
 {
     if (!d->fieldLines) return {0, 0};
-    return {d->g.firstLine, d->g.firstLine + d->fieldLines + d->padTop + d->padLay - 1};
+    const int first=d->g.firstLine+d->padTop+d->padLay;
+    return {first,first+d->fieldLines-1};
 }
 
 bool Capture::hasTuner() const { return d->tuner != nullptr; }
@@ -923,6 +1008,7 @@ bool Capture::locked() const { long l = 0; if (d->dec) d->dec->get_HorizontalLoc
 bool Capture::run(std::string& err)
 {
     if (d->running) return true;
+    d->meter.reset();
     if (!d->filePath.empty()) {
         d->nFields = 0; d->nLost = 0; d->nLoops = 0;
         d->fileRun = true;

@@ -163,79 +163,13 @@ static int norpak26Cli(const std::vector<std::string>& args)
     return 0;
 }
 
-#ifdef __linux__
-#include "linux_live.h"
-#include <charconv>
-#include <chrono>
-#include <thread>
-
-static constexpr char captureUsage[] =
-    "trcli --capture <out.vbi> [--seconds N] [--device /dev/vbiN|N|/dev/dvb/adapterN/demux0:PID]\n"
-    "trcli --capture-list\n"
-    "  Record raw VBI (V4L2 read/MMAP) or DVB teletext PES, and companion .t42 streams (defaults: 60 s, /dev/vbi0).\n";
-
-static int captureCli(const std::vector<std::string>& args)
-{
-    if (args.size() == 2 && args[1] == "--help") { fputs(captureUsage, stdout); return 0; }
-    if (args.size() < 2 || args[1].empty() || args[1][0] == '-') { fputs(captureUsage, stderr); return 1; }
-    const std::string& out = args[1];
-    int seconds = 60;
-    std::string device = "/dev/vbi0";
-    for (size_t i = 2; i < args.size(); i += 2) {
-        const auto& opt = args[i];
-        if (opt != "--seconds" && opt != "--device") {
-            fprintf(stderr, "unsupported Linux capture option: %s\n%s", opt.c_str(), captureUsage);
-            return 1;
-        }
-        if (i + 1 >= args.size() || args[i + 1].empty() || args[i + 1][0] == '-') {
-            fprintf(stderr, "%s requires a value\n%s", opt.c_str(), captureUsage);
-            return 1;
-        }
-        const auto& value = args[i + 1];
-        if (opt == "--seconds") {
-            const char* end = value.data() + value.size();
-            auto result = std::from_chars(value.data(), end, seconds);
-            if (result.ec != std::errc{} || result.ptr != end || seconds < 1) {
-                fprintf(stderr, "--seconds requires a positive whole number, got '%s'\n", value.c_str());
-                return 1;
-            }
-        } else {
-            device = value.find_first_not_of("0123456789") == std::string::npos ? "/dev/vbi" + value : value;
-        }
-    }
-
-    LinuxLiveCapture cap;
-    std::string err;
-    if (!cap.start(device, err)) { fprintf(stderr, "cannot start capture on %s: %s\n", device.c_str(), err.c_str()); return 1; }
-    LiveDecoder& dec = cap.decoder();
-    if (!cap.record(out, err)) { cap.stop(); fprintf(stderr, "cannot record: %s\n", err.c_str()); return 1; }
-    printf("recording %s to %s for %d seconds\n", device.c_str(), out.c_str(), seconds);
-    const auto start = std::chrono::steady_clock::now();
-    for (int s = 0; s < seconds && cap.running(); ++s) {
-        std::this_thread::sleep_until(start + std::chrono::seconds(s + 1));
-        if ((s + 1) % 5 == 0 || s + 1 == seconds) {
-            printf("%3d s  %lld frames\n", s + 1, (long long)dec.recordedFrames());
-            fflush(stdout);
-        }
-    }
-    const bool stoppedEarly = !cap.running();
-    const std::string captureError = cap.error();
-    cap.stop();
-    cap.record("", err);
-    const auto frames = dec.recordedFrames();
-    if (stoppedEarly || !captureError.empty()) {
-        fprintf(stderr, "capture on %s stopped: %s\n", device.c_str(), captureError.empty() ? "device stopped unexpectedly" : captureError.c_str());
-        return 1;
-    }
-    if (!frames) { fprintf(stderr, "no raw VBI frames recorded from %s\n", device.c_str()); return 1; }
-    printf("written %s (+ .t42)\n", out.c_str());
-    return 0;
-}
-#endif
-
+#if defined(_WIN32) || defined(__linux__)
 #ifdef _WIN32
 #include <windows.h>
 #include <objbase.h>
+#else
+#include <strings.h>
+#endif
 #include "capture.h"
 
 // trcli --replay <rec.vbi> [--format key]: a recording through the live decoder -> <rec>.t42 and
@@ -285,7 +219,7 @@ static int replayCli(const std::vector<std::string>& args)
     start = std::clamp<int64_t>(start, 0, g.frames);
     int64_t n = g.frames - start;
     if (limit >= 0) n = std::min(n, limit);
-    LiveDecoder dec;
+    LiveDecoder dec; dec.enableLab();
     dec.reset(g);
     dec.setManual(manual);
     for (auto& f : forces) dec.setLineForce(f.first, (int)f.second);
@@ -365,7 +299,9 @@ static int replayCli(const std::vector<std::string>& args)
 
 static int captureCli(const std::vector<std::string>& args)
 {
+#ifdef _WIN32
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+#endif
     auto devs = captureDevices();
     if (args[0] == "--capture-list") {
         for (size_t i = 0; i < devs.size(); i++) printf("%zu  %s%s\n", i, devs[i].name.c_str(), devs[i].vbi ? "  (raw VBI)" : "");
@@ -393,7 +329,7 @@ static int captureCli(const std::vector<std::string>& args)
             if (devs[i].vbi) { device = (int)i; break; }
     if (device < 0 || device >= (int)devs.size()) { fprintf(stderr, "no capture card with a raw VBI pin\n"); return 1; }
     Capture cap;
-    LiveDecoder dec;
+    LiveDecoder dec; dec.enableLab();
     std::string err;
     if (!cap.open(device, err)) { fprintf(stderr, "cannot open %s: %s\n", devs[device].name.c_str(), err.c_str()); return 1; }
     if (input >= 0) cap.setInput(input);
@@ -407,7 +343,11 @@ static int captureCli(const std::vector<std::string>& args)
     if (!standard.empty()) {
         bool found = false;
         for (auto& st : captureStandards())
+#ifdef _WIN32
             if (_strnicmp(st.name, standard.c_str(), standard.size()) == 0 && (cap.standards() & st.bit)) {
+#else
+            if (strncasecmp(st.name, standard.c_str(), standard.size()) == 0 && (cap.standards() & st.bit)) {
+#endif
                 printf("standard %s%s\n", st.name, cap.setStandard(st.bit) ? "" : " (refused by the card)");
                 found = true;
                 break;
@@ -420,7 +360,13 @@ static int captureCli(const std::vector<std::string>& args)
     cap.onFrame = [&](const uint8_t* f) { dec.push(f, cap.geom().frameBytes()); };
     // --video-top N: the luma of the top N rows of every picture frame -> <out>.top (u16 w, u16 N, then rows)
     FILE* top = nullptr;
-    if (videoTop > 0) top = _wfopen(widen(out + ".top").c_str(), L"wb");
+    if (videoTop > 0) {
+#ifdef _WIN32
+        top = _wfopen(widen(out + ".top").c_str(), L"wb");
+#else
+        top = fopen((out + ".top").c_str(), "wb");
+#endif
+    }
     std::mutex topMu;
     if (top)
         cap.onVideo = [&](const uint8_t* p, int w, int h, int stride) {
@@ -438,7 +384,7 @@ static int captureCli(const std::vector<std::string>& args)
     printf("VBI: %s\n", cap.vbiInfo().c_str());
     if (!dec.record(out, err)) { fprintf(stderr, "cannot record: %s\n", err.c_str()); cap.stop(); return 1; }
     for (int s = 1; s <= seconds; s++) {
-        Sleep(1000);
+        std::this_thread::sleep_for(std::chrono::seconds(1));
         if (s % 5 && s != seconds) continue;
         LiveSnapshot sn;
         dec.snapshot(sn, 0);
@@ -460,6 +406,8 @@ static int captureCli(const std::vector<std::string>& args)
     return 0;
 }
 
+#endif // defined(_WIN32) || defined(__linux__)
+#ifdef _WIN32
 // trcli --follow <rec.vbi> [--format key] [--seconds N] [--out dir] [--idle S]: the recording read as it grows.
 // The frames that came since the last look go through the live decoder (the same voting over the copies of a
 // page as the capture window); every few hundred frames the ready pages are written as clean text to <out>,
@@ -486,7 +434,7 @@ static int followCli(const std::vector<std::string>& args)
     if (!fi || fb <= 0) { fprintf(stderr, "cannot open %s\n", in.c_str()); return 1; }
     if (out.empty()) out = in.substr(0, in.find_last_of('.')) + "_live";
     std::filesystem::create_directories(std::filesystem::u8path(out));
-    LiveDecoder dec;
+    LiveDecoder dec; dec.enableLab();
     dec.reset(g);
     dec.setGpu(true);
     std::vector<uint8_t> frame((size_t)fb);
@@ -641,7 +589,7 @@ int main(int argc, char** argv)
 #endif
     if (args.empty()) {
         printf("Teletext Rescue " TR_VERSION " - trcli\n"
-               "usage: trcli <capture.vbi> [--gpu] [--format tbc|bttv|cx88|saa7134|cx23885|em28xx|ivtv]\n"
+               "usage: trcli <capture.vbi|.tbc|.t42|.ts|.vanc> [--gpu] [--format tbc|bttv|cx88|saa7134|cx23885|em28xx|ivtv]\n"
                "             [--threads N] [--frames N] [--unverified] [--again] [--reunpack] [--clean] [--squash v1|v3|auto|aggressive|...]\n"
                "             [--repair noise=30,dropout=50,align=40,...]\n"
                "       trcli --channels <rec.vbi> [<rec2.vbi> ...] [--out dir] [--cpu] [--no-decode] [--no-keep] [--scan-only]\n"
@@ -650,27 +598,16 @@ int main(int argc, char** argv)
                "  .flac recordings are unpacked once to x_vbi/x.vbi next to them; --reunpack does it again\n"
                "  a recording decoded before opens from <recording>_vbi/results.trc; --again decodes it again\n"
                "             [--import old.json] [--json out.json] [--text out.txt]\n");
-#ifdef __linux__
-        fputs(captureUsage, stdout);
-#endif
         return 1;
     }
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__linux__)
     // trcli --capture <out.vbi> [--seconds N] [--device I] [--input I] [--channel N] [--standard S]: record from a capture
     // card without the window (the live decoder writes <out>.vbi and <out>.t42); --capture-list shows cards
     if (!args.empty() && (args[0] == "--capture" || args[0] == "--capture-list")) return captureCli(args);
     if (!args.empty() && args[0] == "--replay") return replayCli(args);
+#endif
+#ifdef _WIN32
     if (!args.empty() && args[0] == "--follow") return followCli(args);
-#elif defined(__linux__)
-    if (args[0] == "--capture") return captureCli(args);
-    if (args[0] == "--capture-list") {
-        auto devs = LinuxLiveCapture::listDevices();
-        if (devs.empty()) { printf("no V4L2 raw VBI (/dev/vbi*) or DVB (/dev/dvb/*) devices found\n"); return 0; }
-        for (size_t i = 0; i < devs.size(); i++)
-            printf("%zu  %s  %s%s\n", i, devs[i].path.c_str(), devs[i].name.c_str(),
-                   devs[i].dvb ? "  (DVB)" : devs[i].streaming ? "  (V4L2 MMAP)" : "  (V4L2 read)");
-        return 0;
-    }
 #endif
     if (!args.empty() && args[0] == "--norpak26") return norpak26Cli(args);
     if (!args.empty() && args[0] == "--split") return splitCli(args);

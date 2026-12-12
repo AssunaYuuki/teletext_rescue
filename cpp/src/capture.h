@@ -3,6 +3,7 @@
 // KS_VBIINFOHEADER, e.g. Behold TV / SAA713x / SAA7231, Hauppauge, bt8x8 WDM drivers) and the
 // video picture, input selection through the crossbar, the TV standard and the tuner channel.
 #include "vbifile.h"
+#include "audio_meter.h"
 #include <functional>
 #include <memory>
 #include <string>
@@ -75,6 +76,7 @@ public:
     void setAudio(const std::string& source);   // rebuilds the graph when the card's own sound comes or goes
     const std::string& audio() const;
     bool audioPlaying() const;
+    LiveSound soundStatus(bool pollTuner=true) const;
     void setMute(bool m);
     bool muted() const;
 

@@ -2,6 +2,7 @@
 // what the program reads); a .vbi recording is examined in a progress window and its results open in
 // the "What is in" window and one window per service.
 #include "version.h"
+#include "legacy_bridge.h"
 #include "gui_app.h"
 #include "nextview.h"
 #include <cstring>
@@ -24,6 +25,7 @@
 #include <thread>
 
 namespace ui {
+#include "gui_lab.inc"
 
 int pick_epg(HWND owner, HWND button, const std::vector<Service>& guides)
 {
@@ -58,6 +60,7 @@ void open_service(HWND owner, const ResultPtr &r, const Service &s)
     case ServiceWindow::Antiope: antiope_window(owner, r); break;
     case ServiceWindow::Tvinform: tvinform_window(owner, r); break;
     case ServiceWindow::Finds: finds_window(owner, r); break;
+    case ServiceWindow::Lab: show_lab(owner,r); break;
     case ServiceWindow::LegacyFile:
         if (ends_with_i(s.dataKind, ".txt")) text_window(owner, s.name + " \xE2\x80\x94 " + file_name(*r), s.note, read_text(s.dataKind));
         else open_path(s.dataKind);
@@ -74,7 +77,6 @@ void open_service(HWND owner, const ResultPtr &r, const Service &s)
         text_window(owner, "VITC time code \xE2\x80\x94 " + file_name(*r), "time code of the tape, read from the VBI; captions are timed by it", t);
         break;
     }
-    case ServiceWindow::Report: text_window(owner, "Report \xE2\x80\x94 " + file_name(*r), "everything the decoder found and did", full_report(*r)); break;
     }
 }
 
@@ -405,7 +407,7 @@ struct RecWin : Window {
     ResultPtr R;
     std::vector<Service> svc;
     std::vector<Service> guides;
-    HWND h_title, h_sub, h_head, map_h, res_h, b_report, b_json, b_export, b_close, b_lines; std::vector<HWND> rbtn, rnote;
+    HWND h_title, h_sub, h_head, map_h, res_h, b_json, b_export, b_close, b_lines; std::vector<HWND> rbtn, rnote;
     HWND b_epg = nullptr;
     RECT mapr{}, resr{};
     bool dvb = false;                       // a DVB transport stream: its tables where a recording shows its lines
@@ -569,7 +571,7 @@ struct RecWin : Window {
         switch (m) {
         case WM_CREATE: {
             dark_window(hwnd);
-            dvb = isDvb(*R);
+            dvb = R->slicerName=="NICAM 728" || isDvb(*R) || R->slicerName=="SDI VANC";
             if (!dvb) build_rows();
             svc = services_of(*R);
             guides = epg_services(R.get(), svc);
@@ -582,7 +584,9 @@ struct RecWin : Window {
                     if (l.rfind("length by the clock", 0) == 0) len = "length " + l.substr(l.rfind(' ') + 1);
                     if (l.rfind("MPEG transport stream", 0) == 0) pk = l.substr(l.find(':') + 2);
                 }
-                h_sub = label(hwnd, "DVB transport stream" + (len.empty() ? "" : " \xC2\xB7 " + len) + (pk.empty() ? "" : " \xC2\xB7 " + pk) + fmt(" \xC2\xB7 read in %.1f s", R->totalSeconds));
+                if (R->slicerName=="NICAM 728") h_sub=label(hwnd,"NICAM 728 / digital audio");
+                else if (R->slicerName=="SDI VANC") h_sub=label(hwnd,"SDI ancillary data / unpacked 10-bit");
+                else h_sub = label(hwnd, "DVB transport stream" + (len.empty() ? "" : " \xC2\xB7 " + len) + (pk.empty() ? "" : " \xC2\xB7 " + pk) + fmt(" \xC2\xB7 read in %.1f s", R->totalSeconds));
             } else
             h_sub = label(hwnd, fmt("%s \xC2\xB7 %lld frames \xC2\xB7 %.0f min %02.0f s \xC2\xB7 %s \xC2\xB7 %.0f s", formatName(R->geom.format),
                                     (long long)R->geom.frames, floor(secs / 60), fmod(secs, 60), R->slicerName.c_str(), R->totalSeconds));
@@ -595,7 +599,7 @@ struct RecWin : Window {
                 SendMessageW(h_head, WM_SETFONT, (WPARAM)font(hwnd, 10, true), TRUE);
                 set_label_colour(h_head, ACCENT2);
             }
-            map_h = label(hwnd, dvb ? "DVB stream" : "VBI lines"); SetPropW(map_h, L"card", (HANDLE)1); SendMessageW(map_h, WM_SETFONT, (WPARAM)font(hwnd, 12, true), TRUE);
+            map_h = label(hwnd, R->slicerName=="NICAM 728" ? "NICAM 728" : R->slicerName=="SDI VANC" ? "SDI VANC" : dvb ? "DVB stream" : "VBI lines"); SetPropW(map_h, L"card", (HANDLE)1); SendMessageW(map_h, WM_SETFONT, (WPARAM)font(hwnd, 12, true), TRUE);
             res_h = label(hwnd, "Results"); SetPropW(res_h, L"card", (HANDLE)1); SendMessageW(res_h, WM_SETFONT, (WPARAM)font(hwnd, 12, true), TRUE);
             b_epg = button(hwnd, 54, epg_button_text(guides.size()));
             EnableWindow(b_epg, !guides.empty());
@@ -606,7 +610,6 @@ struct RecWin : Window {
                 rnote.push_back(n); i++;
             }
             if (rbtn.empty()) { HWND n = label(hwnd, "Nothing the program can decode\nwas found in this recording."); SetPropW(n, L"card", (HANDLE)1); set_label_colour(n, MUTED); rnote.push_back(n); }
-            b_report = button(hwnd, 50, "Report (text)");
             b_json = button(hwnd, 51, "Export StarSight JSON\xE2\x80\xA6");
             b_export = button(hwnd, 52, "Export everything decoded\xE2\x80\xA6", BTN_ACCENT);
             EnableWindow(b_json, !R->db.empty());
@@ -629,11 +632,10 @@ struct RecWin : Window {
             MoveWindow(b_lines, mapr.right - cp - S(hwnd, 170), mapr.top + cp - S(hwnd, 2), S(hwnd, 170), S(hwnd, 28), TRUE);
             MoveWindow(res_h, resr.left + cp, resr.top + cp, rw - 2 * cp - S(hwnd, 110), S(hwnd, 24), TRUE);
             MoveWindow(b_epg, resr.right - cp - S(hwnd, 102), resr.top + cp - S(hwnd, 2), S(hwnd, 102), S(hwnd, 28), TRUE);
-            // report, export and close sit at the bottom of the column
+            // export and close sit at the bottom of the column
             int by = resr.bottom - cp - S(hwnd, 32);
             MoveWindow(b_close, resr.left + cp, by, rw - 2 * cp, S(hwnd, 32), TRUE); by -= S(hwnd, 40);
             MoveWindow(b_json, resr.left + cp, by, rw - 2 * cp, S(hwnd, 32), TRUE); by -= S(hwnd, 40);
-            MoveWindow(b_report, resr.left + cp, by, rw - 2 * cp, S(hwnd, 32), TRUE); by -= S(hwnd, 40);
             MoveWindow(b_export, resr.left + cp, by, rw - 2 * cp, S(hwnd, 32), TRUE);
             int ry = resr.top + cp + S(hwnd, 32);
             int avail = std::max(0, by - S(hwnd, 8) - ry);
@@ -698,7 +700,6 @@ struct RecWin : Window {
         case WM_COMMAND: {
             int id = LOWORD(w);
             if (id == IDCANCEL) DestroyWindow(hwnd);
-            else if (id == 50) open_service(hwnd, R, Service{"Report", "", "", "", ServiceWindow::Report, ""});
             else if (id == 53) lines_window(hwnd, R);
             else if (id == 54) {
                 const int selected = pick_epg(hwnd, b_epg, guides);
@@ -860,9 +861,9 @@ struct App : Window {
     // contents, so a file of any name opens (GitHub issue 4: "...The Fall.ts.del")
     void menu_ts()
     {
-        std::string f = open_file(hwnd, "DVB stream", {{"DVB transport stream", "*.ts;*.mts;*.m2ts;*.trp;*.tp;*.del"}, {"All files", "*.*"}});
+        std::string f = open_file(hwnd, "DVB stream", {{"DVB transport stream", "*.ts;*.mts;*.m2ts;*.vanc;*.trp;*.tp;*.del"}, {"All files", "*.*"}});
         if (f.empty()) return;
-        if (!ts_packet_size(f)) { ask(hwnd, "DVB stream", "This file is not an MPEG transport stream (no sync bytes 0x47 every 188 / 192 / 204 bytes):\n" + f, MB_ICONERROR); return; }
+        if (!ends_with_i(f, ".vanc") && !ts_packet_size(f)) { ask(hwnd, "DVB stream", "This file is not an MPEG transport stream (no sync bytes 0x47 every 188 / 192 / 204 bytes):\n" + f, MB_ICONERROR); return; }
         open_vbi(f);
     }
     void menu_packets()
@@ -872,7 +873,7 @@ struct App : Window {
     }
     void menu_vbi()
     {
-        std::string f = open_file(hwnd, "VBI recording", {{"VBI recording or DVB stream", "*.vbi;*.tbc;*.flac;*.t42;*.t34;*.t33;*.ts;*.mts;*.m2ts"}, {"All files", "*.*"}});
+        std::string f = open_file(hwnd, "VBI recording", {{"VBI, DVB or NICAM", "*.vbi;*.tbc;*.flac;*.t42;*.t34;*.t33;*.ts;*.mts;*.m2ts;*.vanc;*.nicam"}, {"NICAM 728 bitstream","*.nicam"}, {"All files", "*.*"}});
         if (!f.empty()) open_vbi(f);
     }
     // what decodes the recording: the graphics card (OpenCL) or the processor; the choice can be remembered
@@ -994,7 +995,7 @@ struct App : Window {
     void show_results(const ResultPtr &r)
     {
         for (auto &s : services_of(*r))
-            if (s.window != ServiceWindow::Sign || !r->silentRadio.empty()) open_service(hwnd, r, s);
+            if ((s.window != ServiceWindow::Lab || r->slicerName=="NICAM 728") && (s.window != ServiceWindow::Sign || !r->silentRadio.empty())) open_service(hwnd, r, s);
         recording_window(hwnd, r);
         // recordings started from the start screen show up in "Recent"
         show_start();

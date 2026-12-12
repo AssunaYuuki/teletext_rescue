@@ -506,7 +506,6 @@ std::string datacast_export(const std::string &src, const std::string &out, std:
         L.push_back(fmt("  %03X: %4d packets, line ", abusy[i], v.packets) + join_ints(std::vector<int>(v.lines.begin(), v.lines.end()), "/") + (num_or_none(v.repeat_s) == "None" ? ", does not repeat" : ", repeats every " + num_or_none(v.repeat_s) + " s"));
     }
     std::string txt; for (auto &l : L) txt += l + "\n";
-    write_text(path_join(out, "report.txt"), txt);
     // packets.json
     {
         Json j = Json::object(); j["source"] = basename(src);

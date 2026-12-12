@@ -5,6 +5,8 @@
 //   Line kinds: valid teletext packets or 608 pairs name a line; otherwise the clock rate the
 //   zero crossings lock to (zc_coherence of the original program's probe).
 #include "live.h"
+#include "teleinf_analog.inc"
+#include "lab.h"
 #include "vbiextra.h"
 #include "decoder.h"
 #include "nlteletext.h"
@@ -468,7 +470,9 @@ void LiveDecoder::startProbe()
     for (size_t i = 0; i < acc_.size(); i++) if (acc_[i].kind == "WST teletext" && acc_[i].good > 0.2) ttLines.insert((int)i);
     for (int i = 0; i < 64; i++) probeForce_[i] = lineForce_[i];
     const int lineOff = g_.firstLine - baseFirstLine_;   // Sync: the lines numbered otherwise than the card does
-    probe_ = std::thread([this, frames, fmtS, fieldUnits, byRow, off2, ttLines, firstFrame, lineOff] {
+    auto idlSample=std::move(labIdl_);
+    labIdl_.clear();
+    probe_ = std::thread([this, idlSample=std::move(idlSample), frames, fmtS, fieldUnits, byRow, off2, ttLines, firstFrame, lineOff, labGeom=g_] {
         lowPriority(true);
         std::map<int, std::string> kinds;
         try {
@@ -504,6 +508,22 @@ void LiveDecoder::startProbe()
                     const int64_t fb = g_.frameBytes();
                     try { find525(path, fb ? (int64_t)frames->size() / fb : 0, firstFrame, names); } catch (...) { if (getenv("TR_DEBUG")) fprintf(stderr, "find525: exception\n"); }
                     lap("525-line services");
+                }
+                if (labEnabled_) {
+                    DecodeResult result; result.path=path; result.geom=labGeom;
+                    result.geom.storedPerField=result.geom.skipLines=0;
+                    auto labDir=path_join(filesDir(),"lab_live");
+                    for(auto& [tv,k]:kinds) for(int j=0;j<labGeom.linesPerFrame;++j)
+                        if(tvLineOf(labGeom,j)==tv) { LineInfo l; l.index=j; l.kind=k; result.lines.push_back(l); }
+                    make_dirs(labDir);
+                    write_file(path_join(labDir,"sample.t42"),idlSample);
+                    analyzeLab(result,DecodeOptions{},labDir,true);
+                    if(result.labViews.empty())
+                        result.labViews.push_back(std::string("Status\x1e")+(result.log.empty()?"VBI Lab unavailable":result.log.back()));
+                    result.path="Live - frame "+std::to_string(firstFrame);
+                    auto latest=std::make_shared<DecodeResult>(std::move(result));
+                    std::lock_guard<std::mutex> lk(mu_);
+                    labLatest_=std::move(latest);
                 }
                 for (auto& kv : names) kinds[kv.first] = kv.second;
                 std::remove(path.c_str());
@@ -593,11 +613,14 @@ void LiveDecoder::reset(const VbiGeometry& g)
     pageTx_.clear();
     pending_.clear();
     session_.clear();
+    teleinf_={};
     for (auto& m : lineMode_) m = kLiveLineAuto;
     for (auto& m : lineForce_) m = 0;
     for (int& o : open_) o = -1;
     rowOrder_ = {};
     hasHeader_ = false; service_.clear(); cc_.clear(); charset_.clear(); charsetAt_ = -1000;
+    ccTextMode_[0] = ccTextMode_[1] = false; ccChan_ = 0;
+    ccTrigBuf_[0].clear(); ccTrigBuf_[1].clear(); liveTriggers_.clear();
     ni_ = -1; ttLevel_ = 10; for (int& ml : magLevel_) ml = 10; headerWords_.clear(); headerPages_.clear(); lastHeaderText_.clear();
     stores_.clear(); chanKey_.clear(); viewKey_.clear(); chanPackets_.clear(); chanVpsName_.clear(); chanStation_.clear(); chanCountry_.clear();
     epg_ = En300708Scanner();
@@ -628,7 +651,7 @@ void LiveDecoder::reset(const VbiGeometry& g)
     tviLive_.clear();
     tviGrid_.clear(); tviGridWords_.clear();
     tvi3Slicers_.clear(); tvi3Live_ = TviStream(); tvi3Lines_.clear();
-    tviFinds_.clear();
+    tviFinds_.clear(); labLatest_.reset(); labIdl_.clear();
     norpakFiles_.clear();
     norpakChunk_ = 0;
     norpakLines_.clear();
@@ -754,8 +777,20 @@ void LiveDecoder::feedAt(const uint8_t* frame, int64_t sourceFrame)
             o.wst = o.raw = false;
         }
     last_.assign(frame, frame + g_.frameBytes());
+    for(int l=0;l<L;++l){
+        auto& o=out[l];
+        if(o.wst || o.raw)teleinf_.packet(o.wst?o.pk:o.rpk,frames_);
+        if(g_.pal && !g_.fmt && g_.lineBytes==1440 && std::abs(g_.lineSamples-1728)<1 &&
+           l<64 && lineMode_[l]!=kLiveLineOff && (!manual_ || lineForce_[l]==(int)LineForce::Teletext625))
+            teleinf_.analog(frame+size_t(l)*1440,frames_);
+    }
     ring_.emplace_back(frame, frame + g_.frameBytes());
     if (ring_.size() > 125) ring_.pop_front();
+    if (labEnabled_ && g_.pal && labIdl_.size()<1024*1024)
+        for (auto& o : out) if(o.wst || o.raw) {
+            auto pkt=o.wst?o.pk:o.rpk;
+            if(ham::fix[pkt[1]]==15 || (ham::fix[pkt[1]]==0 && ham::fix[pkt[0]]<8)) labIdl_.insert(labIdl_.end(),pkt,pkt+42);
+        }
     if (frames_ - probeAt_ >= 125 && ring_.size() >= 100 && !probing_) startProbe();
     for (int l = 0; l < L; l++) {
         if (out[l].wst) {
@@ -1122,6 +1157,7 @@ void LiveDecoder::bentGive(const std::vector<uint8_t>& pk, bool first, bool iden
     for (size_t i = 0; i + 42 <= pk.size(); i += 42) {
         const uint8_t* p = &pk[i];
         packet(p, identifyFromHeader);
+        teleinf_.packet(p,frames_);
         session_.insert(session_.end(), p, p + 42);
         chanPackets_.insert(chanPackets_.end(), p, p + 42);
         if (t42_ && fwrite(p, 1, 42, t42_) == 42) t42Packets_++;
@@ -2593,11 +2629,33 @@ void LiveDecoder::cc(int a, int b)
     a &= 0x7F; b &= 0x7F;
     if (a == 0 && b == 0) return;
     auto newline = [&] { if (!cc_.empty() && cc_.back() != '\n') cc_ += '\n'; };
+    auto flushTrig = [&](int ch) {
+        auto& buf = ccTrigBuf_[ch & 1];
+        if (buf.find('<') != std::string::npos && buf.find('>') != std::string::npos) {
+            extractTriggersFromText(buf, ch ? "ATVEF/WebTV (T2)" : "ATVEF/WebTV (T1)", frames_, liveTriggers_, true);
+            if (liveTriggers_.size() > 64) liveTriggers_.erase(liveTriggers_.begin());
+        }
+        buf.clear();
+    };
     if (a >= 0x10 && a <= 0x1F) {
         bool repeat = a == ccLast_[0] && b == ccLast_[1];
         ccLast_[0] = a; ccLast_[1] = b;
         if (repeat) return;   // control codes are sent twice
-        if ((a & 0x77) == 0x14 && (b == 0x2C || b == 0x2F || b == 0x2D)) newline();
+        int ch = (a & 0x08) ? 1 : 0;
+        ccChan_ = ch;
+        if ((a & 0x77) == 0x14) {
+            if (b == 0x2A || b == 0x2B) { // TR / RTD: Text mode (ATVEF/WebTV lives in T2)
+                if (b == 0x2A) flushTrig(ch);
+                ccTextMode_[ch] = true;
+            } else if (b == 0x20 || b == 0x25 || b == 0x26 || b == 0x27 || b == 0x29 || b == 0x2F) {
+                if (ccTextMode_[ch]) flushTrig(ch);
+                ccTextMode_[ch] = false;
+            }
+            if (b == 0x2C || b == 0x2F || b == 0x2D) {
+                if (ccTextMode_[ch] && b == 0x2D) flushTrig(ch);
+                newline();
+            }
+        }
         else if (b >= 0x40) newline();   // preamble address code: a new row
         else if ((a & 0x77) == 0x11 && b >= 0x30 && b <= 0x3F) {
             char32_t c = cc_special(b);
@@ -2605,8 +2663,21 @@ void LiveDecoder::cc(int a, int b)
         }
     } else {
         ccLast_[0] = ccLast_[1] = -1;
-        for (int c : {a, b})
-            if (c >= 0x20) cc_ += (char)c;
+        for (int c : {a, b}) {
+            if (c >= 0x20) {
+                if (ccTextMode_[ccChan_]) {
+                    auto& buf = ccTrigBuf_[ccChan_];
+                    buf += (char)c;
+                    if (c == ']' && buf.find('<') != std::string::npos) {
+                        extractTriggersFromText(buf, ccChan_ ? "ATVEF/WebTV (T2)" : "ATVEF/WebTV (T1)", frames_, liveTriggers_, true);
+                        if (liveTriggers_.size() > 64) liveTriggers_.erase(liveTriggers_.begin());
+                        if (buf.size() > 256) buf.clear();
+                    } else if (buf.size() > 512) buf.erase(0, buf.size() - 256);
+                } else {
+                    cc_ += (char)c;
+                }
+            }
+        }
     }
     if (cc_.size() > 4000) cc_.erase(0, cc_.size() - 3000);
 }
@@ -2728,6 +2799,11 @@ void LiveDecoder::snapshot(LiveSnapshot& s, int page, bool listAllPages)
         take();
     }
     s.captions = cc_;
+    s.triggers = liveTriggers_;
+    if (!liveTriggers_.empty()) {
+        if (!s.captions.empty() && s.captions.back() != '\n') s.captions += '\n';
+        s.captions += "[ATVEF] " + triggerLine(liveTriggers_.back());
+    }
     s.packetsPerSecond = 0;
     if (rate_.size() > 1) {
         double fr = (double)(rate_.back().first - rate_.front().first);

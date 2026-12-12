@@ -6,6 +6,7 @@
 #include "nabts/teletext.h"
 #include "wst_row_order.h"
 #include "biznestext.h"
+#include "teleinf.h"
 #include "ttdata.h"
 #include "teledata.h"
 #include "eurodata.h"
@@ -22,6 +23,7 @@
 #include "vbirepair.h"
 #include "onyxlive.h"
 #include "en300708.h"
+#include "textservices.h"
 #include <atomic>
 #include <array>
 #include <condition_variable>
@@ -133,6 +135,7 @@ struct LiveSnapshot {
     int teletextLevel = 10;                     // highest teletext level seen on this channel (10/15/25/35)
     size_t t42Packets = 0;                      // packets written to the .t42 of the recording
     std::string captions;                       // CC1 text, last lines
+    std::vector<VbiTrigger> triggers;           // ATVEF / WebTV interactive triggers (Line 21 T1/T2)
     std::string vps, wss;                       // the VPS label (line 16) and WSS (line 23) read, "" = none
     // the top rows of the picture (line 23 of field 1 and 336 of field 2, luma): the lines after the VBI window
     // of cards that stop at 22 / 335 (Behold, SAA7231). picWss = WSS read on it in the last 2 s; rows 2.. are the
@@ -205,6 +208,10 @@ public:
     // what decodes the teletext lines of the live capture: the processor (as always) or the graphics card (OpenCL),
 // where the lines of a frame whose packet starts alike go to the card in one call. Off = the processor
 void setGpu(bool on);
+    std::shared_ptr<DecodeResult> labSnapshot() { std::lock_guard<std::mutex> lk(mu_); return labLatest_; }
+    TeleinfView teleinfSnapshot() { std::lock_guard<std::mutex> lk(mu_); return teleinf_.view; }
+    int teleinfCount() { std::lock_guard<std::mutex> lk(mu_); return teleinf_.view.count(); }
+    void enableLab() { labEnabled_=true; }
 bool gpuActive();                            // the card took the work (a kernel was built)
     int64_t gpuFrames() const { return gpuFrames_; }   // frames whose teletext lines the card read
 // how many top rows of the picture are kept and shown with the VBI lines (1..8; 2 = lines 23 / 336 as before).
@@ -301,6 +308,7 @@ private:
     void packet(const uint8_t* p, bool identifyFromHeader = true);   // 42 bytes after the framing code
     void closePage(int m);           // the page being received in magazine m is complete
     std::vector<uint8_t> session_;   // all packets of the session (under mu_)
+    TeleinfDecoder teleinf_;
     std::atomic<int> lineMode_[64] = {};
     std::atomic<int> lineForce_[64] = {};
     std::atomic<bool> manual_{false};
@@ -426,6 +434,10 @@ private:
     WstRowOrder rowOrder_;
     std::string cc_;
     int ccLast_[2] = {-1, -1};
+    bool ccTextMode_[2] = {false, false};
+    int ccChan_ = 0;
+    std::string ccTrigBuf_[2];
+    std::vector<VbiTrigger> liveTriggers_;
     std::vector<std::pair<int64_t, size_t>> rate_;   // frame, packets so far (for packets per second)
     std::shared_ptr<LivePrior> master_;               // the MLSE channel model shared by the lines
     double off_ = -1;                                 // packet start shared by the teletext lines
@@ -584,6 +596,9 @@ private:
     std::string t33_;                        // Norpak packets of the session (probe thread only)
     std::string scratchPath(const std::string& suffix);
     std::string filesDir_;                   // under mu_
+    std::atomic<bool> labEnabled_{false};
+    std::vector<uint8_t> labIdl_;
+    std::shared_ptr<DecodeResult> labLatest_;
     std::vector<Find> tviFinds_;             // under mu_
     std::vector<TviFile> norpakFiles_;       // the files of the last Norpak pass (probe thread only)
     std::vector<std::string> norpakBeacons_; // its source beacon lines
