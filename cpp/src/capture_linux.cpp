@@ -240,11 +240,11 @@ struct Capture::Impl {
         geom.linesPerFrame = v4l2Count[0] + v4l2Count[1];
         geom.lineRate = pal ? 15625.0 : (15734.265734);
         geom.lineSamples = (double)v4l2Rate / geom.lineRate;
-        geom.fastRate = pal ? 6937500.0 : 5727272.727;
+        geom.fastRate = pal ? 444.0 : 364.0;
         geom.firstLine = v4l2Start[0];
         geom.tvFirst[0] = v4l2Start[0];
         geom.tvFirst[1] = v4l2Start[1] ? v4l2Start[1] : (v4l2Start[0] + (pal ? 313 : 263));
-        geom.format = wantLayout != VbiFormat::Unknown ? wantLayout : (pal ? VbiFormat::Saa713xPal : VbiFormat::Bttv);
+        geom.format = wantLayout != VbiFormat::Unknown ? wantLayout : (pal ? VbiFormat::Saa713xPal : VbiFormat::Bt8x8);
         connLayout = geom.format;
 
         vbiInfoStr = fmt("V4L2 lines %d-%d / %d-%d, %.2f MHz, %u samples%s",
