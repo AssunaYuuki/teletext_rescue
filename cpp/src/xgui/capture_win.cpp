@@ -284,7 +284,7 @@ struct LiveCaptureWin : Win {
             if (ImGui::BeginTabItem("VBI Lines")) {
                 for (const auto &ln : snap.lines) {
                     std::string row = fmt("L%3d F%d  %-16s  %.0f%%  (%d pk)",
-                                          ln.tvLine, ln.field, ln.kind.c_str(), ln.rate * 100.0, ln.packets);
+                                          ln.lineNo, ln.field, ln.kind.c_str(), ln.good * 100.0, ln.packets);
                     if (!ln.vitc.empty()) row += "  VITC " + ln.vitc;
                     ImGui::TextUnformatted(row.c_str());
                 }

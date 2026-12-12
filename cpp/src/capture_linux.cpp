@@ -421,6 +421,7 @@ bool Capture::cardAudio() const { return false; }
 void Capture::setAudio(const std::string& s) { d->audioSrc = s; }
 const std::string& Capture::audio() const { return d->audioSrc; }
 bool Capture::audioPlaying() const { return false; }
+LiveSound Capture::soundStatus(bool) const { return {}; }
 void Capture::setMute(bool m) { d->muted = m; }
 bool Capture::muted() const { return d->muted; }
 
