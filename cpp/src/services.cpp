@@ -19,6 +19,32 @@ double frame_rate(const DecodeResult &r) { return r.geom.pal ? 25.0 : 30000.0 / 
 
 std::string file_name(const DecodeResult &r) { return basename(r.path); }
 
+bool has_starsight_guide(const DecodeResult* r)
+{
+    return r && (!r->db.programs.empty() || !r->db.showLists.empty());
+}
+
+bool has_gemstar_guide(const DecodeResult* r)
+{
+    return r && std::any_of(r->gemstar.begin(), r->gemstar.end(), [](const auto& stream) { return !stream.shows.empty(); });
+}
+
+std::vector<Service> epg_services(const DecodeResult* r, const std::vector<Service>& services)
+{
+    std::vector<Service> guides;
+    for (const auto& s : services) if (s.nextview) guides.push_back(s);
+    if (has_starsight_guide(r))
+        guides.push_back({"StarSight", "StarSight", "", "", ServiceWindow::StarSight, ""});
+    if (has_gemstar_guide(r))
+        guides.push_back({"Gemstar GUIDE Plus+", "Gemstar", "", "", ServiceWindow::Gemstar, ""});
+    return guides;
+}
+
+std::string epg_button_text(size_t count)
+{
+    return count ? fmt("EPG (%zu)%s", count, count > 1 ? " \xE2\x96\xBE" : "") : "EPG";
+}
+
 std::vector<int> led_glyph(char32_t ch) { return srGlyph(ch); }
 
 // Gemstar lines: report, then every message with its time
@@ -47,6 +73,7 @@ std::string full_report(const DecodeResult &r)
     std::string s = replace_all(summarize(r), "\r\n", "\n");
     if (!r.vitcReport.empty()) s += "\n=== VITC time code ===\n" + join(r.vitcReport);
     if (!r.wss525Report.empty()) s += "\n=== WSS 525 / CGMS-A (IEC 61880 / CPR-1204) ===\n" + join(r.wss525Report);
+    if (!r.extraVbiReport.empty()) s += "\n=== Additional VBI services ===\n" + join(r.extraVbiReport);
     s += "\n=== Closed captions ===\n" + join(captionsTimed(r));
     s += "\n=== XDS ===\n" + join(r.xds);
     if (!r.triggers.empty()) {
@@ -72,8 +99,9 @@ std::vector<Service> services_of(const DecodeResult &r)
     std::map<std::string, std::map<int, std::set<int>>> where;   // kind -> line -> fields
     std::vector<std::string> order;
     for (auto &li : r.lines) {
-        if (!where.count(li.kind)) order.push_back(li.kind);
-        where[li.kind][li.lineNo].insert(li.field);
+        std::string key = li.kind.rfind("AMOL", 0) == 0 ? "AMOL (Nielsen)" : li.kind;
+        if (!where.count(key)) order.push_back(key);
+        where[key][li.lineNo].insert(li.field);
     }
     auto where_text = [&](const std::string &k) {
         std::string s;
@@ -115,9 +143,25 @@ std::vector<Service> services_of(const DecodeResult &r)
                      (r.teletext.level.empty() ? "" : " \xC2\xB7 " + r.teletext.level) +
                      (r.teletext.service.empty() ? "" : " \xC2\xB7 " + r.teletext.service);
         } else if (k.rfind("AMOL", 0) == 0) {
-            size_t n = 0; for (auto &a : r.amol) n += a.stamps.size();
-            s.name = "AMOL (Nielsen)"; s.kind = "AMOL"; s.window = ServiceWindow::Amol;
-            s.note = n ? fmt("%zu seconds of station clock", n) : "frame counter and data words";
+            size_t n = 0;
+            int64_t w2 = 0;
+            bool has1 = false, has2 = false;
+            for (auto &a : r.amol) {
+                bool is2 = !a.report.empty() && a.report[0].rfind("AMOL II", 0) == 0;
+                if (is2) { has2 = true; w2 += a.words; }
+                else { has1 = true; n += a.stamps.size(); }
+            }
+            s.kind = "AMOL"; s.window = ServiceWindow::Amol;
+            if (has2 && !has1) {
+                s.name = "AMOL II (Nielsen)";
+                s.note = fmt("%lld words (96 bits @ 2.00 Mbit/s)", (long long)w2);
+            } else if (has1 && has2) {
+                s.name = "AMOL I + II (Nielsen)";
+                s.note = (n ? fmt("%zu s station clock", n) : std::string("AMOL I")) + fmt(" + AMOL II (%lld words)", (long long)w2);
+            } else {
+                s.name = "AMOL (Nielsen)";
+                s.note = n ? fmt("%zu seconds of station clock", n) : "frame counter and data words";
+            }
         } else if (k == "VITC time code") {
             s.name = "VITC time code"; s.kind = "VITC"; s.window = ServiceWindow::Vitc;
             s.note = r.vitc.empty() ? "no readable code" : r.vitc.front().text() + " .. " + r.vitc.back().text();
@@ -141,13 +185,15 @@ std::vector<Service> services_of(const DecodeResult &r)
             size_t n = 0; for (auto &g : r.gemstar) n += g.messages.size();
             s.name = "Gemstar (VCR Plus+ / Guide Plus+)"; s.kind = "Gemstar"; s.window = ServiceWindow::Gemstar;
             s.note = fmt("%zu distinct messages, 2x and 1x", n);
-        } else if (k == "NABTS" || k == "WST teletext" || k.rfind("Encrypted datacast", 0) == 0) {
+        } else if (k == "NABTS" || k == "WST teletext" || k.rfind("Encrypted datacast", 0) == 0 || k.rfind("Wink Interactive TV", 0) == 0) {
+            const bool isWink = k.rfind("Wink Interactive TV", 0) == 0;
             char want = k == "NABTS" ? 'N' : k == "WST teletext" ? 'W' : 'X';
             size_t n = 0; for (auto &p : r.fastPackets) n += p.kind == want;
-            s.dataKind = want == 'N' ? "NABTS" : want == 'W' ? "WST teletext" : "framing 2D";
-            s.name = want == 'X' ? "Encrypted datacast (framing 2D)" : k; s.kind = want == 'N' ? "NABTS" : want == 'W' ? "WST teletext" : "encrypted datacast";
+            s.dataKind = want == 'N' ? "NABTS" : want == 'W' ? "WST teletext" : isWink ? "Wink Interactive TV" : "framing 2D";
+            s.name = isWink ? "Wink Interactive TV (55 55 2D)" : (want == 'X' ? "Encrypted datacast (framing 2D)" : k);
+            s.kind = want == 'N' ? "NABTS" : want == 'W' ? "WST teletext" : "encrypted datacast";
             s.window = ServiceWindow::Data;
-            s.note = fmt("%zu packets at 5.73 Mbit/s", n);
+            s.note = isWink ? fmt("%zu packets · %zu text lines", n, r.fastText.size()) : fmt("%zu packets at 5.73 Mbit/s", n);
             if (want == 'W' && r.teletext.pages > 0) {
                 s.name = "WST teletext pages"; s.window = ServiceWindow::Teletext;
                 s.note = fmt("%d pages, %d versions", r.teletext.pages, r.teletext.subpages) +
@@ -174,6 +220,11 @@ std::vector<Service> services_of(const DecodeResult &r)
     // files and texts of their own (ТВ-информ files and documents, «Бизнес-Текст» catalogue): first
     {
         auto fs = findsOf(r);
+        for (const auto& f : fs) {
+            if (f.nextview)
+                out.insert(out.begin(), {"NexTView EPG", "EPG", f.where, f.service + " \xC2\xB7 " + f.status,
+                                         ServiceWindow::Nextview, "", f.nextview});
+        }
         if (!fs.empty()) {
             size_t files = 0, got = 0, texts = 0;
             for (auto &f : fs) { files += f.kind == Find::File || f.kind == Find::Announced; got += f.kind == Find::File; texts += f.kind == Find::Text; }

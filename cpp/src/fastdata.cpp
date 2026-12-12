@@ -324,6 +324,99 @@ FastReport fdReport(const std::vector<FastPacket>& pk)
         wst++;
     }
 
+    // Check whether framing-2D (kind 'X') packets are actually LSB-first NABTS-style
+    // Wink Communications Interactive TV (55 55 2D + 5 Hamming-8/4 header bytes + 26 payload bytes).
+    auto rev8 = [](uint8_t x) -> uint8_t {
+        x = (uint8_t)(((x & 0xF0) >> 4) | ((x & 0x0F) << 4));
+        x = (uint8_t)(((x & 0xCC) >> 2) | ((x & 0x33) << 2));
+        return (uint8_t)(((x & 0xAA) >> 1) | ((x & 0x55) << 1));
+    };
+    int xTot = 0, xHamAll5 = 0;
+    for (auto& p : pk) {
+        if (p.kind != 'X' || p.bytes.size() < 36) continue;
+        xTot++;
+        bool ok5 = true;
+        for (int i = 0; i < 5; i++) if (hamming84(rev8(p.bytes[3 + i])) < 0) { ok5 = false; break; }
+        xHamAll5 += ok5;
+    }
+    if (xTot >= 30 && xHamAll5 * 100 >= xTot * 45) {
+        std::map<int, int> wAddrs;
+        std::map<int, std::string> wStreams;
+        for (auto& p : pk) {
+            if (p.kind != 'X' || p.bytes.size() < 36) continue;
+            int n[5];
+            bool ok = true;
+            for (int i = 0; i < 5; i++) { n[i] = hamming84(rev8(p.bytes[3 + i])); if (n[i] < 0) ok = false; }
+            if (!ok) continue;
+            int addr = (n[0] << 8) | (n[1] << 4) | n[2];
+            wAddrs[addr]++;
+            if (n[4] == 3) continue; // Wink idle/sync header
+            int ea = 0;
+            for (int i = 8; i < 34; i++) if (rev8(p.bytes[i]) == 0xEA) ea++;
+            if (ea >= 22) continue; // filler packet
+            auto& st = wStreams[addr];
+            for (int i = 8; i < 34; i++) {
+                uint8_t ch = rev8(p.bytes[i]);
+                st.push_back(printable(ch) ? (char)ch : '\n');
+            }
+        }
+        snprintf(b, sizeof b, "Wink Interactive TV (55 55 2D, LSB-first NABTS): %d packets, %d valid Hamming-8/4 headers (%.0f%%)",
+                 xTot, xHamAll5, 100.0 * xHamAll5 / xTot);
+        r.lines.push_back(b);
+        std::vector<std::pair<int, int>> topW;
+        for (auto& kv : wAddrs) topW.push_back({kv.second, kv.first});
+        std::sort(topW.rbegin(), topW.rend());
+        for (size_t i = 0; i < topW.size() && i < 12; i++) {
+            if (topW[i].first < 10) break;
+            snprintf(b, sizeof b, "  Wink address 0x%03X: %d packets", topW[i].second, topW[i].first);
+            r.lines.push_back(b);
+        }
+        // Extract unique clean ASCII strings from dominant Wink streams
+        std::set<std::string> seenW;
+        for (size_t i = 0; i < topW.size() && i < 4; i++) {
+            if (topW[i].first < 20) break;
+            int addr = topW[i].second;
+            char tag[32];
+            snprintf(tag, sizeof tag, "[Wink 0x%03X] ", addr);
+            const std::string& st = wStreams[addr];
+            std::string cur;
+            auto flushW = [&]() {
+                size_t a = cur.find_first_not_of(' '), e = cur.find_last_not_of(' ');
+                if (a != std::string::npos) {
+                    std::string t = cur.substr(a, e - a + 1);
+                    int letters = 0, spaces = 0, vowels = 0, badPunct = 0, maxword = 0, word = 0, freq[256] = {}, topc = 0;
+                    for (unsigned char c : t) {
+                        topc = std::max(topc, ++freq[c]);
+                        if (std::isalpha(c)) {
+                            letters++; word++; maxword = std::max(maxword, word);
+                            char lc = (char)std::tolower(c);
+                            if (lc == 'a' || lc == 'e' || lc == 'i' || lc == 'o' || lc == 'u' || lc == 'y') vowels++;
+                        } else {
+                            word = 0;
+                            if (c == ' ') spaces++;
+                            else if (!std::isdigit(c) && !std::strchr(".,!?:'\"-_&*()/", c)) badPunct++;
+                        }
+                    }
+                    if (t.size() >= 6 && (letters + spaces) * 10 >= (int)t.size() * 7 && maxword >= 4 &&
+                        vowels * 6 >= letters && badPunct == 0 && topc * 5 < (int)t.size() * 2 &&
+                        seenW.insert(t).second && r.text.size() < 4000)
+                        r.text.push_back(std::string(tag) + t);
+                }
+                cur.clear();
+            };
+            for (char c : st) {
+                if (c == '\n') flushW();
+                else cur.push_back(c);
+            }
+            flushW();
+        }
+        if (wst) {
+            snprintf(b, sizeof b, "WST teletext rows: %d", wst);
+            r.lines.push_back(b);
+        }
+        return r;
+    }
+
     // framing 2D service: AA AA B4 <service> <sequence> + 32 payload bytes,
     // MSB first. Service 74 carries plain ASCII text that runs on from one
     // packet to the next; the other services are binary.
@@ -355,14 +448,20 @@ FastReport fdReport(const std::vector<FastPacket>& pk)
         if (checked * 2 >= v.size())
             v.erase(std::remove_if(v.begin(), v.end(), [](const FastPacket* q) { return q->crc < 0 || q->crc > 2; }), v.end());
         if (v.size() < 50) continue;
-        size_t textual = 0;
+        size_t textual = 0, zeroHeavy = 0;
         for (auto* q : v) {
-            int pr = 0;
-            for (int i = 5; i < 32; i++) pr += printable(q->bytes[i]);
+            int pr = 0, z0 = 0;
+            for (int i = 5; i < 32; i++) {
+                pr += printable(q->bytes[i]);
+                z0 += (q->bytes[i] == 0x00 || q->bytes[i] == 0xFF);
+            }
             textual += pr > 17;
+            zeroHeavy += z0 >= 8;
         }
-        snprintf(b, sizeof b, "  service %02X: %zu packets on line %d, %zu mostly text", kv.first, v.size(), v[0]->lineNo,
-                 textual);
+        const char* tag2d = (zeroHeavy * 2 >= v.size()) ? " [likely VITS/test-signal false sync]"
+                            : (checked > 0 ? " [CRC-32 verified]" : " [binary/encrypted]");
+        snprintf(b, sizeof b, "  service %02X: %zu packets on line %d, %zu mostly text%s", kv.first, v.size(), v[0]->lineNo,
+                 textual, tag2d);
         r.lines.push_back(b);
         if (textual * 20 < v.size()) continue;
 

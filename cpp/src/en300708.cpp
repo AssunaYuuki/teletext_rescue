@@ -182,13 +182,8 @@ void En300708Scanner::feedIdlB(int channel, int ft, const uint8_t p[42])
     }
 }
 
-void En300708Scanner::feedPfc(const uint8_t p[42])
+void En300708Scanner::feedPfc(const uint8_t p[42], int mag, int row, bool collectBlocks)
 {
-    int pmag = unham16(p);
-    if (pmag < 0) return;
-    int mag = (pmag & 7) ? (pmag & 7) : 8;
-    int row = pmag >> 3;
-
     if (row == 0) {
         int pu = unham16(p + 2);
         int subLo = unham16(p + 4), subHi = unham16(p + 6);
@@ -232,11 +227,8 @@ void En300708Scanner::feedPfc(const uint8_t p[42])
     auto it = pfcState_.find(key);
     if (it == pfcState_.end()) return;
     PfcState& st = it->second;
-    if (st.nPackets == 0 || row > 25) return;
-    if (row != st.packet || row > st.nPackets) {
-        st.reset();
-        return;
-    }
+    if (row > st.nPackets) return;
+    if (row != st.packet) st.resetBlock();  // a later row can start a new block
     st.packet = row + 1;
 
     // Decode PFC packet payload (EN 300 708 §4.3)
@@ -244,7 +236,7 @@ void En300708Scanner::feedPfc(const uint8_t p[42])
     constexpr int FILLER_BYTE = 0x03;
 
     int bp = unham8(p[2]);
-    if (bp < 0 || bp * 3 > 39) { st.reset(); return; }
+    if (bp < 0 || bp * 3 > 39) { st.resetBlock(); return; }
     bp *= 3;
 
     int col = 3;
@@ -259,34 +251,34 @@ void En300708Scanner::feedPfc(const uint8_t p[42])
 
             if (st.appId < 0) {
                 int shLo = unham16(st.buf), shHi = unham16(st.buf + 2);
-                if (shLo < 0 || shHi < 0) { st.reset(); return; }
+                if (shLo < 0 || shHi < 0) { st.resetBlock(); return; }
                 int sh = shLo + shHi * 256;
                 st.appId = sh & 0x1F;
                 st.blockSize = sh >> 5;
-                if (st.blockSize <= 0 || st.blockSize > 2048) { st.reset(); return; }
+                if (st.blockSize <= 0 || st.blockSize > 2048) { st.resetBlock(); return; }
                 st.bi = 0;
                 st.left = st.blockSize;
                 continue;
             } else {
-                PfcStream& ps = pfc_[key];
-                ps.pgno = st.pgno;
-                ps.stream = st.stream;
-                ps.packets += st.nPackets;
-                ps.blocksTotal++;
-                std::vector<uint8_t> blk(st.buf, st.buf + st.blockSize);
-                bool found = false;
-                for (auto& b : ps.blocks) {
-                    if (b.appId == st.appId && b.data == blk) { b.copies++; found = true; break; }
-                }
-                if (!found && ps.blocks.size() < 256) {
-                    PfcBlock nb;
-                    nb.pgno = st.pgno; nb.stream = st.stream; nb.appId = st.appId;
-                    nb.data = std::move(blk);
-                    ps.blocks.push_back(std::move(nb));
+                nextview_.block(st.pgno, st.appId, st.buf, size_t(st.blockSize));
+                if (collectBlocks) {
+                    PfcStream& ps = pfc_[key];
+                    ps.pgno = st.pgno;
+                    ps.stream = st.stream;
+                    ps.packets += st.nPackets;
+                    ps.blocksTotal++;
+                    std::vector<uint8_t> blk(st.buf, st.buf + st.blockSize);
+                    auto found = std::find_if(ps.blocks.begin(), ps.blocks.end(), [&](const auto& block) {
+                        return block.appId == st.appId && block.data == blk;
+                    });
+                    if (found != ps.blocks.end()) ++found->copies;
+                    else if (ps.blocks.size() < 256)
+                        ps.blocks.push_back({st.pgno, st.stream, st.appId, std::move(blk)});
                 }
             }
         }
 
+        if (col == 42) return;
         int bs = -1;
         if (col <= 3) {
             if (bp >= 39) return;
@@ -297,10 +289,36 @@ void En300708Scanner::feedPfc(const uint8_t p[42])
             while (col < 42 && (bs = unham8(p[col++])) == FILLER_BYTE) {}
             if (bs == FILLER_BYTE) return;
         }
-        if (bs != BLOCK_SEPARATOR) { st.reset(); return; }
+        if (bs != BLOCK_SEPARATOR) { st.resetBlock(); return; }
         st.bi = 0;
         st.left = 4;
         st.appId = -1;
+    }
+}
+
+void En300708Scanner::feedMip(const uint8_t p[42], int mag, int row)
+{
+    if (row == 0) {
+        activeMip_[mag] = unham16(p + 2) == 0xFD;
+        return;
+    }
+    if (!activeMip_[mag] || row > 14) return;
+    // ETS 300 706, figure 26: the catalogue groups decimal and hexadecimal addresses.
+    const int count = row < 9 ? 20 : row < 14 ? 18 : 6;
+    for (int i = 0; i < count; ++i) {
+        if (unham16(p + 2 + 2 * i) != 0xE3) continue;
+        int tens, units;
+        if (row <= 5) {
+            tens = (row - 1) * 2 + i / 10;
+            units = i % 10;
+        } else if (row <= 8) {
+            tens = 10 + (row - 6) * 2 + i / 10;
+            units = i % 10;
+        } else {
+            tens = row == 14 ? 15 : (row - 9) * 3 + i / 6;
+            units = 10 + i % 6;
+        }
+        epgPages_.insert((mag << 8) | (tens << 4) | units);
     }
 }
 
@@ -373,9 +391,33 @@ void En300708Scanner::packet(const uint8_t pkt42[42], int64_t index)
 
     // PFC (Page Format Clear)
     if (row <= 25) {
-        feedPfc(pkt42);
+        feedMip(pkt42, mag, row);
+        feedPfc(pkt42, mag, row, true);
         feedEacemRow(pkt42, mag, row, index);
     }
+}
+
+void En300708Scanner::guidePacket(const uint8_t p[42])
+{
+    const int address = unham16(p);
+    if (address < 0 || (address >> 3) > 25) return;
+    const int mag = (address & 7) ? address & 7 : 8;
+    const int row = address >> 3;
+    feedMip(p, mag, row);
+    feedPfc(p, mag, row, false);
+}
+
+void En300708Scanner::resetGuideTransport()
+{
+    pfcState_.clear();
+    std::fill(std::begin(activePfcKey_), std::end(activePfcKey_), -1);
+    std::fill(std::begin(activeMip_), std::end(activeMip_), false);
+}
+
+void En300708Scanner::mergeGuides(En300708Scanner&& other)
+{
+    epgPages_.merge(other.epgPages_);
+    nextview_.merge(std::move(other.nextview_));
 }
 
 void En300708Scanner::finish()
@@ -437,7 +479,7 @@ std::vector<std::string> En300708Scanner::pfcReport() const
     for (const auto& kv : pfc_) {
         const auto& ps = kv.second;
         if (ps.blocksTotal < 2) continue;
-        bool nextview = (ps.pgno == 0x1DF || ps.pgno == 0x3DF);
+        bool nextview = (ps.pgno == 0x1DF || ps.pgno == 0x2DF || ps.pgno == 0x3DF || epgPages_.count(ps.pgno) != 0);
         out.push_back(fmt("  Page %03X stream %d%s: %lld blocks (%zu unique)",
                           ps.pgno, ps.stream, nextview ? " (NexTView EPG)" : "",
                           (long long)ps.blocksTotal, ps.blocks.size()));

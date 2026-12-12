@@ -120,4 +120,5 @@ struct Pdc8302 {
 };
 bool pdc8302Decode(const uint8_t pkt42[42], Pdc8302& out);
 std::string pdcPilText(int day, int month, int hour, int minute);
+std::string pdcPtyName(int pty);
 std::string pdc8302Text(const Pdc8302& p);

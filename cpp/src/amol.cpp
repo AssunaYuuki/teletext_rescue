@@ -78,10 +78,11 @@ std::string AmolStamp::text() const
 
 std::string amolSourceName(int sid)
 {
-    // seen in the recordings: 37 on NBC 1983 and TNBC 1999, 18 on WCAU (CBS) 1992
+    // seen in the recordings: 37 on NBC 1983/1999/2002, 18 on WCAU (CBS) 1992, 53 on Cartoon Network 1999
     switch (sid) {
     case 18: return "CBS";
     case 37: return "NBC";
+    case 53: return "Cartoon Network";
     default: return "";
     }
 }
@@ -217,6 +218,14 @@ void amolDecode(const std::vector<AmolWord>& in, AmolStream& s)
 
 void amolBuildReport(AmolStream& s)
 {
+    if (!s.report.empty() && s.report[0].rfind("AMOL II", 0) == 0) {
+        char hdr[160];
+        size_t colon = s.report[0].find(':');
+        std::string tail = colon != std::string::npos ? s.report[0].substr(colon) : "";
+        snprintf(hdr, sizeof hdr, "AMOL II, line %d field %d%s", s.lineNo, s.field, tail.c_str());
+        s.report[0] = hdr;
+        return;
+    }
     s.report.clear();
     char b[256];
     snprintf(b, sizeof b, "AMOL I, line %d field %d: %lld words, %lld idle, %lld with data (%lld parity OK, %lld parity errors), %lld frame addresses repaired",
@@ -260,5 +269,199 @@ void amolBuildReport(AmolStream& s)
         shown++;
         snprintf(b, sizeof b, "    FA %2d  %09llx  x%d", o.fa, (unsigned long long)o.payload, o.count);
         s.report.push_back(b);
+    }
+}
+
+// ---------------------------------------------------------------- AMOL II ---
+
+bool amol2Slice(const uint8_t* line, int fmt, int n, float lineSamples, uint8_t out[12], float& quality)
+{
+    // 2.000 Mbit/s: 14.3181818 MHz / 2.0 MHz = 7.15909 samples/bit at 4fsc (910 samples/line),
+    // i.e. lineSamples / 127.111f for any NTSC sample rate.
+    const float T = lineSamples / 127.111f;
+    if (n < (int)(T * (kAmol2Bits + 6))) return false;
+
+    std::vector<float> s(n);
+    for (int i = 0; i < n; i++) s[i] = sampleAt(line, fmt, i);
+
+    // Measure low/high levels inside the active VBI region (skipping hsync/colour burst).
+    const int a0 = std::min(n - 1, (int)(lineSamples * 0.14f));
+    const int a1 = std::min(n, (int)(lineSamples * 0.98f));
+    if (a1 - a0 < (int)(T * kAmol2Bits)) return false;
+
+    std::vector<float> sorted(s.begin() + a0, s.begin() + a1);
+    const size_t sn = sorted.size();
+    std::nth_element(sorted.begin(), sorted.begin() + sn * 25 / 100, sorted.end());
+    float lo = sorted[sn * 25 / 100];
+    std::nth_element(sorted.begin(), sorted.begin() + sn * 97 / 100, sorted.end());
+    float hi = sorted[sn * 97 / 100];
+    const float full = fmt == 1 ? 65535.0f : 255.0f;
+    if (hi - lo < 0.10f * full) return false;
+    float thr = (lo + hi) * 0.5f;
+
+    auto avg = [&](float a, float b) {
+        int ia = std::max(0, (int)std::lround(a)), ib = std::min(n, (int)std::lround(b));
+        if (ib <= ia) return lo;
+        float sum = 0;
+        for (int i = ia; i < ib; i++) sum += s[i];
+        return sum / (ib - ia);
+    };
+
+    // Preamble starts with 1111 00 1 00000: find the first rise that stays high for ~3..5 bit periods.
+    int st = -1;
+    for (int i = std::max(1, a0); i + (int)(T * kAmol2Bits) < n; i++) {
+        if (s[i] > thr && s[i - 1] <= thr &&
+            avg(i + 0.3f * T, i + 3.4f * T) > thr &&
+            avg(i + 4.3f * T, i + 5.7f * T) < thr) {
+            st = i;
+            break;
+        }
+    }
+    if (st < 0 || st + T * kAmol2Bits > n) return false;
+
+    // Sub-sample origin from rising edge + refine on preamble transitions (bit boundaries 4, 6, 7).
+    float x0 = (s[st] != s[st - 1]) ? (st - 1 + (thr - s[st - 1]) / (s[st] - s[st - 1])) : (float)st;
+    float shift = 0;
+    int edges = 0;
+    for (int k : {4, 6, 7}) {
+        float c = x0 + k * T;
+        for (int i = std::max(1, (int)(c - 0.45f * T)); i < std::min(n, (int)(c + 0.45f * T)); i++) {
+            if ((s[i - 1] - thr) * (s[i] - thr) <= 0 && s[i] != s[i - 1]) {
+                float f = (thr - s[i - 1]) / (s[i] - s[i - 1]);
+                shift += (i - 1 + f) - c;
+                edges++;
+                break;
+            }
+        }
+    }
+    if (edges >= 2) x0 += shift / edges;
+
+    // Refine threshold from the 12-bit preamble: 1s at {0,1,2,3,6}, 0s at {4,5,7,8,9,10,11}.
+    float h = 0, l = 0;
+    for (int k : {0, 1, 2, 3, 6}) h += avg(x0 + (k + 0.25f) * T, x0 + (k + 0.75f) * T);
+    for (int k : {4, 5, 7, 8, 9, 10, 11}) l += avg(x0 + (k + 0.25f) * T, x0 + (k + 0.75f) * T);
+    h /= 5.0f;
+    l /= 7.0f;
+    if (h - l < 0.08f * full) return false;
+    thr = (h + l) * 0.5f;
+
+    memset(out, 0, 12);
+    float marginSum = 0;
+    int transitions = 0, prevBit = -1;
+    for (int k = 0; k < kAmol2Bits; k++) {
+        float v = avg(x0 + (k + 0.2f) * T, x0 + (k + 0.8f) * T);
+        int bit = v > thr ? 1 : 0;
+        if (bit) out[k >> 3] |= (uint8_t)(1u << (7 - (k & 7)));
+        marginSum += std::min(1.0f, std::fabs(v - thr) / (h - l) * 2.0f);
+        if (k >= 12 && prevBit >= 0 && bit != prevBit) transitions++;
+        prevBit = bit;
+    }
+    quality = marginSum / kAmol2Bits;
+
+    const int pre = ((int)out[0] << 4) | (out[1] >> 4);
+    const int miss = __builtin_popcount(pre ^ 0xF20);
+    return miss <= 1 && transitions >= 8;
+}
+
+static uint8_t amol2Sym7(const uint8_t b[12], int symIdx)
+{
+    uint8_t v = 0;
+    const int bit0 = 12 + symIdx * 7;
+    for (int i = 0; i < 7; i++) {
+        int pos = bit0 + i;
+        if ((b[pos >> 3] >> (7 - (pos & 7))) & 1) v |= (uint8_t)(1u << i);
+    }
+    return v;
+}
+
+void amol2Decode(const std::vector<Amol2Word>& words, AmolStream& s)
+{
+    s.words = (int64_t)words.size();
+    s.parityOk = 0;
+    s.parityBad = 0;
+    s.idle = 0;
+    s.report.clear();
+    if (words.empty()) return;
+
+    // Count exact 0xF20 syncs and group identical 84-bit payloads to find the 1 Hz sync/ID frame.
+    std::map<std::string, std::vector<size_t>> payloadIdx;
+    double qSum = 0;
+    for (size_t i = 0; i < words.size(); i++) {
+        const auto& w = words[i];
+        qSum += w.quality;
+        int pre = ((int)w.bytes[0] << 4) | (w.bytes[1] >> 4);
+        if (pre == 0xF20) s.parityOk++;
+        else s.parityBad++;
+
+        std::string key(12, '\0');
+        for (int g = 0; g < 12; g++) key[g] = (char)amol2Sym7(w.bytes, g);
+        payloadIdx[key].push_back(i);
+    }
+
+    // Most frequent identical 84-bit payload (repeats every 30 frames = 1 Hz in AMOL II).
+    std::string syncKey;
+    const std::vector<size_t>* syncOcc = nullptr;
+    for (auto& kv : payloadIdx) {
+        if (kv.second.size() >= 2 && (!syncOcc || kv.second.size() > syncOcc->size())) {
+            syncKey = kv.first;
+            syncOcc = &kv.second;
+        }
+    }
+
+    char b[256];
+    snprintf(b, sizeof b, "AMOL II, line %d field %d: %lld words (96 bits at 2.00 Mbit/s, %lld exact 0xF20 sync, %lld 1-bit sync err, avg quality %.0f%%)",
+             s.lineNo, s.field, (long long)s.words, (long long)s.parityOk, (long long)s.parityBad,
+             100.0 * qSum / words.size());
+    s.report.push_back(b);
+
+    if (syncOcc && syncOcc->size() >= 2) {
+        // Compute median cycle period in frames.
+        std::vector<int64_t> diffs;
+        for (size_t i = 1; i < syncOcc->size(); i++)
+            diffs.push_back(words[(*syncOcc)[i]].frame - words[(*syncOcc)[i - 1]].frame);
+        std::nth_element(diffs.begin(), diffs.begin() + diffs.size() / 2, diffs.end());
+        int64_t period = diffs[diffs.size() / 2];
+
+        std::string symHex;
+        for (int g = 0; g < 12; g++) {
+            char h[8];
+            snprintf(h, sizeof h, "%s%02X", g ? " " : "", (uint8_t)syncKey[g]);
+            symHex += h;
+        }
+        std::string knownNet;
+        if (symHex == "79 69 0B 68 5E 51 11 32 0A 7D 73 27") knownNet = "The History Channel (THC)";
+        else if (symHex == "33 76 2C 6A 4D 0A 07 31 6E 25 20 5D") knownNet = "NBC (SID 37)";
+        else if (symHex == "00 10 54 7D 1C 60 65 40 21 21 28 0D") knownNet = "Cartoon Network (SID 53)";
+        snprintf(b, sizeof b, "  1 Hz sync/ID frame: %zu cycles (period %lld frames), 12x7b = %s%s",
+                 syncOcc->size(), (long long)period, symHex.c_str(),
+                 knownNet.empty() ? "" : (" [" + knownNet + "]").c_str());
+        s.report.push_back(b);
+
+        // Check slots +1 and +2 after each sync frame for constant low-nibble signatures.
+        for (int off : {1, 2}) {
+            std::map<std::string, int> nibSig;
+            for (size_t idx : *syncOcc) {
+                if (idx + off >= words.size()) continue;
+                if (words[idx + off].frame != words[idx].frame + off) continue;
+                std::string sig;
+                for (int g = 0; g < 12; g++) {
+                    char c[4];
+                    snprintf(c, sizeof c, "%X", amol2Sym7(words[idx + off].bytes, g) & 0xF);
+                    sig += c;
+                }
+                nibSig[sig]++;
+            }
+            std::string bestSig;
+            int bestCnt = 0;
+            for (auto& kv : nibSig) if (kv.second > bestCnt) { bestCnt = kv.second; bestSig = kv.first; }
+            if (bestCnt >= 2) {
+                snprintf(b, sizeof b, "  data slot +%d: low-nibble signature %s (%d/%zu cycles, 36-bit encrypted/whitened payload)",
+                         off, bestSig.c_str(), bestCnt, syncOcc->size());
+                s.report.push_back(b);
+            }
+        }
+        s.idle = std::max<int64_t>(0, s.words - (int64_t)syncOcc->size() * 3);
+    } else {
+        s.report.push_back("  payload: encrypted/whitened Nielsen AMOL II 84-bit frames (no repeating 1 Hz sync frame in window)");
     }
 }

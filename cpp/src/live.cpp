@@ -5,6 +5,7 @@
 //   Line kinds: valid teletext packets or 608 pairs name a line; otherwise the clock rate the
 //   zero crossings lock to (zc_coherence of the original program's probe).
 #include "live.h"
+#include "vbiextra.h"
 #include "decoder.h"
 #include "nlteletext.h"
 #include "slicer.h"
@@ -317,7 +318,7 @@ bool isWstDataPacket(const uint8_t* p, bool locked)
         }
         if (exact < 6) return false;
         int u = ham::fix[p[2]], t = ham::fix[p[3]];
-        return (u >= 10 || t >= 10) || parityBad(p) > 12;
+        return (u >= 10 || t >= 10) || parityBad(p) > 12;   // hex data page (e.g. 3DA) or 8-bit binary header
     }
     if (row == 31) {
         if (ham::dec[p[2]] >= 0 && ham::dec[p[3]] >= 0) return true;
@@ -522,15 +523,16 @@ void LiveDecoder::startProbe()
     });
 }
 
-void LiveDecoder::stopWorker(bool drain)
+void LiveDecoder::stopWorker()
 {
     {
         std::lock_guard<std::mutex> q(qmu_);
         quit_ = true;
-        if (!drain) queue_.clear();
+        queue_.clear();
     }
     qcv_.notify_all();
     if (worker_.joinable()) worker_.join();
+    quit_ = false;
 }
 
 void LiveDecoder::push(const uint8_t* frame, int bytes)
@@ -538,7 +540,6 @@ void LiveDecoder::push(const uint8_t* frame, int bytes)
     std::unique_lock<std::mutex> q(qmu_);
     if (bytes != frameBytes_ || frameBytes_ <= 0) return;   // a frame of the layout before a reset
     if (rec_ && fwrite(frame, 1, bytes, rec_) == (size_t)bytes) recFrames_++;
-    if (quit_) return;   // a capture callback may still arrive while the decoder resets
     if (!worker_.joinable()) {
         worker_ = std::thread([this] {
             lowPriority(false);
@@ -547,7 +548,7 @@ void LiveDecoder::push(const uint8_t* frame, int bytes)
                 {
                     std::unique_lock<std::mutex> q(qmu_);
                     qcv_.wait(q, [this] { return quit_ || !queue_.empty(); });
-                    if (quit_ && queue_.empty()) return;
+                    if (quit_) return;
                     f = std::move(queue_.front());
                     queue_.pop_front();
                 }
@@ -573,6 +574,12 @@ void LiveDecoder::reset(const VbiGeometry& g)
     bentLine_.clear();
     bentKeepAll_ = false;
     bentFrom_ = 0; bentSession_ = bentT42_ = 0;
+    {
+        std::lock_guard<std::mutex> q(qmu_);
+        frameBytes_ = g.frameBytes();
+        dropped_ = 0;
+        nextCaptureFrame_ = 0;
+    }
     std::lock_guard<std::mutex> lk(mu_);
     onyxReading_ = false;
     tpl_.reset(); tplNow_.reset(); tplBuf_.clear(); tplSeen_ = 0; tplLine_.clear(); tplSrc_ = -1; tplAt_ = 0; tplGot_ = -1; tplTries_ = 0;
@@ -593,6 +600,7 @@ void LiveDecoder::reset(const VbiGeometry& g)
     hasHeader_ = false; service_.clear(); cc_.clear(); charset_.clear(); charsetAt_ = -1000;
     ni_ = -1; ttLevel_ = 10; for (int& ml : magLevel_) ml = 10; headerWords_.clear(); headerPages_.clear(); lastHeaderText_.clear();
     stores_.clear(); chanKey_.clear(); viewKey_.clear(); chanPackets_.clear(); chanVpsName_.clear(); chanStation_.clear(); chanCountry_.clear();
+    epg_ = En300708Scanner();
     chanParent_.clear(); chanCodes_.clear(); chanAmbig_.clear(); for (auto& m : chanSec_) m.clear(); chanLink_.clear(); chanDom_.clear();
     chanHdrCount_.clear(); chanStationText_.clear(); vpsRun_ = 0; vpsRunCode_.clear(); lastStation_.clear(); hdrCode_.clear(); stationRun_ = 0; lastNi_ = -1; niRun_ = 0;
     lastHdrFrame_ = -100000;
@@ -604,8 +612,6 @@ void LiveDecoder::reset(const VbiGeometry& g)
     for (auto& t : probeTT_) t = false;
     master_.reset();
     gp_.reset();
-    gpuActive_ = false;
-    std::fill(gpuHave_.begin(), gpuHave_.end(), 0);
     gpuLearn_.reset();
     gpuLearnAt_ = -1000000;
     gpuGenericTried_ = gpuDead_ = false;
@@ -638,13 +644,6 @@ void LiveDecoder::reset(const VbiGeometry& g)
     for (auto& t : vitcText_) t.clear();
     for (auto& a : vitcAt_) a = 0;
     res525_.reset();
-    {
-        std::lock_guard<std::mutex> q(qmu_);
-        frameBytes_ = g.frameBytes();
-        dropped_ = 0;
-        nextCaptureFrame_ = 0;
-        quit_ = false;
-    }
 }
 
 void LiveDecoder::feed(const uint8_t* frame)
@@ -676,19 +675,7 @@ void LiveDecoder::feedAt(const uint8_t* frame, int64_t sourceFrame)
     auto cpuNow = processCpuSeconds;
     static double pGpu = 0, pLines = 0, pRest = 0, pT = 0;
     double c0 = prof ? cpuNow() : 0;
-    if (gpuWanted_) {
-        if (!gpuDead_) {
-            gpuStart();
-            if (gp_) gpuFrame(frame);
-        }
-    } else {
-        if (gp_) {
-            gp_.reset();
-            std::fill(gpuHave_.begin(), gpuHave_.end(), 0);
-        }
-        gpuGenericTried_ = gpuDead_ = false;
-    }
-    gpuActive_ = gp_ != nullptr;
+    if (gpuWanted_ && !gpuDead_) { gpuStart(); if (gp_) gpuFrame(frame); }
     double c1 = prof ? cpuNow() : 0;
     { std::lock_guard<std::mutex> lk(mu_); tplNow_ = tpl_; }
     std::vector<LineOut> out(L);
@@ -763,6 +750,7 @@ void LiveDecoder::feedAt(const uint8_t* frame, int64_t sourceFrame)
     if (bentOn_ || onyxReading_)
         for (auto& o : out) {
             if (raw_ && (o.wst || o.raw)) fwrite(o.wst ? o.pk : o.rpk, 1, 42, raw_);
+            if (o.wst || o.raw) epg_.guidePacket(o.wst ? o.pk : o.rpk);
             o.wst = o.raw = false;
         }
     last_.assign(frame, frame + g_.frameBytes());
@@ -772,6 +760,7 @@ void LiveDecoder::feedAt(const uint8_t* frame, int64_t sourceFrame)
     for (int l = 0; l < L; l++) {
         if (out[l].wst) {
             packet(out[l].pk);
+            epg_.guidePacket(out[l].pk);
             session_.insert(session_.end(), out[l].pk, out[l].pk + 42);
             chanPackets_.insert(chanPackets_.end(), out[l].pk, out[l].pk + 42);
             if (t42_ && fwrite(out[l].pk, 1, 42, t42_) == 42) t42Packets_++;
@@ -784,6 +773,7 @@ void LiveDecoder::feedAt(const uint8_t* frame, int64_t sourceFrame)
             its_.packet(out[l].pk, frames_, l);
         } else if (out[l].raw) {
             if (raw_) fwrite(out[l].rpk, 1, 42, raw_);
+            epg_.guidePacket(out[l].rpk);
             bt_.packet(out[l].rpk, frames_);
             teledata_.packet(out[l].rpk);
             euro_.packet(out[l].rpk, frames_);
@@ -1162,9 +1152,9 @@ LiveDecoder::LineOut LiveDecoder::line(int index, const uint8_t* p)
     // VPS on line 16 of field 1, WSS on line 23 (or wherever the rate named them): fixed formats with a start
     // code, read before teletext is tried; a line next to them too (a tape or a processor moves the picture by one)
     const int tv = tvLineOf(g_, index);
-    if (g_.pal && !noTT && ((tv >= 15 && tv <= 17) || a.kind == "VPS") && vpsRead(raw.data(), n, fs, res.vpsb)) res.vps = ok = true;
+    if (g_.pal && !noTT && ((tv >= 14 && tv <= 18) || tv == 329 || a.kind == "VPS") && vpsRead(raw.data(), n, fs, res.vpsb)) res.vps = ok = true;
     // a line that reads as VPS in most frames: the frames the tape spoiled, by the more tolerant reading
-    if (g_.pal && !noTT && !ok && a.kind == "VPS" && a.vpsGood > 0.5 && vpsReadKnown(raw.data(), n, fs, res.vpsb)) res.vps = ok = true;
+    if (g_.pal && !noTT && !ok && a.kind == "VPS" && a.vpsGood > 0.15 && vpsReadKnown(raw.data(), n, fs, res.vpsb)) res.vps = ok = true;
     if (g_.pal && !noTT && !ok && ((tv >= 22 && tv <= 24) || a.kind == "WSS") && wssRead(raw.data(), n, fs, res.wssv)) res.wss = ok = true;
     if (!g_.pal && !noTT && !ok && (tv == 20 || tv == 283 || a.kind == "WSS")) {
         uint32_t b20 = 0;
@@ -1394,6 +1384,12 @@ LiveDecoder::LineOut LiveDecoder::line(int index, const uint8_t* p)
     if (a.good > (a.kind == "WST teletext" ? 0.1 : 0.2) && a.packets > 0) { a.kind = "WST teletext"; return res; }
     if (a.good > 0.3 && a.ccOk > 0) { a.kind = "CC 608"; return res; }
     if (a.level < 25) { a.kind.clear(); return res; }
+    if (!g_.pal) {
+        uint64_t abits = 0; uint8_t a2[12], gw[4]; float aq = 0;
+        if (amolSlice(p, g_.fmt, n, (float)g_.lineSamples, abits, aq)) { a.kind = "AMOL (Nielsen)"; return res; }
+        if (amol2Slice(p, g_.fmt, n, (float)g_.lineSamples, a2, aq)) { a.kind = "AMOL II (Nielsen)"; return res; }
+        if (gemstarSlice2x(p, g_.fmt, n, (float)g_.lineSamples, gw, aq) && aq > 0.2f) { a.kind = "Gemstar"; return res; }
+    }
     double best = 0; const char* bk = nullptr;
     for (auto& r : kRates) {
         // 525 lines: no WST 625, VPS, WSS or ТВ-информ (a Russian SECAM service)
@@ -1727,6 +1723,7 @@ void LiveDecoder::packet(const uint8_t* p, bool identifyFromHeader)
                 if (chanCountry_.empty()) chanCountry_ = niCountry(niVal);
             }
             niMine = niRun_ >= 3 && chanRoot(k) == chanKey_;
+            // no channel told yet (a capture with one channel and no headers read): it is this one
             if (chanKey_.empty()) niMine = true;
         }
         if (niMine && niVal != 0 && niVal != 0xFFFF) ni_ = niVal;
@@ -2068,9 +2065,20 @@ struct LiveGpuBatch {
     std::unique_ptr<legacy::MlseBatch> bdTape;   // the tape model, for the lines the narrow one could not read
 };
 
+void LiveDecoder::setGpu(bool on)
+{
+    gpuWanted_ = on;
+    if (!on) { gp_.reset(); gpuDead_ = false; gpuGenericTried_ = false; }
+    else gpuStart();                            // nothing happens before the processor has learnt the model
+}
+bool LiveDecoder::gpuActive()
+{
+    return gp_ && gp_->bd && gp_->bd->on_gpu();
+}
+
 void LiveDecoder::gpuStart()
 {
-    if (g_.linesPerFrame <= 0 || !g_.pal) return;   // the WST 625 models
+    if (!gpuWanted_ || gpuDead_ || g_.linesPerFrame <= 0 || !g_.pal) return;   // the WST 625 models
     if (gp_ && gp_->bdTape) return;             // both models on the card
     const double spb = (g_.lineSamples * g_.lineRate) / kWstRate;
     // the models learnt for the card in their own thread (below): the narrow one reads, the tape one (wide channel,
@@ -2395,6 +2403,7 @@ void LiveDecoder::swapStore(Store& s)
     for (int k = 0; k < 8; k++) std::swap(magLevel_[k], s.magLevel[k]);
     std::swap(headerWords_, s.headerWords); std::swap(headerPages_, s.headerPages); std::swap(lastHeaderText_, s.lastHeaderText);
     std::swap(chanPackets_, s.packets);
+    std::swap(epg_, s.epg);
     std::swap(chanVpsName_, s.vpsName); std::swap(chanStation_, s.station); std::swap(chanCountry_, s.country);
     int64_t lf = frames_;
     std::swap(lf, s.lastFrame);
@@ -2420,6 +2429,7 @@ void LiveDecoder::mergeStore(Store& d, Store& s)
     for (auto& kv : s.headerWords) d.headerWords[kv.first].insert(kv.second.begin(), kv.second.end());
     d.headerPages.insert(s.headerPages.begin(), s.headerPages.end());
     d.packets.insert(d.packets.end(), s.packets.begin(), s.packets.end());
+    d.epg.mergeGuides(std::move(s.epg));
     d.lastFrame = std::max(d.lastFrame, s.lastFrame);
 }
 
@@ -2465,10 +2475,12 @@ void LiveDecoder::chanSwitch(const std::string& key)
     for (int k = 0; k < 8; k++) { hasSkip_[k] = false; openRow_[k] = 0; }
     Store old;
     swapStore(old);   // the members are empty now, old has the channel that was on the air
-    if (!chanKey_.empty() || !old.pages.empty() || !old.packets.empty()) mergeStore(stores_[chanKey_], old);
+    if (!chanKey_.empty() || !old.pages.empty() || !old.packets.empty() || old.epg.nextviewCount())
+        mergeStore(stores_[chanKey_], old);
     chanKey_ = key;
     auto it = stores_.find(key);
     if (it != stores_.end()) { swapStore(it->second); stores_.erase(it); }
+    epg_.resetGuideTransport();
 }
 
 void LiveDecoder::chanSee(const std::string& code, bool strong)
@@ -2527,6 +2539,7 @@ void LiveDecoder::chanUnion(const std::string& a, const std::string& b)
     chanKey_ = ck;
     auto it = stores_.find(ck);
     if (it != stores_.end()) { swapStore(it->second); stores_.erase(it); }
+    epg_.resetGuideTransport();
 }
 
 void LiveDecoder::chanTick()
@@ -2904,7 +2917,7 @@ std::vector<Find> LiveDecoder::finds()
         std::lock_guard<std::mutex> lk(mu_);
         out.insert(out.end(), teledataFinds_.begin(), teledataFinds_.end());
     }
-    // European WST data services (Page 3DA Web-Push, RAI Telesoftware/878/Borsa, EuroNews Reuters, Skydata, BBC, TU)
+    // European WST & X/31 data services (3DA Web-Push, RAI Telesoftware/878/Borsa, Skydata, EuroNews Reuters, ...)
     EuroDataCollector euro;
     bool euroMake = false;
     {
@@ -3295,12 +3308,13 @@ void LiveDecoder::find525(const std::string& vbiPath, int64_t frames, int64_t fi
     }
     const size_t ssNow = ss_.programs.size() + ss_.showLists.size() + ss_.channels.size();
     for (auto& p : r.fastPackets)
-        if (p.kind == 'N' || (p.kind == 'E' && jtes)) {
+        if (p.kind == 'N' || p.kind == 'X' || (p.kind == 'E' && jtes)) {
             p.frame += firstFrame;
             fast525_.push_back(std::move(p));
         }
     if (fast525_.size() > 3000000) fast525_.erase(fast525_.begin(), fast525_.begin() + 1000000);   // ~1 hour of 8 lines
-    const bool ssNew = ssNow != ssMade_ || gemWords > 0;
+    const bool hasAmol = !r.amol.empty();
+    const bool ssNew = ssNow != ssMade_ || gemWords > 0 || hasAmol;
     if (!ssNew && (fast525_.size() == fast525Made_ || (++fast525Chunk_ < 4 && fast525Made_))) return;
     ssMade_ = ssNow;
     fast525Chunk_ = 0;
@@ -3308,8 +3322,12 @@ void LiveDecoder::find525(const std::string& vbiPath, int64_t frames, int64_t fi
     auto R = std::make_shared<DecodeResult>();
     R->path = recPath_.empty() ? "live capture" : recPath_;
     R->geom = g_;
-    for (auto& li : r.lines) if (li.mode == MODE_FAST || li.kind.find("StarSight") != std::string::npos) R->lines.push_back(li);
+    for (auto& li : r.lines)
+        if (li.mode == MODE_FAST || li.mode == MODE_AMOL || li.kind.find("StarSight") != std::string::npos)
+            R->lines.push_back(li);
     R->db = ss_;
+    R->amol = r.amol;
+    R->xds = r.xds;
     for (auto& kv : gemWords_) {
         GemstarStream s;
         s.lineNo = kv.first.first;
@@ -3324,12 +3342,26 @@ void LiveDecoder::find525(const std::string& vbiPath, int64_t frames, int64_t fi
     }
     for (auto& li : r.lines) if (li.mode == MODE_GEMSTAR) R->lines.push_back(li);
     jtesDecode(fast525_, R->jtes);
-    for (auto& pk : fast525_)
+    bool hasX = false;
+    for (auto& pk : fast525_) {
+        if (pk.kind == 'X') hasX = true;
         if (pk.kind == 'N' && pk.bytes.size() >= 36) {
             R->nabtsT33.insert(R->nabtsT33.end(), pk.bytes.begin() + 3, pk.bytes.begin() + 36);
             R->nabtsField.push_back((int)(pk.frame * 2 + pk.field - 1));
             R->nabtsLine.push_back(pk.lineNo);
         }
+    }
+    if (hasX) {
+        size_t startX = fast525_.size() > 60000 ? fast525_.size() - 60000 : 0;
+        std::vector<FastPacket> recentX;
+        recentX.reserve(fast525_.size() - startX);
+        for (size_t i = startX; i < fast525_.size(); i++)
+            if (fast525_[i].kind == 'X') recentX.push_back(fast525_[i]);
+        FastReport fr = fdReport(recentX);
+        R->fastReport = std::move(fr.lines);
+        R->fastText = std::move(fr.text);
+        R->fastPackets = std::move(recentX);
+    }
     if (!R->nabtsT33.empty()) {
         try {
             R->nabtsRecords = nabts::read_packets(R->nabtsT33, R->nabtsSummary);
@@ -3345,6 +3377,105 @@ std::shared_ptr<DecodeResult> LiveDecoder::pages525()
 {
     std::lock_guard<std::mutex> lk(mu_);
     return res525_;
+}
+
+const En300708Scanner& LiveDecoder::viewedEpg() const
+{
+    if (!viewKey_.empty() && viewKey_ != chanKey_) {
+        const auto other = stores_.find(viewKey_);
+        if (other != stores_.end()) return other->second.epg;
+    }
+    return epg_;
+}
+
+size_t LiveDecoder::nextviewCount()
+{
+    std::lock_guard<std::mutex> lk(mu_);
+    size_t n = viewedEpg().nextviewCount();
+    if (n) return n;
+    // Fallback: Teletext TV-Guide pages (300..399 / 600..699) in the viewed channel
+    const auto* pgMap = &pages_;
+    if (!viewKey_.empty() && viewKey_ != chanKey_) {
+        const auto other = stores_.find(viewKey_);
+        if (other != stores_.end()) pgMap = &other->second.pages;
+    }
+    std::vector<TtGuidePage> list;
+    for (const auto& kv : *pgMap) {
+        int pn = kv.first;
+        if (!((pn >= 0x300 && pn <= 0x399) || (pn >= 0x600 && pn <= 0x699))) continue;
+        int d0 = pn & 0xF, d1 = (pn >> 4) & 0xF, d2 = (pn >> 8) & 0xF;
+        if (d0 > 9 || d1 > 9 || d2 > 8) continue;
+        int decPg = d2 * 100 + d1 * 10 + d0;
+        for (const auto& sv : kv.second) {
+            if (sv.first == kLiveReceiving) continue;
+            const LivePage& lp = sv.second;
+            const Charset& cs = charset_table(charset_.empty() ? "latin" : charset_, lp.national);
+            TtGuidePage tp; tp.page = decPg;
+            auto rowStr = [&](int r) {
+                auto it = lp.rows.find(r);
+                if (it == lp.rows.end()) return std::string();
+                std::string s;
+                for (uint8_t c : it->second) {
+                    uint8_t v = c & 0x7F;
+                    s += v >= 32 ? from_cp(cs[v - 32]) : " ";
+                }
+                return strip(s);
+            };
+            tp.header = rowStr(0);
+            for (int r = 1; r <= 23; r++) {
+                std::string rs = rowStr(r);
+                if (!rs.empty()) tp.rows.push_back(std::move(rs));
+            }
+            if (!tp.rows.empty()) list.push_back(std::move(tp));
+        }
+    }
+    NextviewGuide g;
+    return parseTeletextTvGuidePages(list, g) ? 1 : 0;
+}
+
+std::vector<NextviewGuide> LiveDecoder::nextviewGuides()
+{
+    std::lock_guard<std::mutex> lk(mu_);
+    auto guides = viewedEpg().nextviewGuides();
+    if (!guides.empty()) return guides;
+    const auto* pgMap = &pages_;
+    if (!viewKey_.empty() && viewKey_ != chanKey_) {
+        const auto other = stores_.find(viewKey_);
+        if (other != stores_.end()) pgMap = &other->second.pages;
+    }
+    std::vector<TtGuidePage> list;
+    for (const auto& kv : *pgMap) {
+        int pn = kv.first;
+        if (!((pn >= 0x300 && pn <= 0x399) || (pn >= 0x600 && pn <= 0x699))) continue;
+        int d0 = pn & 0xF, d1 = (pn >> 4) & 0xF, d2 = (pn >> 8) & 0xF;
+        if (d0 > 9 || d1 > 9 || d2 > 8) continue;
+        int decPg = d2 * 100 + d1 * 10 + d0;
+        for (const auto& sv : kv.second) {
+            if (sv.first == kLiveReceiving) continue;
+            const LivePage& lp = sv.second;
+            const Charset& cs = charset_table(charset_.empty() ? "latin" : charset_, lp.national);
+            TtGuidePage tp; tp.page = decPg;
+            auto rowStr = [&](int r) {
+                auto it = lp.rows.find(r);
+                if (it == lp.rows.end()) return std::string();
+                std::string s;
+                for (uint8_t c : it->second) {
+                    uint8_t v = c & 0x7F;
+                    s += v >= 32 ? from_cp(cs[v - 32]) : " ";
+                }
+                return strip(s);
+            };
+            tp.header = rowStr(0);
+            for (int r = 1; r <= 23; r++) {
+                std::string rs = rowStr(r);
+                if (!rs.empty()) tp.rows.push_back(std::move(rs));
+            }
+            if (!tp.rows.empty()) list.push_back(std::move(tp));
+        }
+    }
+    NextviewGuide g;
+    if (parseTeletextTvGuidePages(list, g)) guides.push_back(std::move(g));
+    return guides;
 }
 
 // a whole picture frame (YUY2, interlaced: even rows field 1, odd rows field 2): the row of each field that

@@ -62,7 +62,7 @@ Drop a raw VBI recording, a FLAC-compressed capture, a 16-bit `.tbc`, a packet s
 
 Download the latest release from [GitHub Releases](https://github.com/AssunaYuuki/teletext_rescue/releases/latest):
 
-- **Windows 10 / 11**: run `TeletextRescue-Setup-v1.7.6.exe` (64-bit) or `TeletextRescue-Setup-v1.7.6-x86.exe` (32-bit), or unpack the portable archive `TeletextRescue-windows-x64.zip` / `TeletextRescue-windows-x86.zip`.
+- **Windows 10 / 11**: run `TeletextRescue-Setup-v1.7.7.exe` (64-bit) or `TeletextRescue-Setup-v1.7.7-x86.exe` (32-bit), or unpack the portable archive `TeletextRescue-windows-x64.zip` / `TeletextRescue-windows-x86.zip`.
 - **Linux** (`x86_64`, `ARM64`, `x86`): unpack `TeletextRescue-linux-*.tar.gz` and run `./TeletextRescue` (GUI) or `./trcli` (CLI).
 - **macOS** (Universal — Apple Silicon & Intel): unpack `TeletextRescue-macos-universal.tar.gz` and launch `Teletext Rescue.app`. On first launch: right-click → **Open**, or run `xattr -dr com.apple.quarantine "Teletext Rescue.app" trcli`.
 
@@ -102,6 +102,15 @@ trcli --replay recording.vbi --realtime                    # Replay through live
 ```
 
 ---
+
+## Highlights in 1.7.7
+
+- **Wink Communications Interactive TV (`55 55 2D`, LSB-first NABTS Hamming-8/4)** decoder with paired-field (`f1 + f2`) interleaving, text/menu extraction, and an authentic **2001–2002 Wink lower-third TV overlay** viewer in both offline and Live modes.
+- **Nielsen AMOL II (2.00 Mbit/s, 96-bit, `0xF20` sync)** decoder with 1 Hz sync/ID station fingerprinting (NBC, The History Channel, Cartoon Network / SID 53), data slot analysis, and dedicated 96-bit UI strip.
+- **ATSC / ITU-R BT.1124 GCR (Ghost Cancellation Reference)** detection on NTSC line 19 and static VITS false-sync filtering on lines 17–18.
+- **Teletext TV-Guide EPG parser** (offline & Live) with multi-day date inference, linked detail-page descriptions, cross-page end-time calculation, and programme flags (`Sub`, `16:9`, `Stereo`, `Repeat`).
+- **Additional VBI & Teletext improvements**: LaserDisc IEC 60857 Philips Code + White Flag, short WST-clocked VBI cue/ID packet detector, V-Chip ratings, soft-correlation VPS fallback + ETSI EN 300 231 PTY genres, multi-line ATVEF/WebTV `T2` trigger fix, and multi-language rotating subpage charset voting.
+- **Live mode upgrades**: `.flac` playback in **Test file…** / drag-and-drop, crisp 16-bit (`u16`) TBC VBI raster rendering, and Live **Services** menu entries for **Wink Interactive TV** and **AMOL I / II**.
 
 ## Highlights in 1.7.6
 

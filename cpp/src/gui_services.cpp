@@ -9,6 +9,7 @@
 #include "gui_app.h"
 #include <mmsystem.h>
 #include "ssjson.h"
+#include "nextview.h"
 #include "slicer.h"
 #include "faxg4.h"
 #include "png.h"
@@ -840,30 +841,103 @@ struct AmolWin : Window {
         HFONT huge = font(hwnd, 40, true), mid = font(hwnd, 14, true), small = font(hwnd, 9), smallb = font(hwnd, 10, true);
         HFONT led = font(hwnd, 38, true, L"Consolas"), ledm = font(hwnd, 13, true, L"Consolas"), mono = font(hwnd, 10, true, L"Consolas");
         const AmolStamp *t = cur();
+        const bool isAmol2 = !A->report.empty() && A->report[0].rfind("AMOL II", 0) == 0;
         // source card
         fill(dc, card, PANEL);
-        int sid = t ? t->sid : (!A->stamps.empty() ? A->stamps[0].sid : -1);
-        text_out(dc, card.left + S(hwnd, 18), card.top + S(hwnd, 10), sid >= 0 ? fmt("SID %d", sid) : "\xE2\x80\x94", FG, huge);
-        std::string net = sid >= 0 ? amolSourceName(sid) : "";
-        if (!net.empty()) {
-            RECT nb{card.left + S(hwnd, 20), card.top + S(hwnd, 76), card.left + S(hwnd, 36) + (int)net.size() * S(hwnd, 12), card.top + S(hwnd, 104)};
-            fill(dc, nb, service_colour("AMOL")); text_out(dc, nb.left + S(hwnd, 8), nb.top + S(hwnd, 3), net, RGB(0, 0, 0), smallb);
-            text_out(dc, nb.right + S(hwnd, 10), nb.top + S(hwnd, 5), "network feed (same ID on all its recordings)", MUTED, small);
+        if (isAmol2) {
+            // Find channel name from AMOL II fingerprint or XDS fallback
+            std::string net;
+            for (auto &ln : A->report) {
+                size_t lb = ln.find('['), rb = ln.rfind(']');
+                if (lb != std::string::npos && rb != std::string::npos && rb > lb + 1) {
+                    net = ln.substr(lb + 1, rb - lb - 1);
+                    break;
+                }
+            }
+            if (net.empty()) {
+                for (auto &x : R->xds) {
+                    if (x.rfind("XDS Channel network: ", 0) == 0) { net = x.substr(21); break; }
+                    if (net.empty() && x.rfind("XDS Channel call letters: ", 0) == 0) net = x.substr(26);
+                }
+            }
+            text_out(dc, card.left + S(hwnd, 18), card.top + S(hwnd, 10), "AMOL II", FG, huge);
+            std::string badge = net.empty() ? "2.00 Mbit/s" : net;
+            RECT nb{card.left + S(hwnd, 20), card.top + S(hwnd, 76),
+                    std::min(card.right - S(hwnd, 14), card.left + S(hwnd, 38) + (int)badge.size() * S(hwnd, 9)),
+                    card.top + S(hwnd, 104)};
+            fill(dc, nb, service_colour("AMOL"));
+            text_out(dc, nb.left + S(hwnd, 8), nb.top + S(hwnd, 3), badge, RGB(0, 0, 0), smallb);
+            text_out(dc, card.left + S(hwnd, 20), card.bottom - S(hwnd, 26),
+                     fmt("%lld words \xC2\xB7 %lld exact 0xF20 sync \xC2\xB7 2.00 Mbit/s (96-bit)", (long long)A->words,
+                         (long long)A->parityOk), MUTED, small);
+        } else {
+            int sid = t ? t->sid : (!A->stamps.empty() ? A->stamps[0].sid : -1);
+            text_out(dc, card.left + S(hwnd, 18), card.top + S(hwnd, 10), sid >= 0 ? fmt("SID %d", sid) : "\xE2\x80\x94", FG, huge);
+            std::string net = sid >= 0 ? amolSourceName(sid) : "";
+            if (!net.empty()) {
+                RECT nb{card.left + S(hwnd, 20), card.top + S(hwnd, 76), card.left + S(hwnd, 36) + (int)net.size() * S(hwnd, 12), card.top + S(hwnd, 104)};
+                fill(dc, nb, service_colour("AMOL")); text_out(dc, nb.left + S(hwnd, 8), nb.top + S(hwnd, 3), net, RGB(0, 0, 0), smallb);
+                text_out(dc, nb.right + S(hwnd, 10), nb.top + S(hwnd, 5), "network feed (same ID on all its recordings)", MUTED, small);
+            }
+            text_out(dc, card.left + S(hwnd, 20), card.bottom - S(hwnd, 26),
+                     fmt("%lld words \xC2\xB7 %lld with data \xC2\xB7 %lld parity errors \xC2\xB7 %zu seconds stamped", (long long)A->words,
+                         (long long)(A->parityOk + A->parityBad), (long long)A->parityBad, A->stamps.size()), MUTED, small);
         }
-        text_out(dc, card.left + S(hwnd, 20), card.bottom - S(hwnd, 26),
-                 fmt("%lld words \xC2\xB7 %lld with data \xC2\xB7 %lld parity errors \xC2\xB7 %zu seconds stamped", (long long)A->words,
-                     (long long)(A->parityOk + A->parityBad), (long long)A->parityBad, A->stamps.size()), MUTED, small);
         // the timestamp as the station sent it
         fill(dc, clock, RGB(0x11, 0x11, 0x11));
         RECT in{clock.left + S(hwnd, 10), clock.top + S(hwnd, 10), clock.right - S(hwnd, 10), clock.bottom - S(hwnd, 10)}; fill(dc, in, RGB(0, 0, 0));
-        if (t) {
+        if (isAmol2) {
+            text_out(dc, in.left + S(hwnd, 16), in.top + S(hwnd, 10), "Nielsen AMOL II (96-bit encrypted)", service_colour("AMOL"), mid);
+            int ly = in.top + S(hwnd, 38);
+            for (size_t i = 1; i < A->report.size() && i <= 3; i++) {
+                std::string line = A->report[i];
+                while (!line.empty() && line[0] == ' ') line.erase(0, 1);
+                if (line.size() > 54) line = line.substr(0, 51) + "...";
+                text_out(dc, in.left + S(hwnd, 16), ly, line, ACCENT2, small);
+                ly += S(hwnd, 22);
+            }
+        } else if (t) {
             text_out(dc, in.left + S(hwnd, 18), in.top + S(hwnd, 8), fmt("%d:%02d:%02d", t->hour, t->minute, t->second), service_colour("AMOL"), led);
             text_out(dc, in.left + S(hwnd, 20), in.top + S(hwnd, 70), fmt("%s %d  %s", MONTHS[(t->month + 11) % 12], t->day, t->pm ? "PM" : "AM"), ACCENT2, ledm);
             text_out(dc, in.right - S(hwnd, 16), in.top + S(hwnd, 74), rec_time(t->frame / frame_rate(*R)) + " in the recording", MUTED, small, TA_RIGHT);
         } else text_out(dc, in.left + S(hwnd, 18), in.top + S(hwnd, 20), "no timestamps on this line", MUTED, mid);
-        text_out(dc, in.right - S(hwnd, 16), in.top + S(hwnd, 10), "station clock, frame addresses 2/3", DIM, small, TA_RIGHT);
-        // the 48 bits of the word, coloured by field
+        if (!isAmol2) text_out(dc, in.right - S(hwnd, 16), in.top + S(hwnd, 10), "station clock, frame addresses 2/3", DIM, small, TA_RIGHT);
+        // the 48 bits of the word (AMOL I) or 96-bit frame layout (AMOL II)
         fill(dc, strip, PANEL);
+        if (isAmol2) {
+            int x0 = strip.left + S(hwnd, 16), wtot = std::max(200, (int)(strip.right - strip.left - S(hwnd, 32)));
+            int ty = strip.top + S(hwnd, 10), cy = ty + S(hwnd, 22), ch = S(hwnd, 28);
+            int wSync = wtot * 12 / 96;
+            RECT rs{x0, cy, x0 + wSync - 2, cy + ch};
+            fill(dc, rs, RGB(0xf2, 0xe0, 0x3c));
+            RECT rsi{rs.left + 2, rs.top + 2, rs.right - 2, rs.bottom - 2};
+            fill(dc, rsi, RGB(0x18, 0x18, 0x18));
+            text_out(dc, (rs.left + rs.right) / 2, ty, "Sync (12b)", RGB(0xf2, 0xe0, 0x3c), small, TA_CENTER);
+            text_out(dc, (rs.left + rs.right) / 2, cy + S(hwnd, 6), "0xF20", RGB(0xf2, 0xe0, 0x3c), mono, TA_CENTER);
+            // Parse 12 x 7-bit hex symbols from report[1] if present
+            std::vector<std::string> syms;
+            if (A->report.size() > 1) {
+                size_t eq = A->report[1].find("12x7b = ");
+                if (eq != std::string::npos) {
+                    std::string rest = A->report[1].substr(eq + 8);
+                    for (int g = 0; g < 12 && g * 3 + 2 <= (int)rest.size(); g++)
+                        syms.push_back(rest.substr(g * 3, 2));
+                }
+            }
+            int wPay = (wtot - wSync) / 12;
+            for (int g = 0; g < 12; g++) {
+                int x = x0 + wSync + g * wPay;
+                COLORREF c = (g < 4) ? RGB(0x3c, 0xe8, 0xe8) : (g < 8 ? RGB(0x3c, 0xcf, 0x3c) : RGB(0xb0, 0x4c, 0xc8));
+                RECT r{x + 1, cy, x + wPay - 2, cy + ch};
+                fill(dc, r, c);
+                RECT ri{r.left + 2, r.top + 2, r.right - 2, r.bottom - 2};
+                fill(dc, ri, RGB(0x18, 0x18, 0x18));
+                text_out(dc, (r.left + r.right) / 2, ty, fmt("S%d", g), c, small, TA_CENTER);
+                text_out(dc, (r.left + r.right) / 2, cy + S(hwnd, 6), g < (int)syms.size() ? syms[g] : "--", FG, mono, TA_CENTER);
+            }
+            text_out(dc, x0, cy + ch + S(hwnd, 6), "AMOL II 96-bit frame (12-bit sync 111100100000 + 12 x 7-bit symbols, 1 Hz sync/ID shown)", MUTED, small);
+            return;
+        }
         struct F { const char *name; int len; COLORREF c; };
         static const F fields[] = {{"Ref", 3, RGB(0xf2, 0xe0, 0x3c)}, {"Start", 4, RGB(0xa8, 0x2a, 0x2a)}, {"Frame", 5, RGB(0x3a, 0x5b, 0xff)},
                                    {"Source", 6, RGB(0xff, 0x40, 0x40)}, {"Month", 4, RGB(0x3c, 0xcf, 0x3c)}, {"Day", 5, RGB(0xff, 0x3c, 0xf0)},
@@ -917,6 +991,17 @@ struct AmolWin : Window {
                     lv_set(lst, (int)i, 4, t.parityOk ? "ok" : "copies agree");
                 }
                 sel = 0;
+            } else if (!A->report.empty() && A->report[0].rfind("AMOL II", 0) == 0) {
+                lst = listview(hwnd, 10, {{"Line", 90}, {"AMOL II summary", 840}});
+                int row = 0;
+                for (auto &a : R->amol) {
+                    std::string ln = fmt("L%d f%d", a.lineNo, a.field);
+                    for (auto &line : a.report) {
+                        lv_set(lst, row, 0, ln);
+                        lv_set(lst, row, 1, line);
+                        row++;
+                    }
+                }
             } else {
                 lst = listview(hwnd, 10, {{"Frame address", 110}, {"Payload (35 bits)", 160}, {"Times", 80}, {"First seen", -60}});
                 for (size_t i = 0; i < A->other.size(); i++) {
@@ -1960,6 +2045,523 @@ struct TviWin : Window {
     }
 };
 
+struct NextviewWin : Window {
+    std::shared_ptr<const NextviewGuide> guide;
+    std::function<std::shared_ptr<const NextviewGuide>()> source;
+    using Event = NextviewProgramme;
+    std::vector<std::vector<const Event*>> schedules;
+    std::vector<int> days;
+    const Event* selection = nullptr;
+    int date = 0, channel = 0, top = 0, first = 0, anchor = 0;
+    POINT pointer{-1, -1};
+    bool trackingMouse = false;
+
+    static constexpr COLORREF backdrop = RGB(6, 12, 41), panel = RGB(22, 41, 100);
+    static constexpr COLORREF cell = RGB(34, 57, 117), hoverCell = RGB(46, 80, 151);
+    static constexpr COLORREF ink = RGB(244, 248, 255), muted = RGB(170, 198, 239);
+    static constexpr COLORREF accent = RGB(255, 219, 95), line = RGB(47, 72, 132);
+    static constexpr int dayMinutes = 24 * 60;
+
+    struct Layout {
+        RECT hero{}, dateBox{}, info{}, prevDay{}, nextDay{}, prevTime{}, nextTime{}, grid{};
+        int pad = 0, rail = 0, rowHeight = 0, rows = 0, timeline = 0, span = 0, footer = 0;
+    };
+
+    int px(int n) const { return S(hwnd, n); }
+    int day() const { return days.empty() ? 0 : days[date]; }
+    int start(const Event& e) const { return (e.mjd - day()) * dayMinutes + e.start; }
+    static bool overnight(const Event& e) { return e.stop >= 0 && e.stop < e.start; }
+    int end(const Event& e) const
+    {
+        return e.stop < 0 ? start(e) + 1 : std::max(start(e) + 1,
+            (e.mjd - day() + int(overnight(e))) * dayMinutes + e.stop);
+    }
+
+    Layout layout() const
+    {
+        RECT rc{}; GetClientRect(hwnd, &rc);
+        Layout g;
+        g.pad = px(28);
+        const int right = std::max(g.pad, int(rc.right) - g.pad);
+        const int button = px(36), controlY = px(25), controlBottom = controlY + button;
+        g.info = {right - px(104), controlY, right, controlBottom};
+        const int dateRight = g.info.left - px(10);
+        g.nextDay = {dateRight - button, controlY, dateRight, controlBottom};
+        g.dateBox = {g.nextDay.left - px(164), controlY, g.nextDay.left, controlBottom};
+        g.prevDay = {g.dateBox.left - button, controlY, g.dateBox.left, controlBottom};
+        g.hero = {g.pad, px(78), right, px(220)};
+        g.rail = g.hero.bottom + px(16);
+        g.timeline = g.pad + px(165);
+        g.span = rc.right >= px(1340) ? 240 : 180;
+        const int gridTop = g.rail + px(40);
+        const int available = std::max(px(42), int(rc.bottom) - gridTop - px(56));
+        const int channels = std::max(1, int(schedules.size()));
+        g.rowHeight = std::clamp(available / std::min(channels, 8), px(43), px(76));
+        g.rows = std::max(1, std::min(channels, available / g.rowHeight));
+        g.grid = {g.pad, gridTop, right, gridTop + g.rows * g.rowHeight};
+        g.footer = g.grid.bottom + px(14);
+        g.prevTime = {g.timeline - px(62), g.rail, g.timeline - px(38), gridTop - px(7)};
+        g.nextTime = {g.timeline - px(34), g.rail, g.timeline - px(10), gridTop - px(7)};
+        return g;
+    }
+
+    void keepChannelVisible(const Layout& g)
+    {
+        top = std::clamp(top, std::max(0, channel - g.rows + 1), channel);
+        top = std::min(top, std::max(0, int(schedules.size()) - g.rows));
+    }
+
+    void reveal(const Layout& g)
+    {
+        keepChannelVisible(g);
+        if (selection) {
+            const int minute = std::max(0, start(*selection));
+            if (end(*selection) <= first || minute >= first + g.span)
+                first = std::max(0, (minute / 30 - 1) * 30);
+        }
+        first = std::clamp(first, 0, dayMinutes - g.span);
+    }
+
+    const Event* nearest(int minute, const Layout& g, bool visibleOnly) const
+    {
+        const Event* best = nullptr;
+        int distance = dayMinutes + 1;
+        for (const Event* e : schedules[channel]) {
+            const int begin = start(*e), finish = end(*e);
+            if (finish <= 0) continue;
+            if (begin >= dayMinutes) break;
+            if (visibleOnly && (finish <= first || begin >= first + g.span)) continue;
+            const int delta = std::max({0, begin - minute, minute - finish + 1});
+            if (delta < distance) { best = e; distance = delta; }
+        }
+        return best;
+    }
+
+    void indexGuide()
+    {
+        schedules.assign(guide->channels.size(), {});
+        days.clear();
+        date = 0;
+        struct Coverage { std::set<int> channels; size_t events = 0; };
+        std::map<int, Coverage> coverage;
+        for (const auto& e : guide->programmes) {
+            schedules[e.channel].push_back(&e);
+            coverage[e.mjd].channels.insert(e.channel);
+            ++coverage[e.mjd].events;
+            if (overnight(e) && e.stop > 0) coverage[e.mjd + 1].channels.insert(e.channel);
+        }
+        std::pair<size_t, size_t> best{};
+        for (const auto& [mjd, block] : coverage) {
+            const auto score = std::make_pair(block.channels.size(), block.events);
+            if (score > best) { best = score; date = int(days.size()); }
+            days.push_back(mjd);
+        }
+    }
+
+    void initGuide()
+    {
+        indexGuide();
+        channel = std::max(0, guide->currentChannel);
+        const auto g = layout();
+        anchor = 12 * 60;
+        first = ((anchor - g.span / 3) / 30) * 30;
+        selection = nearest(anchor, g, false);
+        reveal(g);
+    }
+
+    void refreshGuide()
+    {
+        if (!source) return;
+        auto update = source();
+        if (!update || update->channels.empty() || *update == *guide) return;
+
+        const int viewedDay = day();
+        const auto station = guide->channels[channel];
+        const int selectedBlock = selection ? selection->block : -1;
+        const int selectedDay = selection ? selection->mjd : 0;
+        const int selectedStart = selection ? selection->start : -1;
+        selection = nullptr;
+        guide = std::move(update);
+        indexGuide();
+        if (viewedDay && !days.empty()) {
+            const auto same = std::lower_bound(days.begin(), days.end(), viewedDay);
+            date = same == days.end() ? int(days.size()) - 1 : int(same - days.begin());
+        }
+        const auto match = std::find_if(guide->channels.begin(), guide->channels.end(), [&](const auto& next) {
+            return station.cni ? next.cni == station.cni : next.name == station.name;
+        });
+        channel = match == guide->channels.end() ? std::max(0, guide->currentChannel) : int(match - guide->channels.begin());
+        const auto g = layout();
+        for (const auto* e : schedules[channel]) {
+            if (e->block != selectedBlock || e->mjd != selectedDay || e->start != selectedStart) continue;
+            selection = e;
+            break;
+        }
+        if (!selection) selection = nearest(anchor, g, true);
+        reveal(g);
+        InvalidateRect(hwnd, nullptr, FALSE);
+    }
+
+    static std::string dayLabel(int mjd)
+    {
+        int y, m, d, wd;
+        civil_from_days(mjd - 40587, y, m, d, wd);
+        return fmt("%s, %d %s %d", DAYS[wd], d, MONTHS[m - 1], y);
+    }
+
+    void chooseChannel(int target, const Layout& g)
+    {
+        channel = std::clamp(target, 0, int(schedules.size()) - 1);
+        selection = nearest(anchor, g, true);
+        keepChannelVisible(g);
+    }
+
+    void moveDate(int delta, const Layout& g)
+    {
+        if (days.empty()) return;
+        const int next = std::clamp(date + delta, 0, int(days.size()) - 1);
+        if (next == date) return;
+        date = next;
+        selection = nearest(anchor, g, false);
+        reveal(g);
+    }
+
+    void moveTime(int delta, const Layout& g)
+    {
+        first = std::clamp(first + delta, 0, dayMinutes - g.span);
+        anchor = std::clamp(anchor, first, first + g.span - 1);
+        if (!selection || end(*selection) <= first || start(*selection) >= first + g.span)
+            selection = nearest(anchor, g, true);
+    }
+
+    void moveEvent(int direction, const Layout& g)
+    {
+        const auto& row = schedules[channel];
+        if (!selection) {
+            selection = nearest(anchor, g, false);
+        } else {
+            auto it = std::find(row.begin(), row.end(), selection);
+            if (direction < 0 && it != row.begin()) --it;
+            else if (direction > 0 && it != row.end()) ++it;
+            if (it != row.end() && end(**it) > 0 && start(**it) < dayMinutes)
+                selection = *it;
+            else if (!days.empty() && date + direction >= 0 && date + direction < int(days.size())) {
+                anchor = direction > 0 ? 0 : dayMinutes - 1;
+                first = direction > 0 ? 0 : dayMinutes - g.span;
+                moveDate(direction, g);
+            }
+        }
+        if (selection) anchor = std::max(0, start(*selection));
+        reveal(g);
+    }
+
+    int xOf(int minute, const Layout& g) const
+    {
+        return g.timeline + (minute - first) * int(g.grid.right - g.timeline) / g.span;
+    }
+
+    RECT eventRect(const Event& e, const RECT& row, const Layout& g) const
+    {
+        const int begin = start(e), finish = end(e);
+        if (finish <= first || begin >= first + g.span) return {};
+        const long x = xOf(std::max(begin, first), g) + 1;
+        const long right = std::max(x + (e.stop < 0 ? px(6) : 1),
+            long(xOf(std::min(finish, first + g.span), g) - px(2)));
+        return {x, row.top + px(3), std::min(row.right, right), row.bottom - px(3)};
+    }
+
+    static void surface(HDC dc, const RECT& r, COLORREF colour)
+    {
+        if (r.left >= r.right || r.top >= r.bottom) return;
+        const COLORREF ridge = RGB((3 * GetRValue(colour) + 255) / 4,
+                                   (3 * GetGValue(colour) + 255) / 4, (3 * GetBValue(colour) + 255) / 4);
+        const COLORREF shade = RGB(GetRValue(colour) / 2, GetGValue(colour) / 2, GetBValue(colour) / 2);
+        fill(dc, r, colour);
+        if (r.right - r.left < 4) return;
+        fill(dc, {r.left, r.top, r.right, r.top + 1}, ridge);
+        fill(dc, {r.left, r.top + 1, r.left + 1, r.bottom}, ridge);
+        fill(dc, {r.left, r.bottom - 1, r.right, r.bottom}, shade);
+        fill(dc, {r.right - 1, r.top + 1, r.right, r.bottom - 1}, shade);
+    }
+
+    static RECT padded(RECT r, long x, long y = 0)
+    {
+        InflateRect(&r, -x, -y);
+        return r;
+    }
+
+    void oneLine(HDC dc, RECT r, const std::string& text, COLORREF colour, HFONT type, UINT align = DT_LEFT) const
+    {
+        if (r.left < r.right && r.top < r.bottom)
+            draw_text(dc, r, text, colour, type, align | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+    }
+
+    void control(HDC dc, const RECT& r, const std::string& name, bool enabled = true) const
+    {
+        surface(dc, r, enabled && PtInRect(&r, pointer) ? hoverCell : panel);
+        oneLine(dc, r, name, enabled ? ink : muted, font(hwnd, name.size() == 3 ? 14 : 10, true), DT_CENTER);
+    }
+
+    void paintHero(HDC dc, const Layout& g) const
+    {
+        const RECT r = g.hero;
+        // The receiver's information panel, above the separate programme grid.
+        for (long y = r.top; y < r.bottom; ++y) {
+            const int t = int((y - r.top) * 100 / std::max(1L, r.bottom - r.top));
+            fill(dc, {r.left, y, r.right, y + 1}, RGB(39 - t / 4, 74 - t / 2, 157 - t * 4 / 5));
+        }
+        fill(dc, {r.left, r.top, r.right, r.top + 1}, RGB(108, 161, 232));
+        fill(dc, {r.left, r.top + 1, r.left + px(4), r.bottom}, accent);
+        fill(dc, {r.left, r.bottom - 1, r.right, r.bottom}, RGB(6, 15, 46));
+
+        const auto& station = guide->channels[channel];
+        const long x = r.left + px(25), limit = r.right - px(24);
+        std::string heading = station.name;
+        std::string sub = days.empty() ? "No programme data recovered" : dayLabel(day());
+        std::string title = "No listings at this time";
+        if (selection) {
+            heading += "  \xC2\xB7  " + nextviewClock(selection->start);
+            if (selection->stop >= 0) heading += " \xE2\x80\x93 " + nextviewClock(selection->stop);
+            heading += " UTC";
+            title = selection->title.empty() ? "(No title received)" : selection->title;
+            sub = dayLabel(selection->mjd);
+        } else if (!nearest(anchor, g, false)) {
+            title = "No listings recovered for this channel";
+        }
+        sub += fmt("  \xC2\xB7  CNI %04X", station.cni);
+        if (channel == guide->currentChannel) sub += "  \xC2\xB7  Host channel";
+        oneLine(dc, {x, r.top + px(17), limit, r.top + px(45)}, heading, accent, font(hwnd, 12, true, L"Tahoma"));
+        oneLine(dc, {x, r.top + px(47), limit, r.top + px(98)}, title, ink, font(hwnd, 26, true, L"Tahoma"));
+        oneLine(dc, {x, r.top + px(104), limit, r.bottom - px(13)}, sub, muted, font(hwnd, 10, false, L"Tahoma"));
+    }
+
+    void paintRow(HDC dc, const Layout& g, int id, RECT row) const
+    {
+        const RECT stationRect{row.left, row.top + px(3), g.timeline - px(10), row.bottom - px(3)};
+        surface(dc, stationRect, id == channel ? hoverCell : panel);
+        if (id == channel)
+            fill(dc, {stationRect.left, stationRect.top + px(8), stationRect.left + px(3), stationRect.bottom - px(8)}, accent);
+        oneLine(dc, padded(stationRect, px(13)), guide->channels[id].name, id == channel ? ink : muted, font(hwnd, 11, true, L"Tahoma"));
+        fill(dc, {g.timeline, row.top + 1, row.right, row.bottom - 1}, id == channel ? RGB(19, 35, 74) : RGB(11, 24, 60));
+        for (int minute = first + 30; minute < first + g.span; minute += 30) {
+            const int x = xOf(minute, g);
+            fill(dc, {x, row.top, x + 1, row.bottom}, line);
+        }
+
+        const Event* focus = nullptr;
+        for (const Event* e : schedules[id]) {
+            if (start(*e) >= first + g.span) break;
+            if (e == selection) focus = e;
+            else paintEvent(dc, *e, eventRect(*e, row, g), false);
+        }
+        if (focus) paintEvent(dc, *focus, eventRect(*focus, row, g), true);
+    }
+
+    void paintEvent(HDC dc, const Event& e, RECT r, bool selected) const
+    {
+        if (r.left >= r.right) return;
+        const long width = r.right - r.left;
+        const COLORREF bg = selected ? accent : PtInRect(&r, pointer) ? hoverCell : cell;
+        const COLORREF fg = selected ? backdrop : ink;
+        surface(dc, r, bg);
+        if (width < px(26)) return;
+
+        const auto title = e.title.empty() ? "(Untitled)" : e.title;
+        RECT caption = padded(r, px(width < px(85) ? 5 : 9));
+        if (width < px(94)) {
+            oneLine(dc, caption, title, fg, font(hwnd, 9, selected, L"Tahoma"));
+            return;
+        }
+        caption.bottom = caption.top + (r.bottom - r.top) * 3 / 5;
+        oneLine(dc, caption, title, fg, font(hwnd, 10, selected, L"Tahoma"));
+        caption.top = caption.bottom - px(2);
+        caption.bottom = r.bottom - px(3);
+        const auto time = nextviewClock(e.start) + (width >= px(130) && e.stop >= 0 ? " \xE2\x80\x93 " + nextviewClock(e.stop) : "");
+        oneLine(dc, caption, time, selected ? RGB(70, 51, 15) : muted, font(hwnd, 8, false, L"Tahoma"));
+    }
+
+    RECT footerKey(const Layout& g, int key) const
+    {
+        const long x = g.pad + px(key * 106);
+        return {x, g.footer + px(7), x + px(100), g.footer + px(32)};
+    }
+
+    void shortcut(int key, const Layout& g)
+    {
+        switch (key) {
+        case 0: moveDate(-1, g); break;
+        case 1: moveDate(1, g); break;
+        case 2: moveTime(-60, g); break;
+        case 3: moveTime(60, g); break;
+        }
+    }
+
+    void paint(HDC dc, RECT rc) const
+    {
+        fill(dc, rc, backdrop);
+        const auto g = layout();
+        const long limit = g.prevDay.left - px(16);
+        oneLine(dc, {g.pad, px(14), limit, px(49)}, "NexTView EPG", ink, font(hwnd, 21, true, L"Tahoma"));
+        oneLine(dc, {g.pad, px(48), limit, px(68)}, guide->provider, muted, font(hwnd, 10));
+        control(dc, g.prevDay, "\xE2\x80\xB9", date > 0);
+        control(dc, g.nextDay, "\xE2\x80\xBA", date + 1 < int(days.size()));
+        control(dc, g.info, "Signal info");
+        oneLine(dc, g.dateBox, days.empty() ? "No dates recovered" : dayLabel(day()), ink, font(hwnd, 10, true), DT_CENTER);
+        paintHero(dc, g);
+
+        oneLine(dc, {g.pad, g.rail, g.prevTime.left - px(3), g.grid.top - px(7)}, "Channels", muted, font(hwnd, 10, true));
+        control(dc, g.prevTime, "\xE2\x80\xB9", first > 0);
+        control(dc, g.nextTime, "\xE2\x80\xBA", first + g.span < dayMinutes);
+        for (int minute = first; minute < first + g.span; minute += 30) {
+            const int x = xOf(minute, g);
+            oneLine(dc, {x + px(7), g.rail, xOf(minute + 30, g), g.grid.top - px(6)},
+                nextviewClock(minute), minute == first ? accent : muted, font(hwnd, 10, true, L"Tahoma"));
+        }
+        for (int row = 0; row < g.rows && top + row < int(schedules.size()); ++row) {
+            const long y = g.grid.top + row * g.rowHeight;
+            paintRow(dc, g, top + row, {g.grid.left, y, g.grid.right, y + g.rowHeight});
+        }
+
+        fill(dc, {g.pad, g.footer, g.grid.right, g.footer + 1}, line);
+        static constexpr const char* actions[] = {"Prev day", "Next day", "Earlier", "Later"};
+        static constexpr COLORREF remote[] = {RGB(232, 73, 73), RGB(96, 201, 111), accent, RGB(95, 168, 245)};
+        const bool enabled[] = {date > 0, date + 1 < int(days.size()), first > 0, first + g.span < dayMinutes};
+        for (int k = 0; k < 4; ++k) {
+            const RECT r = footerKey(g, k);
+            if (r.right > g.grid.right) break;
+            if (enabled[k] && PtInRect(&r, pointer)) surface(dc, r, hoverCell);
+            const RECT key{r.left + 1, r.top + px(4), r.left + px(22), r.bottom - px(4)};
+            surface(dc, key, enabled[k] ? remote[k] : line);
+            oneLine(dc, key, fmt("F%d", k + 1), enabled[k] ? backdrop : muted, font(hwnd, 8, true), DT_CENTER);
+            oneLine(dc, {key.right + px(5), r.top, r.right, r.bottom}, actions[k], enabled[k] ? ink : muted, font(hwnd, 9));
+        }
+        if (g.grid.right - g.pad >= px(880)) {
+            const auto keys = "\xE2\x86\x90 \xE2\x86\x92  Programme     \xE2\x86\x91 \xE2\x86\x93  Channel";
+            oneLine(dc, {footerKey(g, 3).right + px(17), g.footer + px(8), g.grid.right - px(175), g.footer + px(31)},
+                keys, muted, font(hwnd, 9));
+        }
+        const std::string channels = g.rows == int(schedules.size())
+            ? fmt("%zu channels  \xC2\xB7  UTC", schedules.size())
+            : fmt("%d\xE2\x80\x93%d / %zu channels  \xC2\xB7  UTC", top + 1, top + g.rows, schedules.size());
+        oneLine(dc, {g.grid.right - px(174), g.footer + px(8), g.grid.right, g.footer + px(31)},
+            channels, muted, font(hwnd, 9), DT_RIGHT);
+    }
+
+    void signalInfo() const
+    {
+        std::string body = nextviewSummary(*guide) + "\n\n" +
+            fmt("Database versions %d / %d\nNavigation blocks received %zu / %d\n",
+                guide->versions[0], guide->versions[1], guide->navigationReceived, guide->navigationAnnounced);
+        if (guide->mipAdvertised) body += "The Magazine Inventory Page advertises this EPG (code E3).\n";
+        body += "\n";
+        for (int i = 0; i < int(guide->channels.size()); ++i) {
+            const auto& station = guide->channels[i];
+            body += fmt("%s   CNI %04X   %d days advertised", station.name.c_str(), station.cni, station.days);
+            if (i == guide->currentChannel) body += "   (host)";
+            body += "\n";
+        }
+        text_window(hwnd, "NexTView signal info", guide->provider, body);
+    }
+
+    LRESULT proc(UINT m, WPARAM w, LPARAM l) override
+    {
+        switch (m) {
+        case WM_CREATE:
+            dark_window(hwnd);
+            initGuide();
+            if (source) SetTimer(hwnd, 1, 4000, nullptr);
+            return 0;
+        case WM_TIMER: refreshGuide(); return 0;
+        case WM_GETMINMAXINFO: {
+            auto* sizes = reinterpret_cast<MINMAXINFO*>(l);
+            sizes->ptMinTrackSize = {px(690), px(500)};
+            return 0;
+        }
+        case WM_SIZE: reveal(layout()); InvalidateRect(hwnd, nullptr, FALSE); return 0;
+        case WM_PAINT: paint_buffered(hwnd, [this](HDC dc, RECT rc) { paint(dc, rc); }); return 0;
+        case WM_ERASEBKGND: return 1;
+        case WM_GETDLGCODE: return DLGC_WANTARROWS | DLGC_WANTCHARS | DLGC_WANTALLKEYS;
+        case WM_KEYDOWN: {
+            const auto g = layout();
+            switch (w) {
+            case VK_LEFT: moveEvent(-1, g); break;
+            case VK_RIGHT: moveEvent(1, g); break;
+            case VK_UP: chooseChannel(channel - 1, g); break;
+            case VK_DOWN: chooseChannel(channel + 1, g); break;
+            case VK_PRIOR: moveDate(-1, g); break;
+            case VK_NEXT: moveDate(1, g); break;
+            case VK_F1: case VK_F2: case VK_F3: case VK_F4: shortcut(int(w - VK_F1), g); break;
+            case 'I': signalInfo(); break;
+            default: return Window::proc(m, w, l);
+            }
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+        }
+        case WM_MOUSEWHEEL: case WM_MOUSEHWHEEL: {
+            const auto g = layout();
+            const int delta = GET_WHEEL_DELTA_WPARAM(w) > 0 ? 1 : -1;
+            if (m == WM_MOUSEHWHEEL || (GET_KEYSTATE_WPARAM(w) & MK_SHIFT))
+                moveTime(60 * delta, g);
+            else chooseChannel(channel - delta, g);
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+        }
+        case WM_MOUSEMOVE:
+            pointer = {GET_X_LPARAM(l), GET_Y_LPARAM(l)};
+            if (!trackingMouse) {
+                TRACKMOUSEEVENT watch{sizeof watch, TME_LEAVE, hwnd, 0};
+                trackingMouse = TrackMouseEvent(&watch) != FALSE;
+            }
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+        case WM_MOUSELEAVE:
+            pointer = {-1, -1};
+            trackingMouse = false;
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+        case WM_LBUTTONDOWN: {
+            SetFocus(hwnd);
+            const auto g = layout();
+            const POINT at{GET_X_LPARAM(l), GET_Y_LPARAM(l)};
+            if (PtInRect(&g.prevDay, at)) moveDate(-1, g);
+            else if (PtInRect(&g.nextDay, at)) moveDate(1, g);
+            else if (PtInRect(&g.prevTime, at)) moveTime(-60, g);
+            else if (PtInRect(&g.nextTime, at)) moveTime(60, g);
+            else if (PtInRect(&g.info, at)) signalInfo();
+            else if (at.y >= g.footer) {
+                for (int k = 0; k < 4; ++k) {
+                    const RECT key = footerKey(g, k);
+                    if (PtInRect(&key, at)) { shortcut(k, g); break; }
+                }
+            }
+            else if (PtInRect(&g.grid, at)) {
+                const int row = int((at.y - g.grid.top) / g.rowHeight);
+                chooseChannel(top + row, g);
+                if (at.x >= g.timeline) {
+                    anchor = first + int(at.x - g.timeline) * g.span / std::max(1L, g.grid.right - g.timeline);
+                    const long y = g.grid.top + row * g.rowHeight;
+                    const RECT bounds{g.grid.left, y, g.grid.right, y + g.rowHeight};
+                    const auto* previous = selection;
+                    selection = nullptr;
+                    for (const Event* e : schedules[channel]) {
+                        if (start(*e) >= first + g.span) break;
+                        const RECT tile = eventRect(*e, bounds, g);
+                        if (PtInRect(&tile, at)) {
+                            selection = e;
+                            if (e == previous) break;
+                        }
+                    }
+                }
+            }
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+        }
+        case WM_NCDESTROY: { LRESULT result = Window::proc(m, w, l); delete this; return result; }
+        }
+        return Window::proc(m, w, l);
+    }
+};
+
 // ================================================================ 5.73 Mbit/s data and plain text
 struct TextWin : Window {
     std::string title, subtitle, body, summary_text;
@@ -2011,6 +2613,29 @@ void gemstar_window(HWND owner, const ResultPtr &r)
     open_window(w, owner, L"TRGemstar", "Gemstar \xE2\x80\x94 " + file_name(*r), 1180, 860);
     SetFocus(w->hwnd);
 }
+void nextview_window(HWND owner, std::shared_ptr<const NextviewGuide> guide,
+                     std::function<std::shared_ptr<const NextviewGuide>()> source)
+{
+    if (!guide || guide->channels.empty()) return;
+    auto* window = new NextviewWin;
+    window->guide = std::move(guide);
+    window->source = std::move(source);
+    const std::string title = "NexTView EPG \xE2\x80\x94 " + window->guide->provider;
+    RECT work{};
+    const HMONITOR monitor = MonitorFromWindow(owner, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO screen{sizeof screen};
+    if (GetMonitorInfoW(monitor, &screen)) work = screen.rcWork;
+    const int width = work.right > work.left ? std::min(S(owner, 1440), int(work.right - work.left)) : S(owner, 1440);
+    const int height = work.bottom > work.top ? std::min(S(owner, 920), int(work.bottom - work.top)) : S(owner, 920);
+    if (HWND w = window->create(L"TRNextview", title, WS_OVERLAPPEDWINDOW, width, height, owner)) {
+        if (work.right > work.left)
+            SetWindowPos(w, nullptr, work.left + (work.right - work.left - width) / 2,
+                         work.top + (work.bottom - work.top - height) / 2, 0, 0, SWP_NOSIZE | SWP_NOZORDER);
+        fit_large(w);
+        ShowWindow(w, SW_SHOW);
+        SetFocus(w);
+    }
+}
 void jtes_window(HWND owner, const ResultPtr &r)
 {
     auto *w = new JtesWin; w->R = r;
@@ -2041,8 +2666,296 @@ void amol_window(HWND owner, const ResultPtr &r)
     auto *w = new AmolWin; w->R = r;
     open_window(w, owner, L"TRAmol", "AMOL \xE2\x80\x94 " + file_name(*r), 1000, 780);
 }
+// ================================================================ Wink Interactive TV (55 55 2D)
+struct WinkWin : Window {
+    ResultPtr R;
+    Header hd;
+    HWND lst = nullptr;
+    RECT tv{}, menuCol{}, pane{};
+    std::string appName = "Wink Enhanced TV", addrStr = "0xEC4", statsLine;
+    struct Tab { std::string id, label; std::vector<std::string> lines; };
+    std::vector<Tab> tabs;
+    std::vector<RECT> tabRects;
+    std::vector<std::string> cleanLines;
+    int activeTab = 0;
+
+    static bool hasSub(const std::string &s, const char *needle) {
+        std::string a = s, b = needle;
+        for (char &c : a) c = (char)std::tolower((unsigned char)c);
+        for (char &c : b) c = (char)std::tolower((unsigned char)c);
+        return a.find(b) != std::string::npos;
+    }
+
+    void buildMenuModel() {
+        tabs.clear(); cleanLines.clear();
+        for (auto &l : R->fastReport) {
+            if (l.rfind("Wink Interactive TV", 0) == 0) statsLine = l;
+            if (l.find("Wink address 0x") != std::string::npos) {
+                size_t p = l.find("0x");
+                if (p != std::string::npos && p + 5 <= l.size() && addrStr == "0xEC4")
+                    addrStr = l.substr(p, 5);
+            }
+        }
+        bool hasHosts = false, hasMilestones = false, hasTrivia = false, hasShop = false, hasReg = false;
+        std::vector<std::string> updates, triviaL, shopL, regL, hostL, mileL;
+        for (auto &raw : R->fastText) {
+            std::string s = raw;
+            if (s.rfind("[Wink ", 0) == 0) {
+                size_t rb = s.find("] ");
+                if (rb != std::string::npos) s = s.substr(rb + 2);
+            }
+            if (s.empty()) continue;
+            cleanLines.push_back(s);
+            if ((s.find("_East") != std::string::npos || s.find("_West") != std::string::npos || s.rfind("NBC_", 0) == 0) &&
+                s.size() <= 20 && appName == "Wink Enhanced TV")
+                appName = s;
+            if (hasSub(s, "updated")) updates.push_back(s);
+            if (hasSub(s, "hosts")) { hasHosts = true; hostL.push_back(s); }
+            if (hasSub(s, "milestone")) { hasMilestones = true; mileL.push_back(s); }
+            if (hasSub(s, "trivia") || hasSub(s, "right answer") || hasSub(s, "incorrect") || hasSub(s, "play again")) {
+                hasTrivia = true; triviaL.push_back(s);
+            }
+            if (hasSub(s, "buy now") || hasSub(s, "price") || hasSub(s, "shipping") || hasSub(s, "quantity") || hasSub(s, "order, call") || hasSub(s, "details")) {
+                hasShop = true; shopL.push_back(s);
+            }
+            if (hasSub(s, "wink_reg") || hasSub(s, "reset pin") || hasSub(s, "sign up") || hasSub(s, "cancel") || hasSub(s, "prfionoff")) {
+                hasReg = true; regL.push_back(s);
+            }
+        }
+        auto dedup = [](std::vector<std::string> &v) {
+            std::vector<std::string> out; std::set<std::string> seen;
+            for (auto &x : v) if (seen.insert(x).second && out.size() < 8) out.push_back(x);
+            v = std::move(out);
+        };
+        dedup(updates); dedup(triviaL); dedup(shopL); dedup(regL); dedup(hostL); dedup(mileL);
+
+        Tab mainT{"main", "Main", {}};
+        mainT.lines.push_back("Application: " + appName + "  (NABTS-2D " + addrStr + ")");
+        for (auto &u : updates) mainT.lines.push_back("Update banner: " + u);
+        mainT.lines.push_back("Remote: Press SELECT on a menu item, or press * to toggle overlay.");
+        tabs.push_back(std::move(mainT));
+
+        if (hasHosts) tabs.push_back({"hosts", "Hosts", hostL.empty() ? std::vector<std::string>{"Hosts section"} : hostL});
+        if (hasMilestones) tabs.push_back({"milestones", "Milestones", mileL});
+        if (hasTrivia) tabs.push_back({"trivia", "Trivia", triviaL});
+        if (hasShop) tabs.push_back({"shop", "Buy Now", shopL});
+        if (hasReg) tabs.push_back({"reg", "Wink Registration", regL});
+        tabs.push_back({"min", "Minimize", {"Press * at any time to go back to enhanced content."}});
+    }
+
+    void paint(HDC dc, RECT) {
+        HFONT fIcon = font(hwnd, 26, true), fBadge = font(hwnd, 11, true), fTab = font(hwnd, 10, true);
+        HFONT fTitle = font(hwnd, 13, true), fBody = font(hwnd, 10), fSmall = font(hwnd, 9);
+        HFONT fMono = font(hwnd, 9, false, L"Consolas");
+        const COLORREF CRT_BG    = RGB(0x12, 0x1A, 0x2A);
+        const COLORREF CRT_MID   = RGB(0x18, 0x24, 0x38);
+        const COLORREF WINK_RED  = RGB(0xD8, 0x28, 0x28);
+        const COLORREF WINK_YEL  = RGB(0xF5, 0xD4, 0x32);
+        const COLORREF WINK_DARK = RGB(0x22, 0x25, 0x2B);
+        const COLORREF WINK_TAB  = RGB(0x5A, 0x62, 0x70);
+        const COLORREF WINK_BDR  = RGB(0x9A, 0xA2, 0xB0);
+
+        // 4:3 CRT TV bezel
+        fill(dc, tv, RGB(0x06, 0x08, 0x0D));
+        RECT scr{tv.left + S(hwnd, 6), tv.top + S(hwnd, 6), tv.right - S(hwnd, 6), tv.bottom - S(hwnd, 6)};
+        fill(dc, scr, CRT_BG);
+        // Subtle broadcast video backdrop band + scanlines
+        RECT midBand{scr.left, scr.top + (scr.bottom - scr.top) / 5, scr.right, scr.bottom - (scr.bottom - scr.top) / 3};
+        fill(dc, midBand, CRT_MID);
+        HPEN scanPen = CreatePen(PS_SOLID, 1, RGB(0x0E, 0x15, 0x22));
+        HGDIOBJ op = SelectObject(dc, scanPen);
+        for (int sy = scr.top; sy < scr.bottom; sy += S(hwnd, 4)) {
+            MoveToEx(dc, scr.left, sy, nullptr); LineTo(dc, scr.right, sy);
+        }
+        SelectObject(dc, op); DeleteObject(scanPen);
+
+        // Authentic top-left Wink "i" trigger icon (red/white swoosh + white 'i' + red dot)
+        int ix = scr.left + S(hwnd, 18), iy = scr.top + S(hwnd, 14);
+        {
+            HPEN rp = CreatePen(PS_SOLID, S(hwnd, 4), WINK_RED);
+            HPEN wp = CreatePen(PS_SOLID, S(hwnd, 2), RGB(0xFF, 0xFF, 0xFF));
+            HBRUSH nb = (HBRUSH)GetStockObject(NULL_BRUSH);
+            HGDIOBJ ob = SelectObject(dc, nb);
+            HGDIOBJ p0 = SelectObject(dc, rp);
+            Arc(dc, ix, iy + S(hwnd, 4), ix + S(hwnd, 38), iy + S(hwnd, 42),
+                ix + S(hwnd, 22), iy + S(hwnd, 4), ix + S(hwnd, 36), iy + S(hwnd, 36));
+            SelectObject(dc, wp);
+            Arc(dc, ix + S(hwnd, 2), iy + S(hwnd, 6), ix + S(hwnd, 36), iy + S(hwnd, 40),
+                ix + S(hwnd, 20), iy + S(hwnd, 6), ix + S(hwnd, 34), iy + S(hwnd, 34));
+            // Red dot above 'i'
+            HBRUSH rb = CreateSolidBrush(WINK_RED);
+            SelectObject(dc, rb);
+            SelectObject(dc, GetStockObject(NULL_PEN));
+            Ellipse(dc, ix + S(hwnd, 18), iy + S(hwnd, 2), ix + S(hwnd, 28), iy + S(hwnd, 12));
+            SelectObject(dc, ob); SelectObject(dc, p0);
+            DeleteObject(rb); DeleteObject(rp); DeleteObject(wp);
+            text_out(dc, ix + S(hwnd, 18), iy + S(hwnd, 10), "i", RGB(0xFF, 0xFF, 0xFF), fIcon);
+        }
+
+        // Top-right subtle broadcast info
+        text_out(dc, scr.right - S(hwnd, 16), scr.top + S(hwnd, 14),
+                 appName + "  \xC2\xB7  VBI 55 55 2D  \xC2\xB7  " + addrStr, RGB(0xB8, 0xC6, 0xDC), fSmall, TA_RIGHT);
+        text_out(dc, scr.right - S(hwnd, 16), scr.top + S(hwnd, 32),
+                 statsLine.empty() ? "Wink Enhanced Broadcasting" : statsLine, RGB(0x78, 0x8A, 0xA6), fMono, TA_RIGHT);
+
+        // Authentic Wink Lower-Third Horizontal Overlay (like CNN / The Weather Channel on wink.com 2001-2002)
+        tabRects.clear();
+        int ovMargin = S(hwnd, 26);
+        int ovH = S(hwnd, 178);
+        int ovTop = scr.bottom - ovH - S(hwnd, 18);
+        int ovL = scr.left + ovMargin, ovR = scr.right - ovMargin, ovB = scr.bottom - S(hwnd, 18);
+        int barH = S(hwnd, 30);
+
+        const bool isMin = (activeTab >= 0 && activeTab < (int)tabs.size() && tabs[activeTab].id == "min");
+
+        // Horizontal tab strip (always clickable so user can switch back from Minimize too)
+        int tx = ovL;
+        // Left network badge (red CNN/NBC style square)
+        RECT netBox{tx, ovTop, tx + S(hwnd, 64), ovTop + barH};
+        fill(dc, netBox, WINK_RED);
+        text_out(dc, (netBox.left + netBox.right) / 2, netBox.top + S(hwnd, 6), "WINK", RGB(0xFF, 0xFF, 0xFF), fBadge, TA_CENTER);
+        tx = netBox.right + S(hwnd, 4);
+
+        // Left scroll triangle
+        RECT lArr{tx, ovTop, tx + S(hwnd, 20), ovTop + barH};
+        fill(dc, lArr, WINK_DARK);
+        text_out(dc, (lArr.left + lArr.right) / 2, lArr.top + S(hwnd, 6), "\xE2\x97\x80", WINK_YEL, fSmall, TA_CENTER);
+        tx = lArr.right + S(hwnd, 3);
+
+        int rArrW = S(hwnd, 20);
+        int availW = std::max(100, (ovR - rArrW - S(hwnd, 3)) - tx);
+        int tabW = std::max(S(hwnd, 68), availW / std::max<int>(1, (int)tabs.size()));
+        for (size_t i = 0; i < tabs.size(); i++) {
+            int x2 = (i + 1 == tabs.size()) ? (ovR - rArrW - S(hwnd, 3)) : std::min(ovR - rArrW - S(hwnd, 3), tx + tabW - S(hwnd, 2));
+            RECT tr{tx, ovTop, x2, ovTop + barH};
+            tabRects.push_back(tr);
+            bool sel = ((int)i == activeTab);
+            fill(dc, tr, WINK_BDR);
+            RECT tri{tr.left + 1, tr.top + 1, tr.right - 1, tr.bottom - 1};
+            fill(dc, tri, sel ? WINK_YEL : WINK_TAB);
+            text_out(dc, (tr.left + tr.right) / 2, tr.top + S(hwnd, 6), tabs[i].label,
+                     sel ? RGB(0x0A, 0x0A, 0x0A) : RGB(0xFF, 0xFF, 0xFF), fTab, TA_CENTER);
+            tx = x2 + S(hwnd, 2);
+        }
+        RECT rArr{ovR - rArrW, ovTop, ovR, ovTop + barH};
+        fill(dc, rArr, WINK_DARK);
+        text_out(dc, (rArr.left + rArr.right) / 2, rArr.top + S(hwnd, 6), "\xE2\x96\xB6", WINK_YEL, fSmall, TA_CENTER);
+
+        if (isMin) {
+            // Classic minimized prompt near top-left Wink 'i' icon
+            RECT tip{ix + S(hwnd, 48), iy + S(hwnd, 8), ix + S(hwnd, 440), iy + S(hwnd, 38)};
+            fill(dc, tip, WINK_DARK);
+            text_out(dc, tip.left + S(hwnd, 10), tip.top + S(hwnd, 6),
+                     "Press * at any time to go back to enhanced content.", WINK_YEL, fBody);
+            return;
+        }
+
+        // Dark charcoal lower-third content pane with thin 3D border (exact CNN / TWC style)
+        RECT cpOuter{ovL, ovTop + barH + S(hwnd, 2), ovR, ovB};
+        fill(dc, cpOuter, WINK_BDR);
+        RECT cp{cpOuter.left + 2, cpOuter.top + 2, cpOuter.right - 2, cpOuter.bottom - 2};
+        fill(dc, cp, WINK_DARK);
+
+        // Left vertical scroll rail (▲ / ▼)
+        RECT sRail{cp.left, cp.top, cp.left + S(hwnd, 24), cp.bottom};
+        fill(dc, sRail, RGB(0x18, 0x1B, 0x20));
+        text_out(dc, (sRail.left + sRail.right) / 2, sRail.top + S(hwnd, 8), "\xE2\x96\xB2", WINK_YEL, fSmall, TA_CENTER);
+        text_out(dc, (sRail.left + sRail.right) / 2, sRail.bottom - S(hwnd, 22), "\xE2\x96\xBC", WINK_YEL, fSmall, TA_CENTER);
+
+        if (activeTab >= 0 && activeTab < (int)tabs.size()) {
+            const Tab &t = tabs[activeTab];
+            int cx = sRail.right + S(hwnd, 14), cy = cp.top + S(hwnd, 10);
+            text_out(dc, cx, cy, t.label + "  \xE2\x80\x94  " + appName, WINK_YEL, fTitle);
+            cy += S(hwnd, 24);
+            for (auto &ln : t.lines) {
+                if (cy + S(hwnd, 20) > cp.bottom - S(hwnd, 36)) break;
+                text_out(dc, cx, cy, ln, RGB(0xF0, 0xF2, 0xF6), fBody);
+                cy += S(hwnd, 20);
+            }
+            // Bottom-right classic 3D Wink buttons (yellow focused + gray Exit/secondary)
+            std::vector<std::string> btns;
+            if (t.id == "reg") btns = {"Sign Up", "Reset PIN", "Cancel"};
+            else if (t.id == "shop") btns = {"Buy Now", "Details", "Exit"};
+            else if (t.id == "trivia") btns = {"Next", "Main", "Exit"};
+            else btns = {"SELECT", "Exit"};
+            int bx = cp.right - S(hwnd, 12), by = cp.bottom - S(hwnd, 32);
+            for (int b = (int)btns.size() - 1; b >= 0; b--) {
+                int bw = S(hwnd, 24) + (int)btns[b].size() * S(hwnd, 8);
+                bx -= bw;
+                RECT br{bx, by, bx + bw, by + S(hwnd, 24)};
+                fill(dc, br, WINK_BDR);
+                RECT bri{br.left + 1, br.top + 1, br.right - 1, br.bottom - 1};
+                fill(dc, bri, b == 0 ? WINK_YEL : WINK_TAB);
+                text_out(dc, (br.left + br.right) / 2, br.top + S(hwnd, 4), btns[b],
+                         b == 0 ? RGB(0x0A, 0x0A, 0x0A) : RGB(0xFF, 0xFF, 0xFF), fTab, TA_CENTER);
+                bx -= S(hwnd, 8);
+            }
+        }
+    }
+
+    LRESULT proc(UINT m, WPARAM w, LPARAM l) override {
+        switch (m) {
+        case WM_CREATE: {
+            dark_window(hwnd);
+            buildMenuModel();
+            hd.create(hwnd, "Wink Interactive TV", appName + " \xC2\xB7 " + addrStr + " \xC2\xB7 " + file_name(*R));
+            hd.add(hwnd, 410, "Text report", 120);
+            lst = listview(hwnd, 10, {{"#", 50}, {"Decoded Wink UI string (55 55 2D)", 880}});
+            for (size_t i = 0; i < cleanLines.size(); i++) {
+                lv_set(lst, (int)i, 0, fmt("%zu", i + 1));
+                lv_set(lst, (int)i, 1, cleanLines[i]);
+            }
+            return 0;
+        }
+        case WM_SIZE: {
+            RECT rc; GetClientRect(hwnd, &rc);
+            int p = S(hwnd, 14), y = hd.layout(hwnd);
+            int tvH = std::max((int)S(hwnd, 320), (int)(rc.bottom - y - 2 * p) * 55 / 100);
+            tv = {p, y, rc.right - p, y + tvH};
+            y = tv.bottom + S(hwnd, 10);
+            MoveWindow(lst, p, y, rc.right - 2 * p, std::max(0L, rc.bottom - y - p), TRUE);
+            InvalidateRect(hwnd, nullptr, TRUE);
+            return 0;
+        }
+        case WM_LBUTTONDOWN: {
+            POINT pt{(short)LOWORD(l), (short)HIWORD(l)};
+            for (size_t i = 0; i < tabRects.size(); i++) {
+                if (PtInRect(&tabRects[i], pt)) {
+                    activeTab = (int)i;
+                    InvalidateRect(hwnd, &tv, FALSE);
+                    break;
+                }
+            }
+            return 0;
+        }
+        case WM_KEYDOWN:
+            if ((w == VK_UP || w == VK_LEFT) && activeTab > 0) { activeTab--; InvalidateRect(hwnd, &tv, FALSE); return 0; }
+            if ((w == VK_DOWN || w == VK_RIGHT) && activeTab + 1 < (int)tabs.size()) { activeTab++; InvalidateRect(hwnd, &tv, FALSE); return 0; }
+            return 0;
+        case WM_PAINT: paint_buffered(hwnd, [this](HDC dc, RECT rc) { paint(dc, rc); }); return 0;
+        case WM_ERASEBKGND: return 1;
+        case WM_COMMAND:
+            if (LOWORD(w) == 410) {
+                std::string body;
+                for (auto &x : R->fastReport) body += x + "\n";
+                body += "\n=== decoded Wink strings ===\n";
+                for (auto &x : R->fastText) body += x + "\n";
+                text_window(hwnd, "Wink Interactive TV \xE2\x80\x94 " + file_name(*R), "55 55 2D LSB-first NABTS report", body);
+            }
+            return 0;
+        case WM_NCDESTROY: { LRESULT r = Window::proc(m, w, l); delete this; return r; }
+        }
+        return Window::proc(m, w, l);
+    }
+};
+
 void data_window(HWND owner, const ResultPtr &r, const std::string &kind)
 {
+    if (kind == "Wink Interactive TV") {
+        auto *w = new WinkWin; w->R = r;
+        open_window(w, owner, L"TRWink", "Wink Interactive TV \xE2\x80\x94 " + file_name(*r), 1020, 760);
+        return;
+    }
     auto *w = new TextWin;
     char want = kind == "NABTS" ? 'N' : kind == "WST teletext" ? 'W' : 'X';
     size_t n = 0; for (auto &p : r->fastPackets) n += p.kind == want;

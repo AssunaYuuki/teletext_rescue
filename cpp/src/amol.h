@@ -62,3 +62,19 @@ struct AmolStream {
 void amolDecode(const std::vector<AmolWord>& words, AmolStream& s);
 void amolBuildReport(AmolStream& s); // fills s.report; call once the field is final
 std::string amolSourceName(int sid); // known source IDs, empty when unknown
+
+// Nielsen AMOL II (Automated Measurement Of Lineups II): 96 bits (12 bytes) per line
+// at 2.000 Mbit/s (~127.1 x fH, T = 500 ns), typically on NTSC lines 22/f1 and 20/f2.
+// Layout: 12-bit sync preamble 111100100000 (0xF20) + 84-bit payload (12 x 7-bit symbols)
+// transmitted in a 30-frame (1-second) cycle (1 repeating sync/ID frame + 2 timestamp/data
+// slots + 27 encrypted/whitened fill frames).
+constexpr int kAmol2Bits = 96;
+
+struct Amol2Word {
+    int64_t frame = 0;
+    uint8_t bytes[12] = {}; // MSB-first bit order, bytes[0..1] start with 0xF2 0x0x
+    float quality = 0;
+};
+
+bool amol2Slice(const uint8_t* line, int fmt, int samples, float lineSamples, uint8_t out[12], float& quality);
+void amol2Decode(const std::vector<Amol2Word>& words, AmolStream& s);

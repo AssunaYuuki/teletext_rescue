@@ -8,6 +8,7 @@
 #include "faxg4.h"
 #include "itsidl.h"
 #include "en300708.h"
+#include "vbiextra.h"
 #include "pcxfix.h"
 #include "png.h"
 #include "rar.h"
@@ -615,7 +616,7 @@ std::vector<Find> findsCompute(const DecodeResult& r, const FindStatus& status)
     }
     // «Бизнес-Текст»: the packets of a live capture (binary rows too), else the teletext engine's stream
     std::string stem = r.path.substr(0, r.path.rfind('.'));
-    std::string t42 = exists(stem + ".raw.t42") ? stem + ".raw.t42" : "";
+    std::string t42 = ends_with_i(r.path, ".t42") ? r.path : exists(stem + ".raw.t42") ? stem + ".raw.t42" : "";
     if (t42.empty() && !r.teletext.project.empty() && exists(path_join(r.teletext.project, "stream.t42"))) t42 = path_join(r.teletext.project, "stream.t42");
     // pages built from the live decoder's stream (decoder.cpp liveTeletext): the stream has the recording's name
     std::string own = r.teletext.project.empty() ? "" : path_join(r.teletext.project, basename(stem_path(r.path)) + ".t42");
@@ -730,15 +731,39 @@ std::vector<Find> findsCompute(const DecodeResult& r, const FindStatus& status)
         // Packet 8/30 Format 2 PDC, and EACEM Teletext triggers)
         {
             En300708Scanner sc = en300708ScanFile(t42);
+            auto guides = sc.nextviewGuides();
             if (!r.teletext.project.empty()) {
                 std::string decStream = path_join(r.teletext.project, "stream.t42");
                 if (decStream != t42 && exists(decStream)) {
                     En300708Scanner sc2 = en300708ScanFile(decStream);
+                    for (auto& alternate : sc2.nextviewGuides()) {
+                        auto same = std::find_if(guides.begin(), guides.end(), [&](const auto& guide) {
+                            return guide.page == alternate.page && guide.provider == alternate.provider;
+                        });
+                        if (same == guides.end()) guides.push_back(std::move(alternate));
+                        else if (same->programmes.size() < alternate.programmes.size()) *same = std::move(alternate);
+                    }
                     if (sc2.pdc().packets + (int64_t)sc2.pfcStreams().size() * 10 > sc.pdc().packets + (int64_t)sc.pfcStreams().size() * 10)
                         sc = std::move(sc2);
                 }
             }
             std::string whereStr = w.empty() ? "teletext lines" : w;
+            if (guides.empty() && !r.teletext.project.empty()) {
+                NextviewGuide ttGuide;
+                if (parseTeletextTvGuide(r.teletext.project, ttGuide)) guides.push_back(std::move(ttGuide));
+            }
+            for (auto& guide : guides) {
+                Find f;
+                f.kind = Find::Text;
+                f.name = guide.provider == "Teletext TV Guide" ? "Teletext TV Guide (EPG)" : "NexTView EPG";
+                f.type = guide.provider == "Teletext TV Guide" ? "Teletext Schedule" : "ETS 300 707";
+                f.service = guide.provider;
+                f.where = fmt("%s %03X", guide.provider == "Teletext TV Guide" ? "pages" : "PFC page", guide.page);
+                f.status = fmt("%zu channels, %zu recovered events", guide.channels.size(), guide.programmes.size());
+                f.text = nextviewText(guide);
+                f.nextview = std::make_shared<const NextviewGuide>(std::move(guide));
+                out.push_back(std::move(f));
+            }
             if (sc.hasPdc()) {
                 Find f;
                 f.kind = Find::Text;
@@ -757,7 +782,7 @@ std::vector<Find> findsCompute(const DecodeResult& r, const FindStatus& status)
                 bool hasNextView = false;
                 for (const auto& kv : sc.pfcStreams()) {
                     totalBlk += kv.second.blocksTotal;
-                    if (kv.second.pgno == 0x1DF || kv.second.pgno == 0x3DF) hasNextView = true;
+                    if (kv.second.pgno == 0x1DF || kv.second.pgno == 0x2DF || kv.second.pgno == 0x3DF || sc.epgPages().count(kv.second.pgno) != 0) hasNextView = true;
                 }
                 f.name = hasNextView ? "Page Format Clear / NexTView EPG (EN 300 708)" : "Page Format Clear data blocks (EN 300 708)";
                 f.type = "EN 300 708 PFC";

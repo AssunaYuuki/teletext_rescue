@@ -10,6 +10,7 @@
 #include "export.h"
 #include "linecolour.h"
 #include "decoder.h"
+#include "flac.h"
 #include "rescache.h"
 #include "slicer.h"
 #include <climits>
@@ -51,8 +52,8 @@ bool gpuOn()
 }
 enum {
     ID_DEVICE = 700, ID_INPUT, ID_STD, ID_CHANNEL, ID_TUNE, ID_START, ID_RECORD, ID_DECODE,
-    ID_PAGE, ID_PREV, ID_NEXT, ID_SUBPREV, ID_SUBNEXT, ID_CHARSET, ID_REVEAL, ID_WATCH, ID_GPU, ID_PICTURE, ID_FINDS, ID_VPS, ID_NABTS, ID_JTES, ID_SSLIVE, ID_GEMLIVE, ID_SERVICES, ID_SOUND, ID_MUTE, ID_TESTFILE,
-    ID_SAVE, ID_SYNCUP, ID_SYNCDN, ID_LINES, ID_SYNC0, ID_HSYNC, ID_VSYNC, ID_LAYOUT,
+    ID_PAGE, ID_PREV, ID_NEXT, ID_SUBPREV, ID_SUBNEXT, ID_CHARSET, ID_REVEAL, ID_WATCH, ID_GPU, ID_PICTURE, ID_FINDS, ID_VPS, ID_NABTS, ID_JTES, ID_SSLIVE, ID_GEMLIVE, ID_WINKLIVE, ID_AMOLLIVE, ID_SERVICES, ID_SOUND, ID_MUTE, ID_TESTFILE,
+    ID_SAVE, ID_SYNCUP, ID_SYNCDN, ID_LINES, ID_SYNC0, ID_HSYNC, ID_VSYNC, ID_LAYOUT, ID_EPG,
 };
 constexpr int kAutoSub = INT_MIN;   // subShown: the subpage received last
 
@@ -99,8 +100,10 @@ struct CaptureWin : Window {
     std::string vpsShown;
     // the services menu (VPS / WSS, NABTS, Japanese, StarSight, Gemstar): its items as they read now and if they open
     HWND b_services = nullptr;
-    std::string svcText[5] = {"VPS / WSS", "NABTS", "Japanese teletext", "StarSight", "Gemstar"};
-    bool svcOn[5] = {true, false, false, false, false};
+    HWND b_epg = nullptr;
+    size_t epgShown = 0;
+    std::string svcText[7] = {"VPS / WSS", "NABTS", "Japanese teletext", "StarSight", "Gemstar", "Wink Interactive TV", "AMOL I / II"};
+    bool svcOn[7] = {true, false, false, false, false, false, false};
     std::string pages525Shown;   // 525 lines: NABTS / Japanese teletext pages so far
     HWND b_reveal = nullptr, status = nullptr, c_pic = nullptr, b_finds = nullptr, c_snd = nullptr, b_mute = nullptr;
     std::vector<std::string> sndSources;          // combo row -> Capture::setAudio source ("" off, "card", input name)
@@ -195,19 +198,31 @@ struct CaptureWin : Window {
         // the layout as the recording's decoder finds it (several layouts share a file size: the NHK TBC u16 file
         // read as 8-bit samples was only noise): the saved results, else the decoder's format probe
         auto fmt = std::make_shared<VbiFormat>(VbiFormat::Unknown);
+        auto playPath = std::make_shared<std::string>(path);
+        auto unpackErr = std::make_shared<std::string>();
         HWND me = hwnd;
-        run_task(hwnd, "Test file: finding its layout", [path, fmt](Progress &pr) {
+        run_task(hwnd, "Test file: preparing recording", [path, fmt, playPath, unpackErr](Progress &pr) {
+            if (is_flac(path)) {
+                try {
+                    *playPath = flac_unpack_cached(path, false, pr);
+                } catch (const std::exception &e) {
+                    *unpackErr = e.what();
+                    return;
+                }
+            }
             DecodeResult r;
             std::string err;
             if (resultsCached(path) && loadResults(path, r, err)) { *fmt = r.geom.format; return; }
+            if (*playPath != path && resultsCached(*playPath) && loadResults(*playPath, r, err)) { *fmt = r.geom.format; return; }
             DecodeOptions opt;
             opt.probeOnly = true; opt.cancel = &pr.cancel;
             opt.progress = [&](double, const std::string &s) { if (pr.on_step) pr.on_step(s); };
-            if (decodeFile(path, opt, r, err)) *fmt = r.geom.format;
-        }, [this, me, path, fmt](bool) {
+            if (decodeFile(*playPath, opt, r, err)) *fmt = r.geom.format;
+        }, [this, me, path, fmt, playPath, unpackErr](bool) {
             if (!IsWindow(me)) return;
+            if (!unpackErr->empty()) { set_status("Cannot unpack " + path + ": " + *unpackErr); return; }
             std::string err;
-            if (!cap.openFile(path, err, *fmt)) { set_status("Cannot play " + path + ": " + err); return; }
+            if (!cap.openFile(*playPath, err, *fmt)) { set_status("Cannot play " + *playPath + ": " + err); return; }
             { std::lock_guard<std::mutex> lk(vmu); video = Image(); }
             start(false);
         });
@@ -358,18 +373,29 @@ struct CaptureWin : Window {
             int ng = 0;
             if (r) for (auto& gs : r->gemstar) ng += (int)(gs.shows.empty() ? gs.packets.size() : gs.shows.size());
             bool gem = r && !r->gemstar.empty();
+            update_epg_button(r.get());
             if (r) for (auto& x : r->nabtsRecords) np += x.page != nullptr;
-            std::string t = fmt("%d/%d/%d/%d/%d/%d", np, nj, ns, (int)ss, ng, (int)gem);
+            bool hasWink = false;
+            int nw = r ? (int)r->fastText.size() : 0;
+            if (r) for (auto& l : r->fastReport) if (l.rfind("Wink Interactive TV", 0) == 0) { hasWink = true; break; }
+            bool hasAmol = r && !r->amol.empty();
+            int na = 0;
+            if (r) for (auto& a : r->amol) na += (int)(a.stamps.empty() ? a.words : a.stamps.size());
+            std::string t = fmt("%d/%d/%d/%d/%d/%d/%d/%d/%d/%d", np, nj, ns, (int)ss, ng, (int)gem, (int)hasWink, nw, (int)hasAmol, na);
             if (t != pages525Shown) {
                 pages525Shown = t;
                 svcText[1] = np ? fmt("NABTS (%d pages)", np) : std::string("NABTS");
                 svcText[2] = nj ? fmt("Japanese teletext (%d pages)", nj) : std::string("Japanese teletext");
                 svcText[3] = ns ? fmt("StarSight (%d programmes)", ns) : std::string("StarSight");
                 svcText[4] = ng ? fmt("Gemstar (%d)", ng) : std::string("Gemstar");
+                svcText[5] = hasWink ? (nw ? fmt("Wink Interactive TV (%d lines)", nw) : std::string("Wink Interactive TV")) : std::string("Wink Interactive TV");
+                svcText[6] = hasAmol ? fmt("AMOL I / II (%d)", na) : std::string("AMOL I / II");
                 svcOn[1] = np > 0 || (r && !r->nabtsRecords.empty());
                 svcOn[2] = nj > 0;
                 svcOn[3] = ss;
                 svcOn[4] = gem;
+                svcOn[5] = hasWink;
+                svcOn[6] = hasAmol;
                 services_button();
             }
         }
@@ -384,18 +410,46 @@ struct CaptureWin : Window {
     void services_button()
     {
         int n = 0;
-        for (int i = 1; i < 5; i++) n += svcOn[i];
+        for (int i = 1; i < 7; i++) n += svcOn[i];
         set_text(b_services, n ? fmt("Services (%d) \xE2\x96\xBE", n) : std::string("Services \xE2\x96\xBE"));
     }
     void services_menu()
     {
         HMENU m = CreatePopupMenu();
-        static const int ids[5] = {ID_VPS, ID_NABTS, ID_JTES, ID_SSLIVE, ID_GEMLIVE};
-        for (int i = 0; i < 5; i++) AppendMenuW(m, MF_STRING | (svcOn[i] ? 0 : MF_GRAYED), ids[i], W(svcText[i]).c_str());
+        static const int ids[7] = {ID_VPS, ID_NABTS, ID_JTES, ID_SSLIVE, ID_GEMLIVE, ID_WINKLIVE, ID_AMOLLIVE};
+        for (int i = 0; i < 7; i++) AppendMenuW(m, MF_STRING | (svcOn[i] ? 0 : MF_GRAYED), ids[i], W(svcText[i]).c_str());
         RECT br;
         GetWindowRect(b_services, &br);
         TrackPopupMenu(m, TPM_LEFTALIGN | TPM_TOPALIGN, br.left, br.bottom, 0, hwnd, nullptr);
         DestroyMenu(m);
+    }
+    void update_epg_button(const DecodeResult* r)
+    {
+        const size_t count = dec.nextviewCount() + has_starsight_guide(r) + has_gemstar_guide(r);
+        if (count == epgShown) return;
+        epgShown = count;
+        set_text(b_epg, epg_button_text(count));
+        EnableWindow(b_epg, count != 0);
+    }
+    void epg_menu()
+    {
+        const auto r = dec.pages525();
+        std::vector<Service> detected;
+        for (auto& guide : dec.nextviewGuides())
+            detected.push_back({"NexTView EPG", "EPG", "", "", ServiceWindow::Nextview, "",
+                                std::make_shared<const NextviewGuide>(std::move(guide))});
+        const auto guides = epg_services(r.get(), detected);
+        const int selected = pick_epg(hwnd, b_epg, guides);
+        if (selected < 0) return;
+        const auto& s = guides[selected];
+        if (!s.nextview) { open_service(hwnd, r, s); return; }
+        nextview_window(hwnd, s.nextview, [d = &dec, me = hwnd, page = s.nextview->page, provider = s.nextview->provider] {
+            if (IsWindow(me))
+                for (auto& current : d->nextviewGuides())
+                    if (current.page == page && current.provider == provider)
+                        return std::make_shared<const NextviewGuide>(std::move(current));
+            return std::shared_ptr<const NextviewGuide>{};
+        });
     }
     void open_bt_files()
     {
@@ -481,6 +535,7 @@ struct CaptureWin : Window {
         vbi_note();
         if (replay) note = "test file: decoded as live; right click on a line to set its signal by hand";
         findsShown = 0; findsOpened = false; btOpened = false;
+        update_epg_button(nullptr);
         startedAt = GetTickCount64();
         subShown = kAutoSub;
         set_text(b_start, "\xE2\x96\xA0  Stop");
@@ -498,6 +553,7 @@ struct CaptureWin : Window {
         cap.stop();
         stop_presenter();
         dec.stopWorker();
+        if (b_epg) update_epg_button(dec.pages525().get());
         KillTimer(hwnd, 1);
         if (b_start) { set_text(b_start, "\xE2\x96\xB6  Start"); EnableWindow(b_rec, FALSE); EnableWindow(b_watch, TRUE); }
     }
@@ -1118,7 +1174,8 @@ struct CaptureWin : Window {
             IntersectClipRect(dc, ras.left, ras.top, rLines.right, ras.top + rowsAll * lh);
             fill(dc, RECT{ras.left, ras.top, rLines.right, ras.top + rowsAll * lh}, BG);
             std::vector<int> hist(256, 0);
-            for (int l = 0; l < L; l++) for (int i = 0; i < n; i += 4) hist[snap.frame[(size_t)l * g.lineBytes + i]]++;
+            const bool is16 = (g.fmt == 1);
+            for (int l = 0; l < L; l++) for (int i = 0; i < n; i += 4) hist[snap.frame[(size_t)l * g.lineBytes + (is16 ? 2 * i + 1 : i)]]++;
             int tot = 0; for (int h : hist) tot += h;
             int lo = 0, hi = 255, acc = 0;
             for (int v = 0; v < 256; v++) { acc += hist[v]; if (acc <= tot / 100) lo = v; if (acc <= tot - tot / 400) hi = v; }
@@ -1128,7 +1185,7 @@ struct CaptureWin : Window {
                 const uint8_t *src = &snap.frame[(size_t)l * g.lineBytes];
                 for (int x = 0; x < W; x++) {
                     int a0 = (int)((int64_t)x * n / W), a1 = std::max(a0 + 1, (int)((int64_t)(x + 1) * n / W));
-                    int s = 0; for (int i = a0; i < a1; i++) s += src[i];
+                    int s = 0; for (int i = a0; i < a1; i++) s += is16 ? src[2 * i + 1] : src[i];
                     int v = std::clamp((s / (a1 - a0) - lo) * 255 / (hi - lo), 0, 255);
                     uint32_t c = (uint32_t)v << 16 | v << 8 | v;
                     for (int r = 0; r < lh - gap; r++) im.px[(size_t)(l * lh + r) * W + x] = c;
@@ -1345,6 +1402,8 @@ struct CaptureWin : Window {
             b_save = button(hwnd, ID_SAVE, "\xF0\x9F\x92\xBE  Save pages");
             b_finds = button(hwnd, ID_FINDS, "\xF0\x9F\x93\x81  Found (0)");
             b_services = button(hwnd, ID_SERVICES, "Services \xE2\x96\xBE");
+            b_epg = button(hwnd, ID_EPG, "EPG");
+            EnableWindow(b_epg, FALSE);
             c_hsync = combo(hwnd, ID_HSYNC); c_vsync = combo(hwnd, ID_VSYNC);
             ShowWindow(c_hsync, SW_HIDE); ShowWindow(c_vsync, SW_HIDE);
             fill_devices();
@@ -1378,12 +1437,22 @@ struct CaptureWin : Window {
                 MoveWindow(c_hsync, 0, ry, S(hwnd, 10), S(hwnd, 300), TRUE);
                 GetWindowRect(c_hsync, &cr);
                 ch = std::max<int>(cr.bottom - cr.top, h);   // the closed list's height
+                const bool compact = lw < S(hwnd, 690);
                 int bx2 = p + lw;
-                bx2 -= S(hwnd, 140); MoveWindow(b_services, bx2, ry, S(hwnd, 140), ch, TRUE);
-                bx2 -= S(hwnd, 128) + gap; MoveWindow(b_finds, bx2, ry, S(hwnd, 128), ch, TRUE);
-                bx2 -= S(hwnd, 136) + gap; MoveWindow(b_save, bx2, ry, S(hwnd, 136), ch, TRUE);
-                MoveWindow(b_lines, p, ry, S(hwnd, 90), ch, TRUE);
-                int sx = p + S(hwnd, 90) + gap, room = std::clamp((bx2 - S(hwnd, 24) - sx - gap) / 2, S(hwnd, 120), S(hwnd, 200));
+                auto rightButton = [&](HWND control, int width) {
+                    const int w = S(hwnd, width);
+                    bx2 -= w;
+                    MoveWindow(control, bx2, ry, w, ch, TRUE);
+                    bx2 -= gap;
+                };
+                rightButton(b_services, compact ? 114 : 140);
+                rightButton(b_epg, compact ? 84 : 96);
+                rightButton(b_finds, compact ? 106 : 128);
+                rightButton(b_save, compact ? 108 : 136);
+                const int lineWidth = S(hwnd, compact ? 72 : 90);
+                MoveWindow(b_lines, p, ry, lineWidth, ch, TRUE);
+                const int sx = p + lineWidth + gap;
+                const int room = std::clamp((bx2 - sx - gap) / 2, 0, S(hwnd, 200));
                 MoveWindow(c_hsync, sx, ry, room, S(hwnd, 300), TRUE);
                 MoveWindow(c_vsync, sx + room + gap, ry, room, S(hwnd, 300), TRUE);
             }
@@ -1534,7 +1603,10 @@ struct CaptureWin : Window {
             case ID_JTES: if (auto r = dec.pages525()) jtes_window(hwnd, r); break;
             case ID_SSLIVE: if (auto r = dec.pages525()) starsight_window(hwnd, r); break;
             case ID_GEMLIVE: if (auto r = dec.pages525()) gemstar_window(hwnd, r); break;
+            case ID_WINKLIVE: if (auto r = dec.pages525()) data_window(hwnd, r, "Wink Interactive TV"); break;
+            case ID_AMOLLIVE: if (auto r = dec.pages525()) amol_window(hwnd, r); break;
             case ID_SERVICES: services_menu(); break;
+            case ID_EPG: epg_menu(); break;
             case ID_VPS: { LiveDecoder *d = &dec; HWND me = hwnd; vps_window_live(hwnd, [d, me] { return IsWindow(me) ? d->vpsInfo() : LiveVps(); }); break; }
             case ID_SAVE: save_pages(); lastStatus.clear(); if (cap.running()) update_status(); else set_status(note); break;
             case ID_LINES:
@@ -1558,7 +1630,7 @@ struct CaptureWin : Window {
                 lastStatus.clear(); update_status();
                 break;
             }
-            case ID_TESTFILE: test_file(open_file(hwnd, "VBI recording to play live", {{"VBI recording", "*.vbi;*.tbc"}, {"All files", "*.*"}})); break;
+            case ID_TESTFILE: test_file(open_file(hwnd, "VBI recording to play live", {{"VBI recording", "*.vbi;*.tbc;*.flac"}, {"All files", "*.*"}})); break;
             case ID_RECORD: toggle_record(); break;
             case ID_DECODE: decode_recording(); break;
             case ID_PREV: step_page(-1); break;

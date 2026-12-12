@@ -15,6 +15,7 @@
 #include "nlteletext.h"
 #include "legacy_bridge.h"
 #include "vbicodes.h"
+#include "vbiextra.h"
 #include "ttpages.h"
 #include "teletext.h"
 #include <algorithm>
@@ -61,6 +62,46 @@ double now()
 
 // Test signals (VITS: white bar, multiburst, staircase) look the same in
 // every frame and hold a level for several microseconds; data changes.
+// ATSC / ITU-R BT.1124 Ghost Cancellation Reference (GCR) on NTSC line 19:
+// Bessel chirp that inverts polarity over an 8-field cycle (+ + - - or + - - +).
+static bool looksLikeGcr(const std::vector<uint8_t>& cbuf, int got, const VbiGeometry& g, int line)
+{
+    if (g.pal || got < 12) return false;
+    const int a0 = std::min(g.validSamples - 1, (int)(g.lineSamples * 0.22f));
+    const int a1 = std::min(g.validSamples, (int)(g.lineSamples * 0.88f));
+    const int m = a1 - a0;
+    if (m < 200) return false;
+    auto readRow = [&](int f, std::vector<double>& v) {
+        const uint8_t* p = &cbuf[(size_t)f * g.frameBytes() + (size_t)line * g.lineBytes];
+        v.resize(m);
+        double mean = 0;
+        for (int i = 0; i < m; i++) {
+            int k = a0 + i;
+            v[i] = g.fmt == 1 ? (double)(p[2 * k] | (p[2 * k + 1] << 8)) : (double)p[k];
+            mean += v[i];
+        }
+        mean /= m;
+        for (double& x : v) x -= mean;
+    };
+    std::vector<double> r0, rk;
+    readRow(0, r0);
+    double e0 = 0;
+    for (double x : r0) e0 += x * x;
+    const double full = g.fmt == 1 ? 65535.0 : 255.0;
+    if (std::sqrt(e0 / m) < 0.04 * full) return false;
+    double maxPos = 0, minNeg = 0;
+    for (int f = 1; f < 8; f++) {
+        readRow(f, rk);
+        double ek = 0, dot = 0;
+        for (int i = 0; i < m; i++) { ek += rk[i] * rk[i]; dot += r0[i] * rk[i]; }
+        if (ek <= 0) continue;
+        double c = dot / std::sqrt(e0 * ek);
+        if (c > maxPos) maxPos = c;
+        if (c < minNeg) minNeg = c;
+    }
+    return maxPos > 0.85 && minNeg < -0.75;
+}
+
 // Compared after a 1 us moving average, which also hides tape jitter on
 // the multiburst packets.
 bool looksLikeTestSignal(const std::vector<uint8_t>& probe, int probeN, const VbiGeometry& g, int line)
@@ -271,6 +312,7 @@ static bool decodeTs(const std::string& path, const DecodeOptions& opt, DecodeRe
     const auto& pk = vbi.teletext;
     note("DVB teletext (EN 300 472 / EN 301 775): " + std::to_string(pk.size()) + " packets" +
          (vbi.invTeletext ? fmt(" (incl. %lld inverted 0xC0)", (long long)vbi.invTeletext) : ""));
+    // EN 301 775: VPS (0xC3)
     if (vbi.vps.size() >= 3) {
         std::vector<VpsReading> vr;
         vr.reserve(vbi.vps.size());
@@ -285,6 +327,7 @@ static bool decodeTs(const std::string& path, const DecodeOptions& opt, DecodeRe
         for (auto& l : vf.report) res.vpsReport.push_back(l);
         note("DVB VBI VPS (EN 301 775 0xC3): " + vf.head);
     }
+    // EN 301 775: WSS 625 (0xC4)
     if (!vbi.wss625.empty()) {
         std::map<int, int> wc;
         for (auto& kv : vbi.wss625) wc[kv.second]++;
@@ -294,6 +337,7 @@ static bool decodeTs(const std::string& path, const DecodeOptions& opt, DecodeRe
         res.dvbInfo.push_back(fmt("DVB VBI WSS (EN 301 775 0xC4): %s (%zu frames)", wt.c_str(), vbi.wss625.size()));
         note("DVB VBI WSS (0xC4): " + wt);
     }
+    // EN 301 775: Closed Captions (0xC5)
     if (vbi.ccField1.size() >= 4) {
         res.captions.push_back("--- DVB VBI field 1: captions (0xC5) ---");
         ccDecodeCaptions(vbi.ccField1, res.captions, 1, &vbi.ccFrame1, &res.captionCues, &res.ccScreens, &res.triggers);
@@ -309,7 +353,7 @@ static bool decodeTs(const std::string& path, const DecodeOptions& opt, DecodeRe
         res.lines.push_back(xi);
         note(fmt("DVB VBI Closed Captions / XDS F2 (0xC5): %zu pairs", vbi.ccFrame2.size()));
     }
-    if (pk.empty()) {
+    if (pk.empty()) {   // no teletext: the stream's tables / EN 301 775 VBI are still the result
         note("no DVB teletext in this transport stream");
         res.totalSeconds = now() - t0;
         return true;
@@ -343,6 +387,39 @@ static bool runLegacy(DecodeResult& res, const DecodeOptions& opt, const std::st
     for (auto& kv : opt.lineForce)
         if (kv.second != LineForce::Auto)
             force[kv.first] = kv.second == LineForce::Teletext625 ? "WST PAL teletext" : (kv.second == LineForce::Fast || kv.second == LineForce::Norpak) ? "NABTS" : "empty";
+    // weak teletext lines: euronews 1996 lines 8 / 321 mostly blanked (the first 120 samples at the blanking level), a
+    // whole packet in 7% of the frames. The old engine finds too little teletext clock there and leaves them, so rows
+    // 2, 5, 8 ... of page 100 (sent on line 8 only) were missing, while the live decoder, slicing every line, had 2-5
+    // copies of each. Found by their packets (Hamming MRAG + 37 of 40 bytes of odd parity) and given to it as teletext
+    if (res.geom.pal) {
+        VbiFile cf;
+        std::string cerr;
+        if (cf.open(path, cerr, res.geom.format)) {
+            const VbiGeometry& cg = cf.geom();
+            const int pn = (int)std::min<int64_t>(cg.frames, 60);
+            std::vector<uint8_t> pr((size_t)std::max(pn, 0) * cg.frameBytes()), one;
+            for (int i = 0; i < pn; i++) {
+                cf.read(cg.frames * i / pn, 1, one);
+                if (one.size() >= (size_t)cg.frameBytes()) std::copy(one.begin(), one.begin() + cg.frameBytes(), pr.begin() + (size_t)i * cg.frameBytes());
+            }
+            for (int l = 0; pn >= 20 && l < cg.linesPerFrame; l++) {
+                if (opt.lineForce.count(l)) continue;
+                bool used = false;   // a line one of our decoders reads (a test signal line is not one)
+                for (auto& li : res.lines) used |= li.index == l && li.mode != MODE_TEST;
+                if (used) continue;
+                int runIn = 0;
+                const int h = wstPayloadTestLine(pr.data(), pn, (size_t)cg.frameBytes(), (size_t)l * cg.lineBytes, cg.fmt, cg.validSamples,
+                                                 cg.lineSamples * (float)cg.lineRate, runIn);
+                if (getenv("TR_DEBUG")) fprintf(stderr, "payload test: stored line %d: %d of %d frames, %d with the run-in\n", l, h, pn, runIn);
+                if (h * 20 >= pn && runIn * 5 < pn) {   // 5% of the frames at least; a line with more the old engine takes itself
+                    force[l] = "WST PAL teletext";
+                    int ln, fl;
+                    lineOf(cg, l, ln, fl);
+                    note(fmt("  line %d field %d: teletext packets without the run-in (%d of %d frames): read as teletext", ln, fl, h, pn));
+                }
+            }
+        }
+    }
     if (!legacyRun(src, opt.again || !force.empty(), [&](const std::string& s) { if (opt.progress) opt.progress(0, s); },
                    [&](const std::string& s) { note("  " + s); }, opt.cancel, L, e, force, opt.gpu, res.geom.format)) {
         if (opt.cancel && *opt.cancel) { err = "cancelled"; return false; }
@@ -705,7 +782,7 @@ static int vpsPass(VbiFile& vf, const VbiGeometry& g, int64_t frames, const std:
         for (int i = 0; i < probeN; i++) {
             load(probe.data() + (size_t)i * g.frameBytes() + (size_t)l * g.lineBytes);
             if (vpsRead(y.data(), n, fs, b)) { hits++; labelOk[l] += !vpsCniName(vpsLabel(b).cni).empty(); }
-            if (i == 39 && hits == 0) break;   // nothing in 40 frames: not this line
+            if (i == 79 && hits == 0 && probeN > 100) break;   // nothing in 80 probe frames: not this line
         }
         hitsOf[l] = hits;
     }
@@ -721,10 +798,12 @@ static int vpsPass(VbiFile& vf, const VbiGeometry& g, int64_t frames, const std:
             if (sc > bs) { bs = sc; row = l; best = hitsOf[l]; }
         }
     }
-    if (row < 0 || best * 4 < probeN) return -1;
+    const bool strongVps = row >= 0 && best * 4 >= probeN;
+    const bool knownPartialVps = row >= 0 && best >= 3 && best * 20 >= probeN && labelOk[row] * 2 >= best;
+    if (!strongVps && !knownPartialVps) return -1;
     std::vector<int> others;
     for (int l = 0; l < g.linesPerFrame; l++)
-        if (l != row && hitsOf[l] * 4 >= probeN) others.push_back(l);
+        if (l != row && hitsOf[l] >= 5 && hitsOf[l] * 10 >= probeN) others.push_back(l);
     std::vector<std::vector<VpsReading>> ord(others.size());
     std::vector<VpsReading> rd;
     std::vector<uint8_t> buf;
@@ -743,6 +822,7 @@ static int vpsPass(VbiFile& vf, const VbiGeometry& g, int64_t frames, const std:
                 VpsReading z;
                 z.frame = f + k;
                 if (vpsRead(y.data(), n, fs, z.b)) ord[o].push_back(z);
+                else if (vpsReadKnown(y.data(), n, fs, z.b)) { z.second = true; ord[o].push_back(z); }
             }
         }
         f += got;
@@ -1091,14 +1171,14 @@ bool decodeFile(const std::string& path, const DecodeOptions& opt, DecodeResult&
             double s = formatScore(path, c, *probeCpu, &capsOf[c]);
             scoreOf[c] = s;
             char b[160];
-            snprintf(b, sizeof b, "format candidate %s: 608 run-in score %.2f", formatKey(c), s);
+            snprintf(b, sizeof b, "format candidate %s: signal score %.2f, 608 captions with parity %.2f", formatKey(c), s, capsOf[c]);
             formatLog += std::string(b) + "\n";
             if (s > best + 0.05) { best = s; format = c; }
             if (formatGeometry(c).pal && s > bestPal) { bestPal = s; pal = c; }
         }
         // captions with good parity on nearly every frame: a 525-line recording, whatever else its lines look like
         // (January 1998 Whyy Test: 1.00, went to cx23885-pal on 3 lines of "alternating SECAM subcarriers")
-        const bool clearCaptions = best >= 0.9 && format != VbiFormat::Unknown && !formatGeometry(format).pal;
+        const bool clearCaptions = format != VbiFormat::Unknown && !formatGeometry(format).pal && capsOf[format] >= 0.9;
         // the file holds a whole number of this layout's frames
         std::error_code szec;
         const uintmax_t fileSize = std::filesystem::file_size(std::filesystem::u8path(path), szec);
@@ -1107,8 +1187,8 @@ bool decodeFile(const std::string& path, const DecodeOptions& opt, DecodeResult&
             return !szec && fb > 0 && fileSize % (uintmax_t)fb == 0;
         };
         // The original Teletext Rescue's detector (line timing, sync, SECAM identification,
-        // teletext coherence) knows 625-line captures well; our score above is a 608 run-in
-        // count that random 625-line data can also reach (capture(1).vbi: 0.83). Its answer is
+        // teletext coherence) knows 625-line captures well; the score above also measures the fast data
+        // clock, which WST can match without carrying captions (25_каналN.vbi and 27_каналL.vbi). Its answer is
         // taken when it names a 625-line layout, or when we found no clear captions.
         bool legacyPick = false;
         {
@@ -1219,6 +1299,18 @@ bool decodeFile(const std::string& path, const DecodeOptions& opt, DecodeResult&
             formatLog += "no 608 captions: taking the 625-line layout " + std::string(formatKey(pal)) + "\n";
             format = pal;
         }
+        // Bt8x8 uses the same 2048 x 32 storage for both TV systems. A readable WST packet stream at
+        // 35.47 MHz settles the ambiguity even with a partial last frame or in the splitter's probe.
+        bool bttvPalConfirmed = false;
+        if (!want525 && !formatGeometry(format).pal && std::find(cands.begin(), cands.end(), VbiFormat::BttvPal) != cands.end()) {
+            VbiFile wst;
+            std::string werr;
+            if (wst.open(path, werr, VbiFormat::BttvPal) && hasWst625Packets(wst, opt.cancel)) {
+                formatLog += "taking bttv-pal: verified 625-line teletext packets\n";
+                format = VbiFormat::BttvPal;
+                bttvPalConfirmed = true;
+            }
+        }
         // 625-line layouts of one file size (ntv111.vbi: 9 013 153 792 bytes = 137 529 bttv frames = 195 597 SAA713x
         // frames) that captions cannot tell apart: the teletext read the live way on a minute from the middle decides.
         // A capture stopped mid-frame leaves a part of a frame at the end (ntv111.vbi: 44 032 bytes after the last
@@ -1229,7 +1321,7 @@ bool decodeFile(const std::string& path, const DecodeOptions& opt, DecodeResult&
         // (not when the 525-line layout has captions whose bytes have good parity on half the frames or more: that is
         // no carrier passing for captions - channel surfing test data.vbi spent a minute here for nothing)
         const bool parityCaptions = format != VbiFormat::Unknown && !formatGeometry(format).pal && capsOf[format] >= 0.5;
-        if (!opt.probeOnly && (best < 0.5 || (best < 0.9 && !legacyPick && !formatGeometry(format).pal && !parityCaptions)) && !want525) {
+        if (!opt.probeOnly && !bttvPalConfirmed && (best < 0.5 || (best < 0.9 && !legacyPick && !formatGeometry(format).pal && !parityCaptions)) && !want525) {
             std::vector<VbiFormat> tries;
             for (const char* k : {"bttv-pal", "cx88-pal", "cx23885-pal", "em28xx-pal", "saa7134-pal", "saa713x-pal", "ivtv-pal", "tbc-pal"}) {
                 VbiFormat c = formatFromKey(k);
@@ -1382,6 +1474,18 @@ bool decodeFile(const std::string& path, const DecodeOptions& opt, DecodeResult&
         else if (fc == LineForce::SilentRadio) m = MODE_SILENT_RADIO;
         else if (fc != LineForce::Auto) continue;
         if (fc == LineForce::Auto && rate[m] < 0.75) continue;
+        // Nielsen AMOL II (2.0 Mbit/s, 96 bits, 0xF20 preamble) can false-trigger the 80 x fH Silent Radio probe:
+        // let AMOL II claim the line when its exact 12-bit sync is present.
+        if (fc == LineForce::Auto && m == MODE_SILENT_RADIO && !g.pal) {
+            int a2hits = 0;
+            for (int i = 0; i < probeN; i++) {
+                uint8_t b2[12];
+                float q2;
+                a2hits += amol2Slice(&probe[(size_t)i * g.frameBytes() + (size_t)l * g.lineBytes], g.fmt, g.validSamples,
+                                     g.lineSamples, b2, q2);
+            }
+            if (a2hits * 2 >= probeN) continue;
+        }
         // median start-bit position: the anchor that prevents bit slips
         std::vector<float> pos;
         for (int i = 0; i < probeN; i++) {
@@ -1409,31 +1513,36 @@ bool decodeFile(const std::string& path, const DecodeOptions& opt, DecodeResult&
                  rate[m] * 100);
         note(b);
     }
-    // --- AMOL I (Nielsen): 48 bits at 64 x fH ---------------------------
+    // --- AMOL I (48 bits at 64 x fH) and AMOL II (96 bits at 2.0 Mbit/s) --
     std::vector<LineInfo> amolLines;
     for (int l = 0; l < g.linesPerFrame; l++) {
         if (g.pal && forced(l) != LineForce::Amol) continue;
         bool used = false;
         for (auto& j : jobs) used |= j.line == l;
         if (used || (forced(l) != LineForce::Auto && forced(l) != LineForce::Amol)) continue;
-        int hits = 0;
+        int hits1 = 0, hits2 = 0;
         for (int i = 0; i < probeN; i++) {
+            const uint8_t* lp = &probe[(size_t)i * g.frameBytes() + (size_t)l * g.lineBytes];
             uint64_t bits;
+            uint8_t b2[12];
             float q;
-            hits += amolSlice(&probe[(size_t)i * g.frameBytes() + (size_t)l * g.lineBytes], g.fmt, g.validSamples,
-                              g.lineSamples, bits, q);
+            hits1 += amolSlice(lp, g.fmt, g.validSamples, g.lineSamples, bits, q);
+            hits2 += amol2Slice(lp, g.fmt, g.validSamples, g.lineSamples, b2, q);
         }
-        if (hits * 2 < probeN && forced(l) != LineForce::Amol) continue;
+        bool is2 = hits2 > hits1 && hits2 * 2 >= probeN;
+        if (!is2 && hits1 * 2 < probeN && forced(l) != LineForce::Amol) continue;
         LineInfo li;
         li.index = l;
         lineOf(g, l, li.lineNo, li.field);
         li.mode = MODE_AMOL;
-        li.detectRate = (double)hits / probeN;
-        li.kind = "AMOL (Nielsen)";
+        li.detectRate = (double)(is2 ? hits2 : hits1) / probeN;
+        li.kind = is2 ? "AMOL II (Nielsen)" : "AMOL (Nielsen)";
         amolLines.push_back(li);
         char b[160];
-        snprintf(b, sizeof b, "  line %d field %d: Nielsen AMOL I (48 bits at 64 x fH)   signal %3.0f%%", li.lineNo, li.field,
-                 li.detectRate * 100);
+        snprintf(b, sizeof b,
+                 is2 ? "  line %d field %d: Nielsen AMOL II (96 bits at 2.00 Mbit/s)   signal %3.0f%%"
+                     : "  line %d field %d: Nielsen AMOL I (48 bits at 64 x fH)   signal %3.0f%%",
+                 li.lineNo, li.field, li.detectRate * 100);
         note(b);
     }
     // --- Gemstar 2x: frame code 10011101101 + 32 bits at 64 x fH ----------
@@ -1578,6 +1687,7 @@ bool decodeFile(const std::string& path, const DecodeOptions& opt, DecodeResult&
     std::vector<FastJob> fastJobs;
     std::vector<size_t> fastLine; // index into res.lines
     std::vector<int> testLines;   // line indices that carry test signals
+    std::vector<int> gcrLines;    // line indices that carry ATSC/ITU-R BT.1124 GCR (line 19)
     {
         std::vector<int> cand;
         for (int l = 0; l < g.linesPerFrame; l++) {
@@ -1605,7 +1715,22 @@ bool decodeFile(const std::string& path, const DecodeOptions& opt, DecodeResult&
             const int calN = (int)std::min<int64_t>(frames, 300);
             std::vector<uint8_t> cbuf;
             int got = (int)vf.read(std::max<int64_t>(0, std::min<int64_t>(frames / 3, frames - calN)), calN, cbuf);
+            std::map<int, FastCalib> calByLineNo; // lineNo -> best framing-2D calibration (for paired field recovery)
+            std::vector<std::pair<int, double>> weakCand; // (lineIndex, syncRate)
             for (int l : cand) {
+                int lno = 0, fl = 1;
+                lineOf(g, l, lno, fl);
+                if (forced(l) == LineForce::Auto && !g.pal) {
+                    if (lno == 19 && looksLikeGcr(cbuf, got, g, l)) {
+                        gcrLines.push_back(l);
+                        note(fmt("  line %d field %d: GCR (Ghost Cancellation Reference, ITU-R BT.1124)", lno, fl));
+                        continue;
+                    }
+                    if ((lno == 17 || lno == 18) && looksLikeTestSignal(probe, probeN, g, l)) {
+                        testLines.push_back(l);
+                        continue;
+                    }
+                }
                 std::vector<const uint8_t*> ptr;
                 for (int f = 0; f < got; f++) ptr.push_back(&cbuf[(size_t)f * g.frameBytes() + (size_t)l * g.lineBytes]);
                 FastCalib c = fdCalibrate(ptr, g);
@@ -1614,9 +1739,13 @@ bool decodeFile(const std::string& path, const DecodeOptions& opt, DecodeResult&
                     snprintf(b, sizeof b, "line index %d: no 5.7 Mbit/s sync (best %.0f%%)", l, c.syncRate * 100);
                     note(b);
                     if (forced(l) == LineForce::Fast) note(lineName(l) + ": set by hand to 5.7 Mbit/s, but no packet sync found");
-                    else if (looksLikeTestSignal(probe, probeN, g, l)) testLines.push_back(l);
+                    else {
+                        weakCand.push_back({l, c.syncRate});
+                        if (looksLikeTestSignal(probe, probeN, g, l)) testLines.push_back(l);
+                    }
                     continue;
                 }
+                if (c.kind == 'X') calByLineNo[lno] = c;
                 FastJob fj;
                 fj.line = l;
                 fj.phi = c.phi;
@@ -1638,6 +1767,33 @@ bool decodeFile(const std::string& path, const DecodeOptions& opt, DecodeResult&
                          li.lineNo, li.field, c.rate, c.rate * g.lineRate / 1e6, c.syncRate * 100, c.kind, c.headerOk * 100);
                 note(b);
             }
+            // Paired-field recovery: if one field of a framing-2D line (e.g. Wink L15 f2) calibrated cleanly,
+            // also decode the opposite field (L15 f1) using its channel model so odd/even CI interleave seamlessly.
+            for (auto& wc : weakCand) {
+                int l = wc.first, lno = 0, fl = 1;
+                lineOf(g, l, lno, fl);
+                auto it = calByLineNo.find(lno);
+                if (it == calByLineNo.end()) continue;
+                // Remove from testLines if it was provisionally added there
+                testLines.erase(std::remove(testLines.begin(), testLines.end(), l), testLines.end());
+                const FastCalib& c = it->second;
+                FastJob fj;
+                fj.line = l;
+                fj.phi = c.phi;
+                fj.spb = c.spb;
+                memcpy(fj.H, c.H, sizeof fj.H);
+                fastJobs.push_back(fj);
+                LineInfo li;
+                li.index = l;
+                li.lineNo = lno;
+                li.field = fl;
+                li.mode = MODE_FAST;
+                li.detectRate = wc.second;
+                li.kind = "Encrypted datacast (5.7 Mbit/s, framing 2D)";
+                fastLine.push_back(res.lines.size());
+                res.lines.push_back(li);
+                note(fmt("line %d field %d: paired with opposite field for 5.7 Mbit/s framing-2D decoding", lno, fl));
+            }
         }
     }
     std::vector<size_t> amolLine; // index into res.lines
@@ -1648,6 +1804,15 @@ bool decodeFile(const std::string& path, const DecodeOptions& opt, DecodeResult&
     for (auto& a : tviLines) { tviLine.push_back(res.lines.size()); res.lines.push_back(a); }
     std::vector<size_t> vitcLine; // index into res.lines
     for (auto& a : vitcLines) { vitcLine.push_back(res.lines.size()); res.lines.push_back(a); }
+    for (int l : gcrLines) {
+        LineInfo li;
+        li.index = l;
+        lineOf(g, l, li.lineNo, li.field);
+        li.mode = MODE_TEST;
+        li.detectRate = 1;
+        li.kind = "GCR (Ghost Cancellation Reference)";
+        res.lines.push_back(li);
+    }
     for (int l : testLines) {
         // numbered from the field sync: the sync and the picture lines are no test signals
         if (tvNotVbi(g, l)) continue;
@@ -1660,6 +1825,7 @@ bool decodeFile(const std::string& path, const DecodeOptions& opt, DecodeResult&
         res.lines.push_back(li);
     }
     std::vector<std::vector<AmolWord>> amolWords(amolLine.size());
+    std::vector<std::vector<Amol2Word>> amol2Words(amolLine.size());
     std::vector<std::vector<GemstarWord>> gemWords(gemLine.size());
     std::vector<std::vector<TviWord>> tviWords(tviLine.size());
     std::vector<std::unique_ptr<Tvi3Slicer>> tvi3(tviLine.size());   // fТ3 lines: MLSE slicer each
@@ -1788,13 +1954,20 @@ bool decodeFile(const std::string& path, const DecodeOptions& opt, DecodeResult&
         }
         for (size_t a = 0; a < amolLine.size(); a++) {
             const LineInfo& li = res.lines[amolLine[a]];
+            const bool is2 = li.kind.rfind("AMOL II", 0) == 0;
             for (int f = 0; f < got; f++) {
-                AmolWord w;
-                if (!amolSlice(&buf[(size_t)f * g.frameBytes() + (size_t)li.index * g.lineBytes], g.fmt, g.validSamples,
-                               g.lineSamples, w.bits, w.quality))
-                    continue;
-                w.frame = f0 + f;
-                amolWords[a].push_back(w);
+                const uint8_t* lp = &buf[(size_t)f * g.frameBytes() + (size_t)li.index * g.lineBytes];
+                if (is2) {
+                    Amol2Word w;
+                    if (!amol2Slice(lp, g.fmt, g.validSamples, g.lineSamples, w.bytes, w.quality)) continue;
+                    w.frame = f0 + f;
+                    amol2Words[a].push_back(w);
+                } else {
+                    AmolWord w;
+                    if (!amolSlice(lp, g.fmt, g.validSamples, g.lineSamples, w.bits, w.quality)) continue;
+                    w.frame = f0 + f;
+                    amolWords[a].push_back(w);
+                }
             }
         }
         for (size_t a = 0; a < gemLine.size(); a++) {
@@ -2085,6 +2258,14 @@ bool decodeFile(const std::string& path, const DecodeOptions& opt, DecodeResult&
         res.fastReport = fr.lines;
         res.fastReport.insert(res.fastReport.begin() + std::min<size_t>(1, res.fastReport.size()), crcLines.begin(), crcLines.end());
         res.fastText = fr.text;
+        for (auto& rl : res.fastReport) {
+            if (rl.rfind("Wink Interactive TV", 0) == 0) {
+                for (auto& li : res.lines)
+                    if (li.mode == MODE_FAST && li.kind.rfind("Encrypted datacast", 0) == 0)
+                        li.kind = "Wink Interactive TV (5.7 Mbit/s)";
+                break;
+            }
+        }
         // Japanese teletext: the "NABTS sync, foreign header" lines carry (272,190) codewords
         if (jtesDecode(res.fastPackets, res.jtes)) {
             for (auto& l : res.jtes.report) note(l);
@@ -2094,6 +2275,24 @@ bool decodeFile(const std::string& path, const DecodeOptions& opt, DecodeResult&
             for (auto& li : res.lines)
                 if (li.mode == MODE_FAST && jl.count({li.lineNo, li.field})) li.kind = "Japanese teletext (JTES)";
             res.fastReport.insert(res.fastReport.end(), res.jtes.report.begin(), res.jtes.report.end());
+        }
+        // 525-line VITS on line 17/18 can occasionally false-sync as WST with 0 valid pages and 0 readable rows:
+        // demote such lines to Test signal (VITS) so they don't show up as bogus teletext.
+        if (!g.pal && res.teletext.pages == 0 && res.fastText.empty()) {
+            bool demoted = false;
+            for (auto& li : res.lines) {
+                if (li.mode == MODE_FAST && li.kind == "WST teletext" && (li.lineNo == 17 || li.lineNo == 18)) {
+                    li.mode = MODE_TEST;
+                    li.kind = "Test signal (VITS)";
+                    demoted = true;
+                }
+            }
+            if (demoted) {
+                res.fastPackets.erase(std::remove_if(res.fastPackets.begin(), res.fastPackets.end(),
+                    [](const FastPacket& p) { return p.kind == 'W' && (p.lineNo == 17 || p.lineNo == 18); }),
+                    res.fastPackets.end());
+                res.fastReport.clear();
+            }
         }
         // NABTS: the packets after 55 55 E7 are the 33-byte .t33 records of CEA-516
         for (auto& pk : res.fastPackets)
@@ -2144,8 +2343,13 @@ bool decodeFile(const std::string& path, const DecodeOptions& opt, DecodeResult&
         AmolStream as;
         as.lineNo = res.lines[amolLine[a]].lineNo;
         as.field = res.lines[amolLine[a]].field;
-        amolDecode(amolWords[a], as);
-        note("AMOL, line " + std::to_string(as.lineNo) + ": " + std::to_string(as.stamps.size()) + " timestamps");
+        if (res.lines[amolLine[a]].kind.rfind("AMOL II", 0) == 0) {
+            amol2Decode(amol2Words[a], as);
+            note("AMOL II, line " + std::to_string(as.lineNo) + ": " + std::to_string(as.words) + " words");
+        } else {
+            amolDecode(amolWords[a], as);
+            note("AMOL, line " + std::to_string(as.lineNo) + ": " + std::to_string(as.stamps.size()) + " timestamps");
+        }
         res.amol.push_back(std::move(as));
     }
     for (size_t a = 0; a < gemLine.size(); a++) {
@@ -2365,14 +2569,18 @@ bool decodeFile(const std::string& path, const DecodeOptions& opt, DecodeResult&
                     used = true;
             if (used) continue;
             int hits = 0;
+            std::map<uint32_t, int> counts;
             for (int i = 0; i < probeN; i++) {
                 load(probe.data() + (size_t)i * g.frameBytes() + (size_t)l * g.lineBytes);
                 uint32_t b20 = 0;
-                if (wss525Read(y.data(), g.validSamples, fs, b20)) hits++;
+                if (wss525Read(y.data(), g.validSamples, fs, b20)) { hits++; counts[b20]++; }
             }
             if (hits * 5 < probeN || hits < 4) continue;
+            // Full sampled pass (up to 600 frames across recording) for accurate voting & transitions
             std::map<uint32_t, int> allCounts;
             int totalChecked = 0, totalHits = 0;
+            std::vector<std::pair<int64_t, uint32_t>> changes;
+            uint32_t prev = 0xFFFFFFFFu;
             int64_t step = std::max<int64_t>(1, frames / 600);
             std::vector<uint8_t> fbuf;
             for (int64_t f = 0; f < frames; f += step) {
@@ -2381,7 +2589,11 @@ bool decodeFile(const std::string& path, const DecodeOptions& opt, DecodeResult&
                 totalChecked++;
                 load(fbuf.data() + (size_t)l * g.lineBytes);
                 uint32_t b20 = 0;
-                if (wss525Read(y.data(), g.validSamples, fs, b20)) { totalHits++; allCounts[b20]++; }
+                if (wss525Read(y.data(), g.validSamples, fs, b20)) {
+                    totalHits++;
+                    allCounts[b20]++;
+                    if (b20 != prev) { prev = b20; changes.push_back({f, b20}); }
+                }
             }
             if (allCounts.empty()) continue;
             uint32_t bestVal = 0; int bestCnt = 0;
@@ -2400,6 +2612,128 @@ bool decodeFile(const std::string& path, const DecodeOptions& opt, DecodeResult&
                     res.wss525Report.push_back(fmt("  %s  (x%d)", wss525Text(kv.first).c_str(), kv.second));
             }
             note(fmt("WSS 525 / CGMS-A line %d field %d: %s", ln, fl, desc.c_str()));
+        }
+    }
+    // Extra VBI services on unclaimed lines: Short WST-clocked VBI Cue/ID packets (e.g. NTV L20/332 55 55 27),
+    // LaserDisc Philips Code (IEC 60857) + White Flag, GCR (Ghost Cancellation Reference), D2-MAC bursts.
+    {
+        const int n = g.validSamples;
+        const double fs = g.lineSamples * g.lineRate;
+        const double fps = g.pal ? 25.0 : 30000.0 / 1001.0;
+        std::vector<float> y(n);
+        auto loadRow = [&](const uint8_t* p) {
+            for (int i = 0; i < n; i++) y[i] = g.fmt == 1 ? (p[2 * i] | (p[2 * i + 1] << 8)) / 256.0f : (float)p[i];
+        };
+        auto isClaimed = [&](int l) {
+            for (auto& li : res.lines)
+                if (li.index == l && li.kind.find("unknown") == std::string::npos && li.kind.find("picture") == std::string::npos)
+                    return true;
+            return false;
+        };
+        std::vector<int> cueRows;
+        std::vector<int> ldRows;
+        int wfRow = -1;
+        for (int l = 0; l < g.linesPerFrame; l++) {
+            if (isClaimed(l)) continue;
+            int ln, fl;
+            lineOf(g, l, ln, fl);
+            int cueHits = 0, ldHits = 0, gcrHits = 0, macHits = 0, wfHits = 0;
+            double gcrSum = 0, gcrEcho = 0;
+            int checked = std::min(probeN, 40);
+            for (int i = 0; i < checked; i++) {
+                loadRow(probe.data() + (size_t)i * g.frameBytes() + (size_t)l * g.lineBytes);
+                std::vector<uint8_t> cb;
+                if (g.pal && vbiCueRead(y.data(), n, fs, cb)) cueHits++;
+                uint32_t c24 = 0;
+                if (ln >= 16 && ln <= 18 && ldPhilipsRead(y.data(), n, fs, c24)) ldHits++;
+                if (!g.pal && ln == 11 && ldWhiteFlagRead(y.data(), n)) wfHits++;
+                double gs = 0, ge = 0;
+                if (((g.pal && (ln == 16 || ln == 318 || ln == 18)) || (!g.pal && (ln == 19 || ln == 282))) &&
+                    gcrProbeLine(y.data(), n, fs, g.pal, gs, ge)) { gcrHits++; gcrSum += gs; gcrEcho += ge; }
+                if (g.pal && macVbiProbe(y.data(), n, fs)) macHits++;
+            }
+            if (cueHits >= 3 && cueHits * 5 >= checked) cueRows.push_back(l);
+            if (ldHits >= 3 && ldHits * 5 >= checked) ldRows.push_back(l);
+            if (wfHits * 2 >= checked) wfRow = l;
+            if (gcrHits * 3 >= checked && cueHits == 0 && ldHits == 0) {
+                std::string stdName = g.pal ? "ITU-R BT.1124 (PAL GCR)" : "Philips/ClearVision (NTSC GCR)";
+                res.extraVbiReport.push_back(fmt("GCR (%s): line %d field %d, score %.0f%%, est. post-echo %.1f dB (%d/%d probe frames)",
+                                                 stdName.c_str(), ln, fl, 100.0 * gcrSum / gcrHits, gcrEcho / gcrHits, gcrHits, checked));
+            }
+            if (macHits * 2 >= checked && cueHits == 0) {
+                res.extraVbiReport.push_back(fmt("D2-MAC / B-MAC duobinary burst candidate: line %d field %d (%d/%d probe frames)",
+                                                 ln, fl, macHits, checked));
+            }
+        }
+        // Full pass for short WST-clocked VBI cue/ID packets (e.g. NTV L20/332)
+        if (!cueRows.empty()) {
+            std::vector<std::vector<VbiCuePacket>> perRow(cueRows.size());
+            std::vector<uint8_t> buf;
+            for (int64_t f = 0; f < frames;) {
+                if (opt.cancel && *opt.cancel) break;
+                int64_t got = vf.read(f, std::min<int64_t>(200, frames - f), buf);
+                if (got <= 0) break;
+                for (int64_t k = 0; k < got; k++) {
+                    for (size_t c = 0; c < cueRows.size(); c++) {
+                        int l = cueRows[c];
+                        loadRow(buf.data() + (size_t)k * g.frameBytes() + (size_t)l * g.lineBytes);
+                        std::vector<uint8_t> b;
+                        if (vbiCueRead(y.data(), n, fs, b)) {
+                            int ln, fl; lineOf(g, l, ln, fl);
+                            perRow[c].push_back({f + k, ln, fl, std::move(b)});
+                        }
+                    }
+                }
+                f += got;
+            }
+            for (size_t c = 0; c < cueRows.size(); c++) {
+                if (perRow[c].empty()) continue;
+                int ln, fl; lineOf(g, cueRows[c], ln, fl);
+                VbiCueSummary sm = vbiCueAnalyse(perRow[c], frames, fps, ln, fl);
+                for (auto& rl : sm.report) res.extraVbiReport.push_back(rl);
+                LineInfo* exist = nullptr;
+                for (auto& li : res.lines) if (li.index == cueRows[c]) { exist = &li; break; }
+                if (!exist) { res.lines.push_back(LineInfo{}); exist = &res.lines.back(); exist->index = cueRows[c]; exist->lineNo = ln; exist->field = fl; }
+                exist->mode = MODE_TEST + 1;
+                exist->detectRate = (double)sm.count / std::max<int64_t>(1, frames);
+                exist->kind = fmt("VBI Cue/ID (6.94 MHz, %zu B)", sm.byteLen);
+                note(sm.headline);
+            }
+        }
+        // Full pass for LaserDisc Philips Code (IEC 60857)
+        if (!ldRows.empty()) {
+            std::vector<LdVbiFrame> ldFrames;
+            std::vector<uint8_t> buf;
+            for (int64_t f = 0; f < frames;) {
+                if (opt.cancel && *opt.cancel) break;
+                int64_t got = vf.read(f, std::min<int64_t>(200, frames - f), buf);
+                if (got <= 0) break;
+                for (int64_t k = 0; k < got; k++) {
+                    LdVbiFrame lf; lf.frame = f + k;
+                    bool any = false;
+                    for (int l : ldRows) {
+                        int ln, fl; lineOf(g, l, ln, fl);
+                        loadRow(buf.data() + (size_t)k * g.frameBytes() + (size_t)l * g.lineBytes);
+                        uint32_t c24 = 0;
+                        if (ldPhilipsRead(y.data(), n, fs, c24)) {
+                            any = true;
+                            if (ln == 16) { lf.has16 = true; lf.code16 = c24; }
+                            else if (ln == 17) { lf.has17 = true; lf.code17 = c24; }
+                            else if (ln == 18) { lf.has18 = true; lf.code18 = c24; }
+                        }
+                    }
+                    if (wfRow >= 0) {
+                        loadRow(buf.data() + (size_t)k * g.frameBytes() + (size_t)wfRow * g.lineBytes);
+                        lf.whiteFlag = ldWhiteFlagRead(y.data(), n);
+                    }
+                    if (any) ldFrames.push_back(lf);
+                }
+                f += got;
+            }
+            if (!ldFrames.empty()) {
+                for (auto& rl : ldVbiReport(ldFrames, frames)) res.extraVbiReport.push_back(rl);
+                note(fmt("LaserDisc VBI (IEC 60857): decoded %zu frames", ldFrames.size()));
+            }
         }
     }
     // a ТВ-информ guess that is the time code line (ORT 2001, sample.vbi line 6: sliced at fТ2 it passes)
@@ -2613,6 +2947,11 @@ std::string summarize(const DecodeResult& r)
         for (auto& l : r.wss525Report) s += "  " + l + "\r\n";
         s += "\r\n";
     }
+    if (!r.extraVbiReport.empty()) {
+        s += "Additional VBI services (LaserDisc / GCR / Cue-ID / MAC):\r\n";
+        for (auto& l : r.extraVbiReport) s += "  " + l + "\r\n";
+        s += "\r\n";
+    }
     if (!r.triggers.empty()) {
         s += fmt("Interactive TV triggers (ATVEF / WebTV / EACEM): %zu found\r\n", r.triggers.size());
         for (auto& t : r.triggers) s += "  " + triggerLine(t) + "\r\n";
@@ -2631,7 +2970,7 @@ std::string summarize(const DecodeResult& r)
         if (isDvb(r)) break;
         snprintf(b, sizeof b, "  line %2d field %d  %-13s %3.0f%%  %s\r\n", li.lineNo, li.field,
                  li.mode == MODE_CC ? "32xfH (608)" : li.mode == MODE_FAST ? (r.geom.pal ? "444xfH (MLSE)" : "364xfH (MLSE)")
-                 : li.mode == MODE_AMOL ? "64xfH (AMOL)" : li.mode == MODE_GEMSTAR ? "64/32xfH" : li.mode == MODE_TVINFORM ? (li.tviRate == 0 ? "111xfH" : li.tviRate == 1 ? "222xfH" : "444xfH (fТ3)")
+                 : li.mode == MODE_AMOL ? (li.kind.rfind("AMOL II", 0) == 0 ? "127xfH (AMOL2)" : "64xfH (AMOL)") : li.mode == MODE_GEMSTAR ? "64/32xfH" : li.mode == MODE_TVINFORM ? (li.tviRate == 0 ? "111xfH" : li.tviRate == 1 ? "222xfH" : "444xfH (fТ3)")
                  : li.mode == MODE_TEST ? "-" : li.mode == MODE_VITC ? (r.geom.pal ? "116xfH (VITC)" : "115xfH (VITC)")
                  : li.kind.rfind("TV-Inform packets", 0) == 0 ? "366xfH (5.73)"
                  : li.kind.find("WST") != std::string::npos ? "444xfH"

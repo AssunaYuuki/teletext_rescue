@@ -443,8 +443,9 @@ void ccDecodeCaptions(const std::vector<uint8_t>& bytes, std::vector<std::string
                 // ATVEF / WebTV triggers live in Text mode (chiefly T2, occasionally T1/T3/T4)
                 trigAcc[k] += s;
                 if (trigAcc[k].size() > 1024) trigAcc[k].erase(0, trigAcc[k].size() - 512);
+                const size_t before = triggers->size();
                 extractTriggersFromText(trigAcc[k], "ATVEF/WebTV (" + svc + ")", curFrame(), *triggers, true);
-                if (s.find(']') != std::string::npos) trigAcc[k].clear();
+                if (triggers->size() > before) trigAcc[k].clear();
             }
         }
         if (!s.empty()) last[k] = s;

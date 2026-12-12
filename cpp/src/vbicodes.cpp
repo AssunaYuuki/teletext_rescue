@@ -72,8 +72,74 @@ bool vpsRead(const float* y, int n, double fs, uint8_t b[13])
         if (bad < bestBad) { bestBad = bad; std::copy(x, x + 13, best); }
         if (bad == 0) break;
     }
-    if (bestBad > 6) return false;   // 8 lets a noisy line through with wrong bytes, 4 loses half of them (viva.vbi + noise)
-    std::copy(best, best + 13, b);
+    if (bestBad <= 6) {   // 8 lets a noisy line through with wrong bytes, 4 loses half of them (viva.vbi + noise)
+        std::copy(best, best + 13, b);
+        return true;
+    }
+    // Soft-correlation fallback for band-limited / noisy VHS lines where hard CRI thresholding misses:
+    // requires high normalized correlation with CRI+start, alternating 0xAAAA run-in, fine biphase eye
+    // optimization with at most 6 weak bits, and non-degenerate label bytes (0 false positives on VITS/TTX).
+    float pat[32], pm = 0;
+    for (int k = 0; k < 32; k++) { pat[k] = (float)((CRI >> (31 - k)) & 1); pm += pat[k]; }
+    for (int k = 0; k < 32; k++) pat[k] -= pm / 32;
+    auto evalAt = [&](double s) -> float {
+        float h[32], m = 0;
+        for (int k = 0; k < 32; k++) { h[k] = at(y, n, s + (k + 0.5) * H); m += h[k]; }
+        m /= 32;
+        float c = 0, a = 0;
+        for (int k = 0; k < 32; k++) { c += pat[k] * (h[k] - m); a += std::fabs(h[k] - m); }
+        if (a < 32 * 3.0f) return 0.0f;
+        return c / (a * 0.5f);
+    };
+    double bs = -1;
+    float bc = 0;
+    for (double s = 0; s < end; s += 1.0) {
+        float c = evalAt(s);
+        if (c > bc) { bc = c; bs = s; }
+    }
+    if (bs < 0 || bc < 0.58f) return false;
+    const double r0 = std::max(0.0, bs - 1.5), r1 = std::min(end, bs + 1.5);
+    for (double s = r0; s <= r1; s += 0.25) {
+        float c = evalAt(s);
+        if (c > bc) { bc = c; bs = s; }
+    }
+    if (bc < 0.72f) return false;
+    float h16[16];
+    for (int k = 0; k < 16; k++) h16[k] = at(y, n, bs + (k + 0.5) * H);
+    int alt = 0;
+    for (int k = 0; k < 15; k++) {
+        float d = h16[k] - h16[k + 1];
+        if ((k % 2 == 0 && d > 2.0f) || (k % 2 == 1 && d < -2.0f)) alt++;
+    }
+    if (alt < 12) return false;
+    float q[104], bestE = -1;
+    for (double dd = -1.0; dd <= 1.001; dd += 0.25) {
+        float t[104], e = 0;
+        double p = bs + dd + 32 * H;
+        for (int i = 0; i < 104; i++, p += 2 * H) { t[i] = at(y, n, p + 0.5 * H) - at(y, n, p + 1.5 * H); e += std::fabs(t[i]); }
+        if (e > bestE) { bestE = e; std::copy(t, t + 104, q); }
+    }
+    float srt[104];
+    for (int i = 0; i < 104; i++) srt[i] = std::fabs(q[i]);
+    std::nth_element(srt, srt + 52, srt + 104);
+    const float med = srt[52];
+    if (med < 6.0f || med < 0.12f * sw) return false;
+    int weak = 0;
+    for (int i = 0; i < 104; i++) weak += std::fabs(q[i]) < 0.30f * med;
+    if (weak > 6) return false;
+    uint8_t x[13];
+    for (int i = 0; i < 13; i++) {
+        int c8 = 0;
+        for (int j = 0; j < 8; j++) c8 = (c8 << 1) | (q[i * 8 + j] > 0);
+        x[i] = (uint8_t)c8;
+    }
+    bool all00 = true, allFF = true;
+    for (int i = 2; i < 13; i++) {
+        if (x[i] != 0x00) all00 = false;
+        if (x[i] != 0xFF) allFF = false;
+    }
+    if (all00 || allFF) return false;
+    std::copy(x, x + 13, b);
     return true;
 }
 
@@ -117,11 +183,19 @@ bool vpsReadKnown(const float* y, int n, double fs, uint8_t b[13])
     int weak = 0;
     for (int i = 0; i < 104; i++) weak += std::fabs(q[i]) < 0.35f * srt[52];
     if (weak > 14) return false;
+    uint8_t x[13];
     for (int i = 0; i < 13; i++) {
         int c8 = 0;
         for (int j = 0; j < 8; j++) c8 = (c8 << 1) | (q[i * 8 + j] > 0);
-        b[i] = (uint8_t)c8;
+        x[i] = (uint8_t)c8;
     }
+    bool all00 = true, allFF = true;
+    for (int i = 2; i < 13; i++) {
+        if (x[i] != 0x00) all00 = false;
+        if (x[i] != 0xFF) allFF = false;
+    }
+    if (all00 || allFF) return false;
+    std::copy(x, x + 13, b);
     return true;
 }
 
@@ -159,7 +233,10 @@ std::string vpsText(const uint8_t b[13])
         s += fmt(" \xC2\xB7 label %02d.%02d %02d:%02d", l.day, l.month, l.hour, l.minute);
     static const char* const snd[] = {"", "mono", "stereo", "two sound channels"};
     if (l.sound) s += std::string(" \xC2\xB7 ") + snd[l.sound];
-    if (l.pty != 0xFF && l.pty != 0) s += fmt(" \xC2\xB7 programme type %02X", l.pty);
+    if (l.pty != 0xFF && l.pty != 0) {
+        std::string pn = pdcPtyName(l.pty);
+        s += fmt(" \xC2\xB7 programme type %02X%s", l.pty, pn.empty() ? "" : (" (" + pn + ")").c_str());
+    }
     s += fmt(" \xC2\xB7 source data %02X %02X", b[0], b[1]);
     return s;
 }
@@ -895,14 +972,46 @@ std::string pdcPilText(int day, int month, int hour, int minute)
     return fmt("special %02d.%02d %02d:%02d", day, month, hour, minute);
 }
 
+std::string pdcPtyName(int pty)
+{
+    if (pty <= 0 || pty == 0xFF) return "";
+    if (pty >= 0x80) return fmt("series code %02X", pty);
+    // ETSI EN 300 231 Annex F / Table 13 (PDC/VPS Programme Type themes)
+    static const std::pair<int, const char*> kPty[] = {
+        {0x01, "Drama / Fiction"}, {0x02, "Detective / Thriller"}, {0x03, "Adventure / Western"},
+        {0x04, "Sci-Fi / Fantasy"}, {0x05, "Comedy"}, {0x06, "Soap / Melodrama"}, {0x07, "Romance"},
+        {0x10, "News / Current Affairs"}, {0x11, "News / Weather"}, {0x12, "News Magazine"},
+        {0x13, "Documentary"}, {0x14, "Discussion / Interview"}, {0x20, "Show / Game Show"},
+        {0x21, "Game Show / Quiz"}, {0x22, "Variety Show"}, {0x23, "Talk Show"},
+        {0x30, "Sports"}, {0x31, "Special Sports Event"}, {0x32, "Sports Magazine"},
+        {0x33, "Football / Soccer"}, {0x34, "Tennis / Squash"}, {0x35, "Team Sports"},
+        {0x36, "Athletics"}, {0x37, "Motor Sport"}, {0x38, "Water Sport"}, {0x39, "Winter Sports"},
+        {0x40, "Children / Youth"}, {0x41, "Pre-school"}, {0x42, "Youth 6-14"}, {0x43, "Youth 10-16"},
+        {0x44, "Educational / Schools"}, {0x45, "Cartoons / Puppets"},
+        {0x50, "Music / Ballet / Dance"}, {0x51, "Rock / Pop"}, {0x52, "Classical Music"},
+        {0x53, "Folk / Traditional"}, {0x54, "Jazz"}, {0x55, "Musical / Opera"},
+        {0x60, "Arts / Culture"}, {0x61, "Performing Arts"}, {0x62, "Fine Arts"}, {0x63, "Religion"},
+        {0x64, "Popular Culture"}, {0x65, "Literature"}, {0x66, "Film / Cinema"},
+        {0x70, "Social / Political / Economics"}, {0x71, "Magazines / Reports"},
+        {0x72, "Economics / Social"}, {0x73, "Remarkable People"},
+        {0x7F, "Alarm / Emergency"}
+    };
+    for (const auto& kv : kPty) if (kv.first == pty) return kv.second;
+    return "";
+}
+
 std::string pdc8302Text(const Pdc8302& p)
 {
     std::string name = networkName8302(p.cni);
-    std::string s = (name.empty() ? std::string("network") : name) + fmt(" (8/30-2 CNI %04X, LCI %d)", p.cni, p.lci);
+    std::string ctry = networkCountry8302(p.cni);
+    std::string s = (name.empty() ? std::string("network") : name) + fmt(" (8/30-2 CNI %04X%s, LCI %d)", p.cni, ctry.empty() ? "" : (", " + ctry).c_str(), p.lci);
     s += " \xC2\xB7 PIL " + pdcPilText(p.day, p.month, p.hour, p.minute);
     static const char* const snd[] = {"", "mono", "stereo", "dual sound"};
     if (p.pcs > 0 && p.pcs < 4) s += std::string(" \xC2\xB7 ") + snd[p.pcs];
-    if (p.pty && p.pty != 0xFF) s += fmt(" \xC2\xB7 PTY %02X", p.pty);
+    if (p.pty && p.pty != 0xFF) {
+        std::string pn = pdcPtyName(p.pty);
+        s += fmt(" \xC2\xB7 PTY %02X%s", p.pty, pn.empty() ? "" : (" (" + pn + ")").c_str());
+    }
     if (p.luf) s += " \xC2\xB7 LUF";
     if (p.prf) s += " \xC2\xB7 PRF";
     if (p.mi)  s += " \xC2\xB7 MI";

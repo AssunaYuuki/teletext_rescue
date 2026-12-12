@@ -5,7 +5,6 @@
 #include <chrono>
 #include <atomic>
 #include <mutex>
-#include <thread>
 
 float line_std(const u8 *y, int n) {
     double s = 0, s2 = 0;
@@ -369,6 +368,93 @@ static bool fast_read_8bit(const u8 *y, int n, double lo, double hi, std::array<
     return true;
 }
 
+// A burst error in a spacing attribute can keep odd parity. Re-read the colour
+// and background pair from the waveform, using the run-in to set phase and level.
+// Keep the packet unless nearby phases confirm the new-background code and the
+// address and the rest of the row agree with the text decoder.
+static int restore_wst_background(const u8 *wave, double lo, double hi, std::array<u8, 42> &packet) {
+    constexpr u8 background = 0x9d; // 0x1d with odd parity
+    std::vector<int> cells;
+    for (int k = 3; k < 10; k++) {
+        const int colour = packet[k - 1] & 0x7f;
+        const int code = packet[k] & 0x7f;
+        if ((colour <= 7 || (colour >= 0x10 && colour <= 0x17)) &&
+            (code == 0x1a || code == 0x1e) && odd_parity(packet[k - 1]))
+            cells.push_back(k);
+    }
+    if (cells.empty()) return 0;
+
+    constexpr int samples = 2048;
+    const double spb = tpl::SPB;
+    std::array<float, samples> y;
+    y.front() = wave[0];
+    y.back() = wave[samples - 1];
+    for (int i = 1; i + 1 < samples; i++) y[i] = (wave[i - 1] + 2 * wave[i] + wave[i + 1]) * 0.25f;
+    auto at = [&](double x) {
+        const int i = (int)x;
+        return y[i] + (y[i + 1] - y[i]) * float(x - i);
+    };
+    const std::array<u8, 3> run = {0x55, 0x55, 0x27};
+    double strongest = 0, center = -1;
+    for (double t = std::max(2.0, lo - 12); t <= std::min(hi + 12, samples - 10 - 360 * spb); t += 0.25) {
+        double correlation = 0;
+        for (int i = 0; i < 24; i++) {
+            const int sign = (run[i / 8] >> (i % 8)) & 1 ? 1 : -1;
+            correlation += sign * at(t + (i + 0.5) * spb);
+        }
+        if (correlation > strongest) { strongest = correlation; center = t; }
+    }
+    if (center < 0 || strongest < 120) return 0;
+
+    using Score = std::pair<int, int>; // parity errors, other bytes that differ
+    std::array<Score, 42> newScore, oldScore;
+    newScore.fill({42, 42});
+    oldScore.fill({42, 42});
+    std::array<int, 42> support{};
+    for (int phase = -7; phase <= 7; phase++) {
+        std::array<float, 360> signal;
+        float level = 0;
+        for (int i = 0; i < 360; i++) {
+            signal[i] = at(center + phase * 0.25 + (i + 0.5) * spb);
+            if (i < 16) level += signal[i] / 16;
+        }
+        std::array<bool, 42> seen{};
+        for (int bias : {0, -3, 3, -6, 6}) {
+            auto byte = [&](int off) {
+                int value = 0;
+                for (int i = 0; i < 8; i++) value |= (signal[off + i] > level + bias) << i;
+                return value;
+            };
+            if (__builtin_popcount((unsigned)(byte(16) ^ 0x27)) > 1 ||
+                byte(24) != packet[0] || byte(32) != packet[1]) continue;
+            std::array<u8, 42> direct{};
+            int errors = 0, differences = 0;
+            for (int k = 2; k < 42; k++) {
+                direct[k] = (u8)byte(24 + k * 8);
+                errors += !odd_parity(direct[k]);
+                differences += direct[k] != packet[k];
+            }
+            if (errors > 3 || differences > 6) continue;
+            for (int k : cells) {
+                if (direct[k - 1] != packet[k - 1]) continue;
+                const Score score{errors, differences - (direct[k] != packet[k])};
+                if (direct[k] == packet[k]) oldScore[k] = std::min(oldScore[k], score);
+                if (direct[k] != background) continue;
+                newScore[k] = std::min(newScore[k], score);
+                seen[k] = true;
+            }
+        }
+        for (int k : cells) support[k] += seen[k];
+    }
+    int restored = 0;
+    for (int k : cells) {
+        if (support[k] < 2 || newScore[k] >= oldScore[k]) continue;
+        packet[k] = background;
+        restored++;
+    }
+    return restored;
+}
+
 std::map<std::pair<int, int>, std::array<u8, 42>> VbiReader::decode_all(const std::vector<int> *frames_in) {
     std::vector<int> frames;
     if (frames_in) frames = *frames_in; else { frames.resize(N); for (int i = 0; i < N; i++) frames[i] = i; }
@@ -405,33 +491,51 @@ std::map<std::pair<int, int>, std::array<u8, 42>> VbiReader::decode_all(const st
         pr.log(fmt("%zu of %zu lines read directly (%.0f%%), %zu go to the decoder", nf, sel.size(), 100.0 * nf / std::max<size_t>(1, sel.size()), rest.size()));
         sel.swap(rest);
     }
-    pr.step(gpu ? fmt("decoding %zu frames on the GPU", frames.size()) : fmt("decoding %zu frames on %u cores", frames.size(), std::max(1u, std::thread::hardware_concurrency() - 1)));
-    auto t0 = std::chrono::steady_clock::now();
-    const size_t CH = gpu ? 8000 : 2000;
-    for (size_t a = 0; a < sel.size(); a += CH) {
-        std::vector<std::pair<int, int>> part(sel.begin() + a, sel.begin() + std::min(sel.size(), a + CH));
-        Progress sub; sub.on_progress = nullptr;
-        std::vector<LineRes> r;
-        if (gpu) {
-            std::vector<float> L(part.size() * 2048);
-            for (size_t i = 0; i < part.size(); i++) { const u8 *y = line(part[i].first, part[i].second); for (int k = 0; k < 2048; k++) L[i * 2048 + k] = y[k]; }
-            auto g = gpu->decode(L, part.size(), win_lo, win_hi);
-            for (size_t i = 0; i < part.size(); i++) r.push_back({part[i].first, part[i].second, g[i].data, g[i].off, true});
-        } else {
-            r.resize(part.size());
-            parallel_for(part.size(), [&](size_t i) {
-                auto y = tpl::norm(line(part[i].first, part[i].second), 2048);
-                auto d = dec.decode_fast(y, win_lo, win_hi);
-                r[i] = {part[i].first, part[i].second, d.data, d.off, true};
-            }, &pr, 8);
+    const bool mlse_primary = fallback && rate_mlse > rate_tpl + 0.05;
+    if (mlse_primary && !sel.empty()) {
+        pr.step(fmt("reading %zu lines with the MLSE decoder (primary: %.0f%% vs %.0f%%)", sel.size(), rate_mlse * 100, rate_tpl * 100));
+        std::vector<std::pair<int, int>> rest;
+        for (auto &x : mlse_lines(sel, win_lo, win_hi)) {
+            res[{x.f, x.l}] = x.b;
+            if (!wst_confident(x.b.data())) rest.push_back({x.f, x.l});
         }
-        for (auto &x : r) { res[{x.f, x.l}] = x.b; offs[{x.f, x.l}] = x.off; }
-        size_t done = std::min(sel.size(), a + CH);
-        double el = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-        double left = el / done * (sel.size() - done);
-        pr.progress(done, sel.size(), left >= 90 ? fmt("~%.0f min left", left / 60) : fmt("~%.0f s left", left));
+        pr.log(fmt("MLSE read %zu of %zu lines confidently, %zu go to templates", sel.size() - rest.size(), sel.size(), rest.size()));
+        sel.swap(rest);
     }
-    if (fallback) {
+    if (!sel.empty()) {
+        pr.step(gpu ? fmt("decoding %zu frames on the GPU", frames.size()) : fmt("decoding %zu frames on %u cores", frames.size(), std::max(1u, std::thread::hardware_concurrency() - 1)));
+        auto t0 = std::chrono::steady_clock::now();
+        const size_t CH = gpu ? 8000 : 2000;
+        for (size_t a = 0; a < sel.size(); a += CH) {
+            std::vector<std::pair<int, int>> part(sel.begin() + a, sel.begin() + std::min(sel.size(), a + CH));
+            Progress sub; sub.on_progress = nullptr;
+            std::vector<LineRes> r;
+            if (gpu) {
+                std::vector<float> L(part.size() * 2048);
+                for (size_t i = 0; i < part.size(); i++) { const u8 *y = line(part[i].first, part[i].second); for (int k = 0; k < 2048; k++) L[i * 2048 + k] = y[k]; }
+                auto g = gpu->decode(L, part.size(), win_lo, win_hi);
+                for (size_t i = 0; i < part.size(); i++) r.push_back({part[i].first, part[i].second, g[i].data, g[i].off, true});
+            } else {
+                r.resize(part.size());
+                parallel_for(part.size(), [&](size_t i) {
+                    auto y = tpl::norm(line(part[i].first, part[i].second), 2048);
+                    auto d = dec.decode_fast(y, win_lo, win_hi);
+                    r[i] = {part[i].first, part[i].second, d.data, d.off, true};
+                }, &pr, 8);
+            }
+            for (auto &x : r) {
+                auto it = res.find({x.f, x.l});
+                if (!mlse_primary || it == res.end() || score(x.b.data()) < score(it->second.data())) {
+                    res[{x.f, x.l}] = x.b; offs[{x.f, x.l}] = x.off;
+                }
+            }
+            size_t done = std::min(sel.size(), a + CH);
+            double el = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            double left = el / done * (sel.size() - done);
+            pr.progress(done, sel.size(), left >= 90 ? fmt("~%.0f min left", left / 60) : fmt("~%.0f s left", left));
+        }
+    }
+    if (fallback && !mlse_primary) {
         std::vector<std::pair<int, int>> weak;
         for (auto &kv : res) if (!wst_confident(kv.second.data())) weak.push_back(kv.first);
         pr.step(fmt("reading the rest with the MLSE decoder: %zu lines", weak.size()));
@@ -464,6 +568,30 @@ std::map<std::pair<int, int>, std::array<u8, 42>> VbiReader::decode_all(const st
         }, &pr, 64);
         for (size_t i = 0; i < todo.size(); i++) res[todo[i]] = fx[i];
         pr.log(fmt("bytes repaired: %d in %zu lines", (int)fixed, todo.size()));
+    }
+    if (do_repair) {
+        std::vector<decltype(res)::iterator> packets;
+        std::array<bool, 8> textPage{};
+        for (auto it = res.begin(); it != res.end(); ++it) {
+            const auto &p = it->second;
+            const int a = ham::fix[p[0]], b = ham::fix[p[1]];
+            if (a < 0 || b < 0) continue;
+            const int mag = a & 7, row = (a >> 3) | (b << 1);
+            if (row == 0) {
+                const int units = ham::fix[p[2]], tens = ham::fix[p[3]], flags = ham::fix[p[8]];
+                textPage[mag] = units >= 0 && units <= 9 && tens >= 0 && tens <= 9 && flags >= 0 && !(flags & 8);
+            } else if (row <= 24 && textPage[mag] && ham::dec[p[0]] >= 0 && ham::dec[p[1]] >= 0 &&
+                       wst_par_bad(p.data()) <= 3) {
+                packets.push_back(it);
+            }
+        }
+        std::atomic<int> restored{0};
+        parallel_for(packets.size(), [&](size_t i) {
+            auto &[pos, data] = *packets[i];
+            const int n = restore_wst_background(line(pos.first, pos.second), win_lo, win_hi, data);
+            if (n) restored += n;
+        }, &pr, 128);
+        if (restored) pr.log(fmt("background controls recovered from the waveform: %d", (int)restored));
     }
     return res;
 }

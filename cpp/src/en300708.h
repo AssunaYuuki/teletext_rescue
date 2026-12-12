@@ -7,6 +7,7 @@
 //   - EACEM Teletext interactive triggers (<http://...>[...][XXXX])
 #include "vbicodes.h"
 #include "textservices.h"
+#include "nextview.h"
 #include <cstdint>
 #include <map>
 #include <string>
@@ -55,12 +56,18 @@ class En300708Scanner {
 public:
     En300708Scanner();
     void packet(const uint8_t pkt42[42], int64_t index = 0);
+    void guidePacket(const uint8_t pkt42[42]);
+    void resetGuideTransport();
+    void mergeGuides(En300708Scanner&& other);
     void finish();
 
     const std::map<uint64_t, IdlStream>& idlStreams() const { return idl_; }
     const std::map<int, PfcStream>& pfcStreams() const { return pfc_; }
     const PdcStreamSummary& pdc() const { return pdc_; }
     const std::vector<VbiTrigger>& eacemTriggers() const { return triggers_; }
+    const std::set<int>& epgPages() const { return epgPages_; }
+    std::vector<NextviewGuide> nextviewGuides() const { return nextview_.guides(epgPages_); }
+    size_t nextviewCount() const { return nextview_.guideCount(epgPages_); }
 
     bool hasIdl() const;
     bool hasPfc() const;
@@ -77,12 +84,14 @@ private:
         int appId = -1;
         int blockSize = 0;
         uint8_t buf[2048] = {};
-        void reset() { ci = 256; packet = 256; nPackets = 0; bi = 0; left = 0; appId = -1; blockSize = 0; }
+        void resetBlock() { bi = 0; left = 0; appId = -1; blockSize = 0; }
+        void reset() { ci = 256; packet = 256; nPackets = 0; resetBlock(); }
     };
 
     void feedIdlA(int channel, int ft, const uint8_t p[42]);
     void feedIdlB(int channel, int ft, const uint8_t p[42]);
-    void feedPfc(const uint8_t p[42]);
+    void feedPfc(const uint8_t p[42], int mag, int row, bool collectBlocks);
+    void feedMip(const uint8_t p[42], int mag, int row);
     void feedEacemRow(const uint8_t p[42], int mag, int row, int64_t index);
 
     uint16_t crcTable_[256] = {};
@@ -90,6 +99,9 @@ private:
     std::map<int, PfcStream> pfc_;
     std::map<int, PfcState> pfcState_;      // key = (pgno << 4) | stream
     int activePfcKey_[9] = {-1,-1,-1,-1,-1,-1,-1,-1,-1};   // per magazine 1..8
+    bool activeMip_[9] = {};
+    std::set<int> epgPages_;
+    NextviewDecoder nextview_;
     PdcStreamSummary pdc_;
     std::map<int, std::string> pdcLastKey_; // per LCI
     std::vector<VbiTrigger> triggers_;

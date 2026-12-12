@@ -3,6 +3,7 @@
 // the "What is in" window and one window per service.
 #include "version.h"
 #include "gui_app.h"
+#include "nextview.h"
 #include <cstring>
 #include "dvbts.h"
 #include "flac.h"
@@ -24,6 +25,22 @@
 
 namespace ui {
 
+int pick_epg(HWND owner, HWND button, const std::vector<Service>& guides)
+{
+    if (guides.size() <= 1) return guides.empty() ? -1 : 0;
+    HMENU menu = CreatePopupMenu();
+    for (size_t i = 0; i < guides.size(); ++i) {
+        const auto& s = guides[i];
+        const auto text = s.nextview ? s.name + " \xE2\x80\x94 " + s.nextview->provider : s.name;
+        AppendMenuW(menu, MF_STRING, i + 1, W(text).c_str());
+    }
+    RECT r{};
+    GetWindowRect(button, &r);
+    const int selected = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_LEFTALIGN, r.left, r.bottom, 0, owner, nullptr);
+    DestroyMenu(menu);
+    return selected - 1;
+}
+
 void open_service(HWND owner, const ResultPtr &r, const Service &s)
 {
     switch (s.window) {
@@ -36,6 +53,7 @@ void open_service(HWND owner, const ResultPtr &r, const Service &s)
     case ServiceWindow::Teletext: teletext_window(owner, r); break;
     case ServiceWindow::Data: data_window(owner, r, s.dataKind); break;
     case ServiceWindow::Gemstar: gemstar_window(owner, r); break;
+    case ServiceWindow::Nextview: nextview_window(owner, s.nextview); break;
     case ServiceWindow::Jtes: jtes_window(owner, r); break;
     case ServiceWindow::Antiope: antiope_window(owner, r); break;
     case ServiceWindow::Tvinform: tvinform_window(owner, r); break;
@@ -386,7 +404,9 @@ struct StartScreen : Window {
 struct RecWin : Window {
     ResultPtr R;
     std::vector<Service> svc;
+    std::vector<Service> guides;
     HWND h_title, h_sub, h_head, map_h, res_h, b_report, b_json, b_export, b_close, b_lines; std::vector<HWND> rbtn, rnote;
+    HWND b_epg = nullptr;
     RECT mapr{}, resr{};
     bool dvb = false;                       // a DVB transport stream: its tables where a recording shows its lines
     std::vector<std::string> dvbInfo;
@@ -411,8 +431,11 @@ struct RecWin : Window {
                         else if (k.rfind("Silent Radio", 0) == 0) { r.kind = "Silent Radio"; r.text = k; }
                         else if (k == "NABTS") { r.kind = "NABTS"; r.text = "NABTS"; }
                         else if (k == "WST teletext") { r.kind = "WST teletext"; r.text = "WST teletext (525 lines)"; }
+                        else if (k.rfind("Wink Interactive TV", 0) == 0) { r.kind = "encrypted datacast"; r.text = "Wink Interactive TV (5.73 Mbit/s)"; }
                         else if (k.rfind("Encrypted datacast", 0) == 0) { r.kind = "encrypted datacast"; r.text = "encrypted datacast, 5.73 Mbit/s (framing 2D)"; }
+                        else if (k.rfind("AMOL II", 0) == 0) { r.kind = "AMOL"; r.text = "Nielsen AMOL II"; }
                         else if (k.rfind("AMOL", 0) == 0) { r.kind = "AMOL"; r.text = "Nielsen AMOL I"; }
+                        else if (k.rfind("GCR", 0) == 0) { r.kind = "test"; r.text = "GCR (Ghost Cancellation Ref)"; }
                         else if (k.rfind("Test", 0) == 0) { r.kind = "test"; r.text = "test signal (VITS)"; }
                         else { r.kind = "data"; r.text = k.empty() ? "data at the caption rate" : k; }
                     }
@@ -549,6 +572,7 @@ struct RecWin : Window {
             dvb = isDvb(*R);
             if (!dvb) build_rows();
             svc = services_of(*R);
+            guides = epg_services(R.get(), svc);
             h_title = label(hwnd, file_name(*R)); SendMessageW(h_title, WM_SETFONT, (WPARAM)font(hwnd, 12, true), TRUE);
             double secs = R->geom.frames / frame_rate(*R);
             if (dvb) {   // a DVB stream: its length, packets and programs, not frames of a capture card
@@ -573,6 +597,8 @@ struct RecWin : Window {
             }
             map_h = label(hwnd, dvb ? "DVB stream" : "VBI lines"); SetPropW(map_h, L"card", (HANDLE)1); SendMessageW(map_h, WM_SETFONT, (WPARAM)font(hwnd, 12, true), TRUE);
             res_h = label(hwnd, "Results"); SetPropW(res_h, L"card", (HANDLE)1); SendMessageW(res_h, WM_SETFONT, (WPARAM)font(hwnd, 12, true), TRUE);
+            b_epg = button(hwnd, 54, epg_button_text(guides.size()));
+            EnableWindow(b_epg, !guides.empty());
             int i = 0;
             for (auto &s : svc) {
                 rbtn.push_back(button(hwnd, 100 + i, "\xE2\x96\xB6  " + s.name, BTN_BIG));
@@ -601,18 +627,29 @@ struct RecWin : Window {
             int cp = S(hwnd, 12);
             MoveWindow(map_h, mapr.left + cp, mapr.top + cp, S(hwnd, 200), S(hwnd, 24), TRUE);
             MoveWindow(b_lines, mapr.right - cp - S(hwnd, 170), mapr.top + cp - S(hwnd, 2), S(hwnd, 170), S(hwnd, 28), TRUE);
-            MoveWindow(res_h, resr.left + cp, resr.top + cp, rw - 2 * cp, S(hwnd, 24), TRUE);
-            int ry = resr.top + cp + S(hwnd, 32);
-            for (size_t i = 0; i < rnote.size(); i++) {
-                if (i < rbtn.size()) { MoveWindow(rbtn[i], resr.left + cp, ry, rw - 2 * cp, S(hwnd, 38), TRUE); ry += S(hwnd, 42); }
-                MoveWindow(rnote[i], resr.left + cp, ry, rw - 2 * cp, S(hwnd, 40), TRUE); ry += S(hwnd, 46);
-            }
+            MoveWindow(res_h, resr.left + cp, resr.top + cp, rw - 2 * cp - S(hwnd, 110), S(hwnd, 24), TRUE);
+            MoveWindow(b_epg, resr.right - cp - S(hwnd, 102), resr.top + cp - S(hwnd, 2), S(hwnd, 102), S(hwnd, 28), TRUE);
             // report, export and close sit at the bottom of the column
             int by = resr.bottom - cp - S(hwnd, 32);
             MoveWindow(b_close, resr.left + cp, by, rw - 2 * cp, S(hwnd, 32), TRUE); by -= S(hwnd, 40);
             MoveWindow(b_json, resr.left + cp, by, rw - 2 * cp, S(hwnd, 32), TRUE); by -= S(hwnd, 40);
             MoveWindow(b_report, resr.left + cp, by, rw - 2 * cp, S(hwnd, 32), TRUE); by -= S(hwnd, 40);
             MoveWindow(b_export, resr.left + cp, by, rw - 2 * cp, S(hwnd, 32), TRUE);
+            int ry = resr.top + cp + S(hwnd, 32);
+            int avail = std::max(0, by - S(hwnd, 8) - ry);
+            int nItems = (int)rnote.size();
+            int btnH = S(hwnd, 38), noteH = S(hwnd, 40), gap1 = S(hwnd, 4), gap2 = S(hwnd, 6);
+            if (nItems > 0 && nItems * (btnH + gap1 + noteH + gap2) > avail) {
+                int per = std::max(S(hwnd, 44), avail / nItems);
+                btnH = std::max(S(hwnd, 26), per * 52 / 100);
+                noteH = std::max(S(hwnd, 16), per - btnH - S(hwnd, 4));
+                gap1 = S(hwnd, 2);
+                gap2 = S(hwnd, 2);
+            }
+            for (size_t i = 0; i < rnote.size(); i++) {
+                if (i < rbtn.size()) { MoveWindow(rbtn[i], resr.left + cp, ry, rw - 2 * cp, btnH, TRUE); ry += btnH + gap1; }
+                MoveWindow(rnote[i], resr.left + cp, ry, rw - 2 * cp, noteH, TRUE); ry += noteH + gap2;
+            }
             InvalidateRect(hwnd, nullptr, TRUE);
             return 0;
         }
@@ -663,6 +700,10 @@ struct RecWin : Window {
             if (id == IDCANCEL) DestroyWindow(hwnd);
             else if (id == 50) open_service(hwnd, R, Service{"Report", "", "", "", ServiceWindow::Report, ""});
             else if (id == 53) lines_window(hwnd, R);
+            else if (id == 54) {
+                const int selected = pick_epg(hwnd, b_epg, guides);
+                if (selected >= 0) open_service(hwnd, R, guides[selected]);
+            }
             else if (id == 51) {
                 std::string p = save_file(hwnd, "Export StarSight JSON", stem_path(file_name(*R)) + ".json", "json");
                 std::string err;

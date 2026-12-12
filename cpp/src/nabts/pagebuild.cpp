@@ -1696,6 +1696,19 @@ PagesBuild export_pages(const std::vector<Packet42> &st, const ExportOpts &o, Pr
                 for (auto *g : real) {
                     Version v; v.n = (int)g->mem.size(); v.rot = rk++;
                     if (g->ctr >= 200 && g->ctr < 208) v.nat = g->ctr - 200;   // told apart by the national option
+                    else {
+                        std::map<int, int> gnat;
+                        int gtot = 0;
+                        for (size_t k : g->mem) {
+                            auto it = txNat.find(T[k].rows.get());
+                            if (it != txNat.end()) { gnat[it->second]++; gtot++; }
+                        }
+                        if (gtot > 0) {
+                            int bn = -1, bc = 0;
+                            for (auto &kv : gnat) if (kv.second > bc) { bc = kv.second; bn = kv.first; }
+                            if (bn >= 0 && bc * 2 > gtot) v.nat = bn;
+                        }
+                    }
                     v.t = round(T[g->mem[0]].i / 650.0 * 10) / 10;
                     Row h; std::copy(hdr0.begin(), hdr0.end(), h.begin()); v.rows[0] = h;
                     std::map<int, std::map<int, int>> cnt;   // row -> cluster -> transmissions of this group
