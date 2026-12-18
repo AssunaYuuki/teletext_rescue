@@ -1347,16 +1347,19 @@ Json quality_map(const std::string &vbi, const std::vector<Packet42> &st, const 
     long nfr = (long)(mf.size() / ((uint64_t)lpf * SPL));
     nfr = std::min<long>(nfr, lp.frames);
     const u8 *v = mf.data();
-    auto line_std = [&](long f, int l) {
+    auto line_sig = [&](long f, int l) {
         const u8 *y = v + ((uint64_t)f * lpf + l) * SPL;
-        double s = 0, s2 = 0;
-        for (int k = 0; k < SPL; k++) { s += y[k]; s2 += (double)y[k] * y[k]; }
-        double m = s / SPL; return sqrt(std::max(0.0, s2 / SPL - m * m));
+        auto seg_std = [&](int a, int n) {
+            double s = 0, s2 = 0;
+            for (int k = a; k < a + n; k++) { s += y[k]; s2 += (double)y[k] * y[k]; }
+            double m = s / n; return sqrt(std::max(0.0, s2 / n - m * m));
+        };
+        return seg_std(0, SPL) > 20 || seg_std(100, 1800) > 10;
     };
     std::vector<int> DATA;
     {
         long step = std::max(1L, nfr / 300); std::vector<int> cnt(lpf, 0); int ns = 0;
-        for (long f = 0; f < nfr; f += step) { ns++; for (int l = 0; l < lpf; l++) cnt[l] += line_std(f, l) > 20; }
+        for (long f = 0; f < nfr; f += step) { ns++; for (int l = 0; l < lpf; l++) cnt[l] += line_sig(f, l); }
         for (int l = 0; l < lpf; l++) if (ns && cnt[l] > 0.02 * ns) DATA.push_back(l);
         if (DATA.empty()) for (int l = 0; l < lpf; l++) DATA.push_back(l);
     }
@@ -1369,7 +1372,7 @@ Json quality_map(const std::string &vbi, const std::vector<Packet42> &st, const 
         long got = 0, exp = 0, unread = 0, nbad = 0, nby = 0; long kmin = LONG_MAX, kmax = -1;
         for (long f = m0; f < m1; f++) {
             for (int l : DATA) {
-                bool sig = line_std(f, l) > 20, g = lp.at(f, l) >= 0;
+                bool sig = line_sig(f, l), g = lp.at(f, l) >= 0;
                 got += g; exp += (sig || g); unread += (sig && !g);
             }
             for (int l = 0; l < lpf; l++) {

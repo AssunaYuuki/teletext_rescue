@@ -97,6 +97,7 @@ static int channelsCli(const std::vector<std::string>& args)
         else if (a == "--no-decode") o.decode = false;
         else if (a == "--no-keep") o.keepVbi = false;
         else if (a == "--scan-only") o.scanOnly = true;
+        else if (a == "--russian") o.russianMode = true;
         else if (a == "--min-unknown") o.minUnknown = atof(next().c_str());
         else if (a == "--gap") o.gapSec = atof(next().c_str());
         else recs.push_back(abspath(a));
@@ -609,6 +610,17 @@ int main(int argc, char** argv)
 #ifdef _WIN32
     if (!args.empty() && args[0] == "--follow") return followCli(args);
 #endif
+    if (!args.empty() && args[0] == "--rtr-log") {
+        if (args.size()!=3 || exists(args[2])) {
+            fprintf(stderr,"Usage: trcli --rtr-log <packets.csv or ft1.csv> <new output folder>\n");
+            return 1;
+        }
+        TviD8 d;
+        if (!d.loadLog(args[1])) { fprintf(stderr,"Cannot read D8/fT1 packet log\n"); return 1; }
+        auto t = d.snapshot(abspath(args[2]));
+        for (auto& s : t.report) printf("%s\n",s.c_str());
+        return t.files.empty() || t.report.back().rfind("Write failed",0)==0 ? 2 : 0;
+    }
     if (!args.empty() && args[0] == "--norpak26") return norpak26Cli(args);
     if (!args.empty() && args[0] == "--split") return splitCli(args);
     if (!args.empty() && args[0] == "--channels") return channelsCli(args);

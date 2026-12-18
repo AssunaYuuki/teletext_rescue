@@ -26,6 +26,8 @@ struct TvTimeCode {
 };
 
 // 1 MHz burst at the start and a symbol at the end in most of the first frames
+char tvTimeSymbol(const uint8_t* p, const VbiGeometry& g);
+bool tvTimeSequence(const VbiGeometry& g, int line, const std::string& seq, TvTimeCode& out);
 bool tvTimeProbe(VbiFile& vf, int line, int frames = 200);
 // reads the whole recording on that line
 bool tvTimeDecode(VbiFile& vf, int line, int64_t maxFrames, TvTimeCode& out, std::atomic<bool>* cancel = nullptr);

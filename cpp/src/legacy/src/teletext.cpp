@@ -113,9 +113,13 @@ static bool word_char(char32_t c) {
 }
 
 std::string guess_charset(const std::vector<const u8 *> &rows, int national) {
-    std::set<std::string> wl(std::begin(WORDS_LATIN), std::end(WORDS_LATIN)), wc(std::begin(WORDS_CYR), std::end(WORDS_CYR));
+    static const char *WORDS_CYR3[] = {"года", "для", "как", "россии", "что", "это", "новости", "погода", "программа", "курс", "москва",
+                                       "сегодня", "при", "над", "под", "или", "так", "все", "его", "она", "они", "было", "будет",
+                                       "только", "также", "время", "страница", "рублей", "доллар", "области", "президент"};
+    std::set<std::string> wl(std::begin(WORDS_LATIN), std::end(WORDS_LATIN)), wc(std::begin(WORDS_CYR), std::end(WORDS_CYR)),
+        wc3(std::begin(WORDS_CYR3), std::end(WORDS_CYR3));
     const Charset &tl = charset_table("latin", national), &tc = charset_table("cyr2", 0);
-    long sl = 0, sc = 0;
+    long sl = 0, sc = 0, longC = 0;
     for (const u8 *b : rows) {
         for (int pass = 0; pass < 2; pass++) {
             const Charset &t = pass ? tc : tl;
@@ -124,13 +128,18 @@ std::string guess_charset(const std::vector<const u8 *> &rows, int national) {
             std::string low = lower(from_u32(s));
             std::u32string u = to_u32(low), w;
             auto flush = [&]() {
-                if (!w.empty()) { std::string x = from_u32(w); if (pass ? wc.count(x) : wl.count(x)) (pass ? sc : sl)++; w.clear(); }
+                if (!w.empty()) {
+                    std::string x = from_u32(w);
+                    if (pass) { if (wc.count(x)) sc++; if (wc3.count(x)) longC++; }
+                    else if (wl.count(x)) sl++;
+                    w.clear();
+                }
             };
             for (char32_t c : u) { if (word_char(c)) w += c; else flush(); }
             flush();
         }
     }
-    return (sc > 1.5 * sl && sc >= 10) ? "cyr2" : "latin";
+    return (sc > 1.5 * sl && sc >= 10 && longC >= 3) ? "cyr2" : "latin";
 }
 
 char32_t g2_extract(int code) { return code >= 0x20 && code < 0x80 ? G2_EXTRACT[code - 0x20] : 0; }

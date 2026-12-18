@@ -5,6 +5,7 @@
 //   Line kinds: valid teletext packets or 608 pairs name a line; otherwise the clock rate the
 //   zero crossings lock to (zc_coherence of the original program's probe).
 #include "live.h"
+#include "tvtime.h"
 #include "teleinf_analog.inc"
 #include "lab.h"
 #include "vbiextra.h"
@@ -183,6 +184,19 @@ static double processCpuSeconds()
 
 const double kWstRate = 6.9375e6;
 constexpr int kWstLockTimeout = 50;   // frames without a packet before looking for the run-in again
+// Some SAA713x captures start the VBI line slightly late, clipping the first few bits of the WST clock run-in
+// (packet start at negative sample offset while framing code 0x27 and all 42 bytes are intact). Prepending a
+// neutral left pad keeps all locked offsets >= 0 for wstFind, runInCandidates, MLSE, and GPU decoding.
+constexpr int kWstPad = 48;
+
+inline void padWst(const float* src, int n, float* dst)
+{
+    double s = 0;
+    for (int i = 0; i < n; i++) s += src[i];
+    const float m = n > 0 ? (float)(s / n) : 0.0f;
+    std::fill_n(dst, kWstPad, m);
+    std::copy_n(src, n, dst + kWstPad);
+}
 
 struct Rate { const char* kind; double hz; };
 const Rate kRates[] = {
@@ -338,7 +352,7 @@ bool hasWst625Packets(VbiFile& file, const std::atomic<bool>* cancel)
     const double fs = g.lineSamples * g.lineRate;
     const int64_t count = std::min<int64_t>(80, g.frames);
     std::vector<uint8_t> frame;
-    std::vector<float> line(n);
+    std::vector<float> line(n), linePad(n + kWstPad);
     std::vector<std::vector<std::array<uint8_t, 42>>> seen(g.linesPerFrame);
     for (int64_t i = 0; i < count; i++) {
         if (cancel && *cancel) return false;
@@ -346,10 +360,11 @@ bool hasWst625Packets(VbiFile& file, const std::atomic<bool>* cancel)
         for (int l = 0; l < g.linesPerFrame; l++) {
             const uint8_t* p = frame.data() + (size_t)l * g.lineBytes;
             std::copy_n(p, n, line.begin());
+            padWst(line.data(), n, linePad.data());
             double bt = 0;
             std::array<uint8_t, 42> packet;
-            double sc = wstFind(line.data(), n, fs, bt, true);
-            if (sc < 0.3 || !wstRead(line.data(), n, fs, bt, packet.data()) || !usable(packet.data()))
+            double sc = wstFind(linePad.data(), n + kWstPad, fs, bt, true);
+            if (sc < 0.3 || !wstRead(linePad.data(), n + kWstPad, fs, bt, packet.data()) || !usable(packet.data()))
                 continue;
             bool textOk = parityBad(packet.data()) <= 6;
             bool dataOk = sc >= 0.45 && isWstDataPacket(packet.data(), !seen[l].empty());
@@ -393,7 +408,7 @@ void LiveDecoder::tplGather(int index, const uint8_t* p)
         slot = (size_t)((tplRng_ >> 33) % tplSeen_);
         if (slot >= have) return;
     } else tplBuf_.resize((have + 1) * 2048);
-    toBt(p, g_.fmt, g_.validSamples, g_.lineSamples * g_.lineRate, tplSrc_, tplBuf_.data() + slot * 2048);
+    toBt(p, g_.fmt, g_.validSamples, g_.lineSamples * g_.lineRate, tplSrc_ - kWstPad, tplBuf_.data() + slot * 2048);
 }
 
 // the sample as a recording of 2 lines a frame, trained as the recording's decoder trains (train_templates); the
@@ -551,7 +566,10 @@ void LiveDecoder::stopWorker(bool drain)
         if (!drain) queue_.clear();
     }
     qcv_.notify_all();
-    if (worker_.joinable()) worker_.join();
+    if (worker_.joinable()) {
+        worker_.join();
+        d8_.snapshot(path_join(filesDir(),"tv_d8_live"));
+    }
     quit_ = false;
 }
 
@@ -568,7 +586,7 @@ void LiveDecoder::push(const uint8_t* frame, int bytes)
                 {
                     std::unique_lock<std::mutex> q(qmu_);
                     qcv_.wait(q, [this] { return quit_ || !queue_.empty(); });
-                    if (quit_) return;
+                    if (quit_ && queue_.empty()) return;
                     f = std::move(queue_.front());
                     queue_.pop_front();
                 }
@@ -604,6 +622,7 @@ void LiveDecoder::reset(const VbiGeometry& g)
     onyxReading_ = false;
     tpl_.reset(); tplNow_.reset(); tplBuf_.clear(); tplSeen_ = 0; tplLine_.clear(); tplSrc_ = -1; tplAt_ = 0; tplGot_ = -1; tplTries_ = 0;
     g_ = g;
+    if (!recOn_) recPath_.clear();
     baseFirstLine_ = g.firstLine;
     frames_ = 0; packets_ = bad_ = 0;
     acc_.assign(g.linesPerFrame, {});
@@ -648,6 +667,8 @@ void LiveDecoder::reset(const VbiGeometry& g)
     euro_ = EuroDataCollector(); euroSeen_ = 0; euroAt_ = -1000000; euroFinds_.clear();
     ts_ = TsCollector(); tsSeen_ = 0; tsAt_ = -1000000; tsProgs_.clear();
     its_ = ItsIdl(); itvSeen_ = 0; itvAt_ = -1000000; itvFinds_.clear();
+    d8_.reset();
+    clockSeq_.clear(); clockLabel_.clear(); clockFinds_.clear(); clockFrame_ = -1;
     tviLive_.clear();
     tviGrid_.clear(); tviGridWords_.clear();
     tvi3Slicers_.clear(); tvi3Live_ = TviStream(); tvi3Lines_.clear();
@@ -672,6 +693,58 @@ void LiveDecoder::reset(const VbiGeometry& g)
 void LiveDecoder::feed(const uint8_t* frame)
 {
     feedAt(frame, frames_);
+}
+
+// The periodic service probe sees only short slices. Read these channels
+// from every captured frame and keep the source order across both fields.
+void LiveDecoder::feedRtr(const uint8_t* frame, int64_t sourceFrame, const VbiGeometry& geo)
+{
+    if (!TviD8::supported(g_)) return;
+    if (sourceFrame != clockFrame_ + 1) { clockSeq_.clear(); clockLabel_.clear(); }
+    clockFrame_ = sourceFrame;
+    for (int l = 0; l < std::min(g_.linesPerFrame,64); ++l) {
+        auto force = (LineForce)lineForce_[l].load();
+        bool automatic = force == LineForce::Auto && !manual_;
+        if (lineMode_[l] != kLiveLineAuto || (!automatic && force != LineForce::TviT1 && force != LineForce::TviT2)) {
+            clockSeq_.erase(l); clockLabel_.erase(l);
+            continue;
+        }
+        const uint8_t* p = frame + size_t(l)*g_.lineBytes;
+        d8_.feed(p,l,tvLineOf(geo,l),sourceFrame,automatic || force == LineForce::TviT1, automatic || force == LineForce::TviT2);
+        if (!automatic) continue;
+        // Cheap gate on the burst. Once locked, retain gaps as symbols so
+        // they cannot silently shorten a second.
+        if (!clockSeq_.count(l) && (p[32] > 100 || *std::max_element(p+80,p+430) < 170)) continue;
+        char c = tvTimeSymbol(p,g_);
+        if (c == '-' && !clockSeq_.count(l)) continue;
+        auto& seq = clockSeq_[l];
+        seq += c;
+        if (seq.size() > 250) seq.erase(0,1);
+        if (seq.size() >= 25 && seq.find_first_not_of('-',seq.size()-25) == std::string::npos) {
+            clockSeq_.erase(l); clockLabel_.erase(l);
+            continue;
+        }
+        if (seq.size() < 75) continue;
+        if (seq[seq.size()-25] != 'A') {
+            if (seq.find('A',seq.size()-50) == std::string::npos) clockLabel_.erase(l);
+            continue;
+        }
+        TvTimeCode tc;
+        if (!tvTimeSequence(geo,l,seq,tc) || tc.seconds.back().frame+25 != (int64_t)seq.size()) {
+            clockLabel_.erase(l);
+            continue;
+        }
+        const auto& t = tc.seconds.back();
+        auto value = fmt("%02d:%02d:%02d",t.h,t.m,t.s);
+        clockLabel_[l] = "Time code " + value;
+        Find& x = clockFinds_[l];
+        x.kind = Find::Text; x.type = "time code"; x.service = "time code line";
+        x.where = fmt("TV line %d",tvLineOf(geo,l));
+        x.name = "time on the air: " + value;
+        x.status = fmt("%zu seconds with good parity (last %zu frames)",tc.seconds.size(),seq.size());
+        x.text = tc.report;
+        x.note = fmt("Last decoded mark at source frame %lld. Frame numbers in report are relative to this window.",(long long)sourceFrame-24);
+    }
 }
 
 void LiveDecoder::feedAt(const uint8_t* frame, int64_t sourceFrame)
@@ -876,14 +949,20 @@ void LiveDecoder::feedAt(const uint8_t* frame, int64_t sourceFrame)
             a.misses = 0;
         }
     }
+    VbiGeometry rtrGeo = g_;
     // a card left free running (no vertical lock) rolls its window through the frame: whenever the field sync
     // is in the window, the frame itself says which TV lines the window holds
     {
         const int half = L / 2, off2 = g_.pal ? 313 : 263, tot = g_.pal ? 625 : 525;
         int first = 0;
-        if (int t0 = fieldSyncFirst(frame, half, g_.lineBytes, g_.validSamples, g_.fmt, g_.pal))
+        if (int t0 = fieldSyncFirst(frame, half, g_.lineBytes, g_.validSamples, g_.fmt, g_.pal)) {
             first = t0 > tot - 30 ? t0 - tot : t0 > off2 ? t0 - off2 : t0;
-        else if (int t1 = fieldSyncFirst(frame + (size_t)half * g_.lineBytes, half, g_.lineBytes, g_.validSamples, g_.fmt, g_.pal))
+            // The card can start at line 625 (relative line zero), or deliver field two first.
+            if (!g_.tvFirst[0] && TviD8::supported(g_)) {
+                rtrGeo.tvFirst[0] = t0;
+                rtrGeo.tvFirst[1] = fieldSyncFirst(frame + size_t(half)*g_.lineBytes,half,g_.lineBytes,g_.validSamples,g_.fmt,true);
+            }
+        } else if (int t1 = fieldSyncFirst(frame + (size_t)half * g_.lineBytes, half, g_.lineBytes, g_.validSamples, g_.fmt, g_.pal))
             first = t1 - off2;
         // the same numbering in 3 frames in a row: a tape dropout or a head switch can look like the field sync once
         // (capture_2026-10-23_233506: the whole recording numbered from line 622)
@@ -917,6 +996,14 @@ void LiveDecoder::feedAt(const uint8_t* frame, int64_t sourceFrame)
     if (frames_ % 250 == 0 && !hlBusy_) hlStart();
     rate_.push_back({frames_, packets_});
     if (rate_.size() > 50) rate_.erase(rate_.begin());
+    rtrGeo.firstLine = g_.firstLine;
+    feedRtr(frame,sourceFrame,rtrGeo);
+    auto rtr = d8_.labels(sourceFrame);
+    for (auto& kv : clockLabel_) {
+        auto& seq = clockSeq_[kv.first];
+        double good = 1. - std::count(seq.end()-25,seq.end(),'-')/25.;
+        rtr[kv.first] = {kv.second, (int)std::count(seq.begin(),seq.end(),'A'), good};
+    }
     lineStats_.resize(L);
     for (int l = 0; l < L; l++) {
         LiveLineStat& st = lineStats_[l];
@@ -925,6 +1012,16 @@ void LiveDecoder::feedAt(const uint8_t* frame, int64_t sourceFrame)
         st.lineNo = g_.firstLine + l % half + (st.field == 2 ? (g_.pal ? 313 : 263) : 0);
         if (st.lineNo <= 0) st.lineNo += g_.pal ? 625 : 525;   // the window starts before line 1 (field sync seen)
         st.kind = acc_[l].kind; st.level = acc_[l].level; st.good = acc_[l].good; st.packets = acc_[l].packets; st.mlse = acc_[l].mlsePackets;
+        st.probe.clear();
+        auto label = rtr.find(l);
+        st.rtr = label != rtr.end() && lineMode_[l] == kLiveLineAuto;
+        if (st.rtr) {
+            st.kind = st.probe = label->second.name;
+            st.packets = label->second.packets;
+            st.good = label->second.good;
+            st.lineNo = tvLineOf(rtrGeo,l);
+            st.field = st.lineNo > 313 ? 2 : 1;
+        }
         st.mode = lineMode_[l];
         st.force = lineForce_[l];
         st.vitc = l < 64 && vitcAt_[l] > 0 && frames_ - vitcAt_[l] < 25 ? vitcText_[l] : std::string();
@@ -1035,7 +1132,7 @@ void LiveDecoder::bentLearn()
     std::vector<int> rows;
     std::vector<double> starts;
     for (size_t l = 0; l < acc_.size(); l++)
-        if (acc_[l].off >= 0 && l < bentLine_.size() && bentLine_[l] >= 0.05) { rows.push_back((int)l); starts.push_back(acc_[l].off); }
+        if (acc_[l].off >= 0 && l < bentLine_.size() && bentLine_[l] >= 0.05) { rows.push_back((int)l); starts.push_back(acc_[l].off - kWstPad); }
     if (rows.empty()) return;
     NlFrames fr;
     for (auto& f : bentFrames_) fr.push_back(f.second);
@@ -1229,6 +1326,10 @@ LiveDecoder::LineOut LiveDecoder::line(int index, const uint8_t* p)
         }
     } else if (g_.pal && mx - mn > 20 && a.kind != "CC 608" && !noTT && !takeGpu()) {
         double spb = fs / kWstRate;
+        const int nPad = n + kWstPad;
+        std::vector<float> yPad(nPad), rawPad(nPad);
+        padWst(y.data(), n, yPad.data());
+        padWst(raw.data(), n, rawPad.data());
         bool got = false;
         double bt = 0;
         // the templates trained on this capture (tplStart), as the recording's decoder reads: the packet found in
@@ -1245,7 +1346,7 @@ LiveDecoder::LineOut LiveDecoder::line(int index, const uint8_t* p)
             if (tplState == 2 || !T || index >= (int)T->src0.size() || T->src0[index] < 0) return;
             if (tplState == 0) {
                 uint8_t d[2048];
-                toBt(p, g_.fmt, n, fs, T->src0[index], d);
+                toBt(p, g_.fmt, n, fs, T->src0[index] - kWstPad, d);
                 yt = legacy::tpl::norm(d, 2048);
                 r = T->dec.decode_fast(yt, T->lo, T->hi);
                 tplState = 1;
@@ -1274,12 +1375,12 @@ LiveDecoder::LineOut LiveDecoder::line(int index, const uint8_t* p)
             }
         };
         // broadcast quality: run-in by correlation, sliced at its phase
-        double findSc = a.off < 0 ? wstFind(y.data(), n, fs, bt) : 1.0;
+        double findSc = a.off < 0 ? wstFind(yPad.data(), nPad, fs, bt) : 1.0;
         if (a.off >= 0) bt = a.off + spb / 2;
         if (a.off >= 0 || findSc > 0.3) {
             double rawBt = -1;
             for (double d : {0.0, -1.0, 1.0, -2.0, 2.0}) {
-                if (wstRead(y.data(), n, fs, bt + d, pk) && usable(pk)) {
+                if (wstRead(yPad.data(), nPad, fs, bt + d, pk) && usable(pk)) {
                     if (parityBad(pk) <= 2) { got = true; bt += d; break; }
                     if (!res.raw && (a.off >= 0 || findSc > 0.45) && isWstDataPacket(pk, a.off >= 0 || off_ >= 0)) {
                         std::copy(pk, pk + 42, res.rpk);
@@ -1318,7 +1419,7 @@ LiveDecoder::LineOut LiveDecoder::line(int index, const uint8_t* p)
             const double tapeWin = 8 * spb;   // the narrow MLSE may hold a place a bit or two off on a worn tape
             auto tape = [&] {
                 if (!a.tape) a.tape = std::make_shared<LiveMlse>(spb, true);
-                auto r = a.tape->dec.decode(raw.data(), n, std::max(0.0, known - tapeWin), known + tapeWin, 0.5);
+                auto r = a.tape->dec.decode(rawPad.data(), nPad, std::max(0.0, known - tapeWin), known + tapeWin, 0.5);
                 if (r.data.size() != 42 || !r.good || !usable(r.data.data())) return;
                 // an 8-bit data row (its text was not re-decided): for the .raw.t42 and the files, not a text packet
                 if (ham::dec[r.data[0]] >= 0 && ham::dec[r.data[1]] >= 0 && parityBad(r.data.data()) > 12) {
@@ -1336,10 +1437,10 @@ LiveDecoder::LineOut LiveDecoder::line(int index, const uint8_t* p)
             bool cleanText = false;
             if (known >= 0) starts.push_back(known);
             if (search)
-                for (double c : runInCandidates(y.data(), n, spb))
+                for (double c : runInCandidates(yPad.data(), nPad, spb))
                     if (known < 0 || std::fabs(c - known) > 3) starts.push_back(c);
             for (double o : got ? std::vector<double>{} : starts) {
-                auto r = a.mlse->dec.decode(raw.data(), n, std::max(0.0, o - 4), o + 4, 0.5);
+                auto r = a.mlse->dec.decode(rawPad.data(), nPad, std::max(0.0, o - 4), o + 4, 0.5);
                 if (r.data.size() == 42 && !usable(r.data.data()) && a.off >= 0) mendHeaderAddress(r.data.data());
                 // clean text under a broken address: the tape decoder decides the address below
                 if (r.data.size() == 42 && !usable(r.data.data()) && a.off >= 0 && parityBad(r.data.data()) <= 2) cleanText = true;
@@ -1375,7 +1476,7 @@ LiveDecoder::LineOut LiveDecoder::line(int index, const uint8_t* p)
                 // once a second the tape decoder reads the line too: where the two often disagree on the address
                 // (and the page number of a header) the narrow one is reading it wrong - the tape one takes over
                 if (!a.tape) a.tape = std::make_shared<LiveMlse>(spb, true);
-                auto r = a.tape->dec.decode(raw.data(), n, std::max(0.0, known - tapeWin), known + tapeWin, 0.5);
+                auto r = a.tape->dec.decode(rawPad.data(), nPad, std::max(0.0, known - tapeWin), known + tapeWin, 0.5);
                 if (r.data.size() == 42 && r.good) {
                     bool hdr = ham::dec[pk[0]] >= 0 && ham::dec[pk[1]] >= 0 && (ham::dec[pk[0]] >> 3 | ham::dec[pk[1]] << 1) == 0;
                     bool differ = r.data[0] != pk[0] || r.data[1] != pk[1] || (hdr && (r.data[2] != pk[2] || r.data[3] != pk[3]));
@@ -1393,7 +1494,7 @@ LiveDecoder::LineOut LiveDecoder::line(int index, const uint8_t* p)
         else if (!res.raw && (a.off >= 0 || off_ >= 0)) {
             double o = a.off >= 0 ? a.off : off_;
             for (double d : {0.0, -1.0, 1.0}) {
-                if (!wstRead(y.data(), n, fs, o + spb / 2 + d, res.rpk)) continue;
+                if (!wstRead(yPad.data(), nPad, fs, o + spb / 2 + d, res.rpk)) continue;
                 if (ham::dec[res.rpk[0]] >= 0 && ham::dec[res.rpk[1]] >= 0) { res.raw = true; break; }
             }
         }
@@ -2139,8 +2240,8 @@ void LiveDecoder::gpuStart()
     // reading and searching until there is teletext (the user: "it still decodes on the processor")
     if (!gp_ && prior.empty() && !gpuGenericTried_) {
         gpuGenericTried_ = true;
-        LiveMlse::generic(spb, g_.validSamples, false, prior, n);
-        if (!prior.empty()) LiveMlse::generic(spb, g_.validSamples, true, tapePrior, tapeN);
+        LiveMlse::generic(spb, g_.validSamples + kWstPad, false, prior, n);
+        if (!prior.empty()) LiveMlse::generic(spb, g_.validSamples + kWstPad, true, tapePrior, tapeN);
     }
     if (!gp_ && !prior.empty()) {
         try {
@@ -2178,8 +2279,9 @@ void LiveDecoder::gpuStart()
                 double off = acc_[l].off >= 0 ? acc_[l].off : off_;
                 if (off < 0 || it->size() < (size_t)(l + 1) * g_.lineBytes) continue;
                 const uint8_t* s = it->data() + (size_t)l * g_.lineBytes;
-                std::vector<float> y((size_t)ns);
-                for (int i = 0; i < ns; i++) { size_t q = (size_t)i * bps; y[i] = bps == 2 ? (float)(s[q] | (s[q + 1] << 8)) / 256.0f : (float)s[q]; }
+                std::vector<float> raw((size_t)ns), y((size_t)(ns + kWstPad));
+                for (int i = 0; i < ns; i++) { size_t q = (size_t)i * bps; raw[i] = bps == 2 ? (float)(s[q] | (s[q + 1] << 8)) / 256.0f : (float)s[q]; }
+                padWst(raw.data(), ns, y.data());
                 lines.push_back({std::move(y), off});
             }
     }
@@ -2187,11 +2289,12 @@ void LiveDecoder::gpuStart()
     gpuLearnAt_ = frames_;
     auto job = std::make_shared<GpuLearn>();
     gpuLearn_ = job;
-    std::thread([job, lines = std::move(lines), spb, ns] {
+    const int nPad = ns + kWstPad;
+    std::thread([job, lines = std::move(lines), spb, nPad] {
         lowPriority(true);
         LiveMlse m(spb), t(spb, true);
-        for (auto& x : lines) m.dec.decode(x.first.data(), ns, std::max(0.0, x.second - 4), x.second + 4, 0.5);
-        for (auto& x : lines) t.dec.decode(x.first.data(), ns, std::max(0.0, x.second - 8 * spb), x.second + 8 * spb, 0.5);
+        for (auto& x : lines) m.dec.decode(x.first.data(), nPad, std::max(0.0, x.second - 4), x.second + 4, 0.5);
+        for (auto& x : lines) t.dec.decode(x.first.data(), nPad, std::max(0.0, x.second - 8 * spb), x.second + 8 * spb, 0.5);
         std::lock_guard<std::mutex> lk(job->m);
         job->prior = m.dec.prior; job->n = m.dec.n;
         job->tapePrior = t.dec.prior; job->tapeN = t.dec.n;
@@ -2219,16 +2322,21 @@ void LiveDecoder::gpuFrame(const uint8_t* frame)
     const double spb = (g_.lineSamples * g_.lineRate) / kWstRate;
     std::vector<float> buf;
     // one call of a model for these lines, the window lo..hi (samples where the packet may start)
+    const int nPad = n + kWstPad;
     auto run = [&](legacy::MlseBatch& bd, const std::vector<int>& idx, double lo, double hi, std::vector<legacy::MlseResult>& res) {
-        buf.resize(idx.size() * (size_t)n);
+        buf.resize(idx.size() * (size_t)nPad);
         std::vector<const float*> rows(idx.size());
         for (size_t k = 0; k < idx.size(); k++) {
             const uint8_t* s = frame + (size_t)idx[k] * g_.lineBytes;
-            float* y = &buf[k * (size_t)n];
+            float* y = &buf[k * (size_t)nPad];
+            double sum = 0;
             for (int i = 0; i < n; i++) {
                 size_t q = (size_t)i * bps;
-                y[i] = bps == 2 ? (float)(s[q] | (s[q + 1] << 8)) / 256.0f : (float)s[q];
+                float v = bps == 2 ? (float)(s[q] | (s[q + 1] << 8)) / 256.0f : (float)s[q];
+                y[kWstPad + i] = v;
+                sum += v;
             }
+            std::fill_n(y, kWstPad, n > 0 ? (float)(sum / n) : 0.0f);
             rows[k] = y;
         }
         try {
@@ -2236,7 +2344,7 @@ void LiveDecoder::gpuFrame(const uint8_t* frame)
             auto t0 = std::chrono::steady_clock::now();
             auto cpu = processCpuSeconds;
             const double c0 = timing ? cpu() : 0;
-            res = bd.decode(rows, n, std::max(0.0, lo), std::max(lo, hi), nullptr, 0.5);
+            res = bd.decode(rows, nPad, std::max(0.0, lo), std::max(lo, hi), nullptr, 0.5);
             if (timing) {
                 const int tape = &bd == gp_->bdTape.get();
                 static double sum[2] = {0, 0}, cs[2] = {0, 0}; static int calls[2] = {0, 0};
@@ -2352,7 +2460,7 @@ void LiveDecoder::gpuFrame(const uint8_t* frame)
     if (!search.empty()) {
         // the packet fills the line: it starts in its first quarter (~115 samples of 1440 at 27 MHz)
         std::vector<legacy::MlseResult> res;
-        if (!run(*gp_->bd, search, 0, n * 0.25, res)) return;
+        if (!run(*gp_->bd, search, 0, n * 0.25 + kWstPad, res)) return;
         for (size_t k = 0; k < search.size() && k < res.size(); k++) {
             const int l = search[k];
             auto& d = res[k].data;
@@ -2694,7 +2802,7 @@ void LiveDecoder::snapshot(LiveSnapshot& s, int page, bool listAllPages)
     for (int k = 2; k < 8 && k < picRowsGot_; k++) s.picRow[k] = picRow_[k];
     s.picRows = picRowsGot_;
     s.lines = lineStats_;
-    for (auto& st : s.lines) { auto it = probeKind_.find(st.lineNo); if (it != probeKind_.end()) st.probe = it->second; }
+    for (auto& st : s.lines) { if (!st.probe.empty()) continue; auto it = probeKind_.find(st.lineNo); if (it != probeKind_.end()) st.probe = it->second; }
     // another channel than the one on the air: its store is put in place for the copy and back after it
     Store* other = nullptr;
     if (!viewKey_.empty() && viewKey_ != chanKey_) {
@@ -2819,6 +2927,8 @@ bool LiveDecoder::record(const std::string& path, std::string& err, bool writeVb
     if (rec_) { fclose(rec_); rec_ = nullptr; }
     if (t42_) { fclose(t42_); t42_ = nullptr; }
     if (raw_) { fclose(raw_); raw_ = nullptr; }
+    if (recOn_ && !recPath_.empty())
+        d8_.snapshot(path_join(recPath_.substr(0,recPath_.find_last_of('.')) + "_vbi","tv_d8_live"));
     if (path.empty()) its_.finish();
     recOn_ = false;
     if (path.empty()) return true;
@@ -2842,6 +2952,8 @@ bool LiveDecoder::record(const std::string& path, std::string& err, bool writeVb
         err = "cannot create " + path;
         return false;
     }
+    d8_.reset();
+    clockSeq_.clear(); clockLabel_.clear(); clockFinds_.clear(); clockFrame_ = -1;
     recFrames_ = 0; recPath_ = path; recOn_ = true; t42Packets_ = 0;
     bentT42_ = 0;
     // the first VBI line of the recording when it is not the layout's own (a window moved or widened)
@@ -2885,6 +2997,7 @@ std::vector<Find> LiveDecoder::finds()
     {
         std::lock_guard<std::mutex> lk(mu_);
         out = tviFinds_;
+        for (auto& x : clockFinds_) out.push_back(x.second);
         bt = bt_;
         now = frames_;
         td = td_;
@@ -2898,6 +3011,8 @@ std::vector<Find> LiveDecoder::finds()
             btRows_ = rows;
         }
     }
+    auto d = d8_.snapshot(path_join(filesDir(),"tv_d8_live"));
+    if (!d.d8Lines.empty()) addTviFinds(out,d,d.d8Lines);
     if (write) {
         if (btThread_.joinable()) btThread_.join();
         btBusy_ = true;

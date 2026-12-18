@@ -32,9 +32,26 @@ bool Project::open(const std::string &path) {
             extras["_meta"]["service"] = service_info(read_t42(stream));
             save_json(extras_path, extras, 1);
         } catch (...) {}
-    if (!meta.get_bool("charset_override") && (charset == "latin" || charset == "latin_e")) {
-        const std::string hint = wst_service_charset(service_line());
-        if (!hint.empty()) charset = hint;
+    if (!meta.get_bool("charset_override") && (charset == "latin" || charset == "latin_e" || charset == "cyr2")) {
+        std::string label = service_line();
+        if (charset == "cyr2") {
+            // Decode raw status/header bytes as Latin too so a misguessed Cyrillic charset doesn't hide "Telegazeta"/"TVP"
+            if (const Json *sv = extras["_meta"].find("service"); sv && sv->is_obj()) {
+                const Charset &lt = charset_table("latin", 0);
+                for (const char *k : {"status", "header"}) {
+                    if (!sv->has(k)) continue;
+                    std::string hex = (*sv)[k].str();
+                    Row b; b.fill(0x20);
+                    for (size_t i = 0; i + 1 < hex.size() && i / 2 < 40; i += 2) b[i / 2] = (u8)std::stoi(hex.substr(i, 2), nullptr, 16);
+                    label += " " + row_text(b, nullptr, 1, lt);
+                }
+            }
+        }
+        const std::string hint = wst_service_charset(label);
+        if (!hint.empty()) {
+            charset = hint;
+            if (!meta.has("charset2")) charset2 = charset.rfind("cyr", 0) == 0 ? "latin" : "";
+        }
     }
     return true;
 }

@@ -14,6 +14,7 @@
 #include "itsidl.h"
 #include "finds.h"
 #include "tvinform.h"
+#include "tvid8.h"
 #include "tviftr3.h"
 #include "fastdata.h"
 #include "vbicodes.h"
@@ -71,7 +72,8 @@ struct LiveLineStat {
     std::string probe;       // what the line probe of the full decoder says (every few seconds)
     double level = 0;        // peak-to-peak of the line, in sample units
     double good = 0;         // share of the last frames with a valid packet / pair
-    int packets = 0;         // teletext packets read on this line, in all
+    int packets = 0;         // packets read on this line
+    bool rtr = false;        // RTR file stream or 25-symbol clock
     int mlse = 0;            // of them read by the MLSE (tape) decoder
     int mode = 0;            // set by hand: 0 automatic, 1 read as teletext, 2 not read
     int force = 0;           // signal set by hand (LineForce of decoder.h), 0 = automatic
@@ -586,6 +588,11 @@ private:
     ItsIdl its_;                           // InterTVNet / ITS X/31, fed by the worker (under mu_)
     int64_t itvSeen_ = 0, itvAt_ = -1000000;
     std::vector<Find> itvFinds_;               // the last InterTVNet list, kept between window refreshes
+    TviD8 d8_;
+    std::map<int, std::string> clockSeq_, clockLabel_;
+    std::map<int, Find> clockFinds_;
+    int64_t clockFrame_ = -1;
+    void feedRtr(const uint8_t* frame, int64_t sourceFrame, const VbiGeometry& geo);
     std::map<int, TviStream> tviLive_;       // line index -> words so far (probe thread only)
     // fТ1 lines read on a fixed bit grid too: a Hamming stream over several lines (tviJoin); probe thread only
     std::map<int, std::unique_ptr<TviGridSlicer>> tviGrid_;

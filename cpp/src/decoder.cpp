@@ -10,6 +10,7 @@
 #include "tvinorpak.h"
 #include "tviftr3.h"
 #include "tvtime.h"
+#include "tvid8.h"
 #include "rescache.h"
 #include "slicer.h"
 #include "live.h"
@@ -398,6 +399,8 @@ static bool runLegacy(DecodeResult& res, const DecodeOptions& opt, const std::st
     for (auto& kv : opt.lineForce)
         if (kv.second != LineForce::Auto)
             force[kv.first] = kv.second == LineForce::Teletext625 ? "WST PAL teletext" : (kv.second == LineForce::Fast || kv.second == LineForce::Norpak) ? "NABTS" : "empty";
+    for (auto& li : res.lines)
+        if (li.kind == "TV-Inform D8" || li.kind.rfind("Time code (",0) == 0) force.emplace(li.index,"empty");
     // weak teletext lines: euronews 1996 lines 8 / 321 mostly blanked (the first 120 samples at the blanking level), a
     // whole packet in 7% of the frames. The old engine finds too little teletext clock there and leaves them, so rows
     // 2, 5, 8 ... of page 100 (sent on line 8 only) were missing, while the live decoder, slicing every line, had 2-5
@@ -1632,6 +1635,9 @@ bool decodeFile(const std::string& path, const DecodeOptions& opt, DecodeResult&
     // a pilot pulse (first bit = 1) + run-in clock recovery. Russian datacast
     // (ORT/Channel 1, SECAM); claimed before the 5.7 Mbit/s pass so these
     // lines are not mistaken for NABTS/WST.
+    TviD8 d8;
+    std::set<int> d8Rows;
+    std::vector<int> rtrRows;
     std::vector<LineInfo> tviLines;
     std::vector<int> tviRates;              // per line: clock index (0 = fТ1, 1 = fТ2)
     std::vector<char> tviPairs;             // per line: sliced at fТ2, every bit doubled = really fТ1
@@ -1661,8 +1667,14 @@ bool decodeFile(const std::string& path, const DecodeOptions& opt, DecodeResult&
         if (used || (fc != LineForce::Auto && fc != LineForce::TviT1 && fc != LineForce::TviT2 && fc != LineForce::TviT3)) continue;
         // a Russian SECAM service: on 525 lines only when set by hand (NHK 2001 line 21 is no ТВ-информ)
         if (!g.pal && fc == LineForce::Auto) continue;
+        // The fT1 and D8 carriers can move to other rows after the probe.
+        // Keep the normal line decoders enabled for rows without a D8 lock.
+        if (TviD8::supported(g) && fc!=LineForce::TviT3) rtrRows.push_back(l);
+        int d8Hits = TviD8::supported(g) && (fc == LineForce::Auto || fc == LineForce::TviT2)
+            ? TviD8::probe(probe.data()+size_t(l)*g.lineBytes, probeN, (int)g.frameBytes()) : 0;
+        if (d8Hits) d8Rows.insert(l);
         // fТ3 (RTR 2001): the header FB AC after the run-in is on every line, idle or not
-        if ((g.pal && fc == LineForce::Auto && !capJob) || fc == LineForce::TviT3) {
+        if (!d8Hits && ((g.pal && fc == LineForce::Auto && !capJob) || fc == LineForce::TviT3)) {
             const int h3 = tvi3TestLine(probe.data(), probeN, (size_t)g.frameBytes(), (size_t)l * g.lineBytes, g.fmt, g.validSamples, fs);
             if (h3 * 10 >= probeN * 3 || (fc == LineForce::TviT3 && h3 > 0)) {
                 LineInfo li;
@@ -1682,7 +1694,7 @@ bool decodeFile(const std::string& path, const DecodeOptions& opt, DecodeResult&
                 continue;
             }
         }
-        const TviLineTest tt = tviTestLine(probe.data(), probeN, (size_t)g.frameBytes(), (size_t)l * g.lineBytes, g.fmt, g.validSamples, fs,
+        const TviLineTest tt = d8Hits ? TviLineTest{1,d8Hits,false} : tviTestLine(probe.data(), probeN, (size_t)g.frameBytes(), (size_t)l * g.lineBytes, g.fmt, g.validSamples, fs,
                                            fc == LineForce::TviT1 ? 0 : fc == LineForce::TviT2 ? 1 : -1, capJob);
         const int rate = tt.rate, hits = tt.hits;
         const bool pairs = tt.pairs;
@@ -1699,7 +1711,7 @@ bool decodeFile(const std::string& path, const DecodeOptions& opt, DecodeResult&
         lineOf(g, l, li.lineNo, li.field);
         li.mode = MODE_TVINFORM;
         li.detectRate = (double)hits / probeN;
-        li.kind = "TV-Inform";
+        li.kind = d8Hits ? "TV-Inform D8" : "TV-Inform";
         li.tviRate = pairs ? 0 : rate;
         tviLines.push_back(li);
         tviRates.push_back(rate);
@@ -1860,9 +1872,49 @@ bool decodeFile(const std::string& path, const DecodeOptions& opt, DecodeResult&
     // fТ1 lines also on a fixed bit grid: a Hamming stream that runs over several lines (tviJoin)
     std::vector<std::unique_ptr<TviGridSlicer>> tviGrid(tviLine.size());
     for (size_t a = 0; a < tviLine.size(); a++)
-        if (tviRates[a] != 2) tviGrid[a] = std::make_unique<TviGridSlicer>(fs / kTviRateHz[0]);   // (fТ2 too: tviJoin keeps fТ1 codewords only)
+        if (tviRates[a] != 2 && !d8Rows.count(res.lines[tviLine[a]].index)) tviGrid[a] = std::make_unique<TviGridSlicer>(fs / kTviRateHz[0]);   // (fТ2 too: tviJoin keeps fТ1 codewords only)
+    auto decodeClock = [&]() {
+        // a ТВ-информ guess that is the time code line (ORT 2001, sample.vbi line 6: sliced at fТ2 it passes)
+        // ... or a line no service took (ORT 07.03.1999, test.vbi line 6: the 5 MHz symbols look like 5 Mbit/s data)
+        if (g.pal)
+            for (int l = 0; l < g.linesPerFrame; l++) {
+                LineInfo* tli = nullptr;
+                bool other = false;
+                for (auto& li : res.lines)
+                    if (li.index == l) {
+                        // On RTR a valid clock can pass the CC rate probe, then
+                        // be provisionally labelled a test signal.
+                        if (li.mode == MODE_TVINFORM ||
+                            (forced(l) == LineForce::Auto && li.kind.rfind("Test signal",0) == 0))
+                            tli = &li;
+                        else other = true;
+                    }
+                if (forced(l) != LineForce::Auto || (other && !tli) || (tli && tli->kind.rfind("TV-Inform fТ1, Hamming", 0) == 0)) continue;
+                if (!tvTimeProbe(vf, l)) continue;
+                TvTimeCode tc;
+                if (!tvTimeDecode(vf, l, opt.maxFrames, tc, opt.cancel)) continue;
+                if (tli) {
+                    int ln = tli->lineNo, fl = tli->field;
+                    res.tvinform.erase(std::remove_if(res.tvinform.begin(), res.tvinform.end(), [&](const TviStream& t) {
+                                           return !t.joined && !t.words.empty() && t.words[0].lineNo == ln && t.words[0].field == fl;
+                                       }), res.tvinform.end());
+                } else {
+                    res.lines.push_back(LineInfo());
+                    tli = &res.lines.back();
+                    tli->index = l;
+                    lineOf(g, l, tli->lineNo, tli->field);
+                    tli->detectRate = 1;
+                }
+                tli->mode = MODE_TEST + 1;
+                tli->kind = "Time code (1 MHz burst + 25 symbols a second)";
+                res.timeCode = tc.report;
+                for (auto& r : tc.report) note(r);
+                break;
+            }
+    };
     if (jobs.empty() && fastJobs.empty() && amolLine.empty() && gemLine.empty() && tviLine.empty() && vitcLine.empty()) {
         if (g.pal) {   // the old engine may still find teletext, VPS, Syster ...
+            decodeClock();
             if (!runLegacy(res, opt, path, note, err)) return false;
             liveTeletext(res, opt, path, note);
             applyVps(res, opt, path, vpsRow, vpsFile, vpsRate, vpsExtra);   // after the teletext: its clock goes in the VPS report
@@ -1955,6 +2007,11 @@ bool decodeFile(const std::string& path, const DecodeOptions& opt, DecodeResult&
         int64_t want = std::min<int64_t>(chunk, frames - f0);
         int got = (int)vf.read(f0, want, buf);
         if (got <= 0) break;
+        if (!rtrRows.empty())
+            for (int f = 0; f < got; ++f)
+                for (int l : rtrRows)
+                    d8.feed(buf.data()+size_t(f)*g.frameBytes()+size_t(l)*g.lineBytes, l, tvLineOf(g,l), f0+f,
+                            forced(l) != LineForce::TviT2, forced(l) != LineForce::TviT1);
         double ts = now();
         if (!jobs.empty() && !slicer->run(buf.data(), got, g, jobs, out, err)) return false;
         if (!fastJobs.empty()) {
@@ -2010,6 +2067,7 @@ bool decodeFile(const std::string& path, const DecodeOptions& opt, DecodeResult&
         }
         for (size_t a = 0; a < tviLine.size(); a++) {
             const LineInfo& li = res.lines[tviLine[a]];
+            if (d8Rows.count(li.index)) continue;
             if (tvi3[a]) {
                 for (int f = 0; f < got; f++)
                     tvi3[a]->add(&buf[(size_t)f * g.frameBytes() + (size_t)li.index * g.lineBytes], g.fmt, g.validSamples, f0 + f, li.lineNo, li.field);
@@ -2433,7 +2491,7 @@ bool decodeFile(const std::string& path, const DecodeOptions& opt, DecodeResult&
         }
     }
     for (size_t a = 0; a < tviLine.size(); a++) {
-        if (tvi3[a]) continue;
+        if (tvi3[a] || d8Rows.count(res.lines[tviLine[a]].index)) continue;
         if (tviJoined.count({res.lines[tviLine[a]].field, res.lines[tviLine[a]].lineNo})) continue;
         TviStream tvi;
         tvi.rate = tviPairs[a] ? 0 : tviRates[a];
@@ -2762,42 +2820,18 @@ bool decodeFile(const std::string& path, const DecodeOptions& opt, DecodeResult&
             }
         }
     }
-    // a ТВ-информ guess that is the time code line (ORT 2001, sample.vbi line 6: sliced at fТ2 it passes)
-    // ... or a line no service took (ORT 07.03.1999, test.vbi line 6: the 5 MHz symbols look like 5 Mbit/s data)
-    if (g.pal)
-        for (int l = 0; l < g.linesPerFrame; l++) {
-            LineInfo* tli = nullptr;
-            bool other = false;
-            for (auto& li : res.lines)
-                if (li.index == l) { if (li.mode == MODE_TVINFORM) tli = &li; else other = true; }
-            if ((other && !tli) || (tli && tli->kind.rfind("TV-Inform fТ1, Hamming", 0) == 0)) continue;
-            if (!tvTimeProbe(vf, l)) continue;
-            TvTimeCode tc;
-            if (!tvTimeDecode(vf, l, opt.maxFrames, tc, opt.cancel)) continue;
-            if (tli) {
-                int ln = tli->lineNo, fl = tli->field;
-                res.tvinform.erase(std::remove_if(res.tvinform.begin(), res.tvinform.end(), [&](const TviStream& t) {
-                                       return !t.joined && !t.words.empty() && t.words[0].lineNo == ln && t.words[0].field == fl;
-                                   }), res.tvinform.end());
-            } else {
-                res.lines.push_back(LineInfo());
-                tli = &res.lines.back();
-                tli->index = l;
-                lineOf(g, l, tli->lineNo, tli->field);
-                tli->detectRate = 1;
-            }
-            tli->mode = MODE_TEST + 1;
-            tli->kind = "Time code (1 MHz burst + 25 symbols a second)";
-            res.timeCode = tc.report;
-            for (auto& r : tc.report) note(r);
-            break;
-        }
+    decodeClock();
     for (auto& a : res.tvinform) {
         if (a.rate != 2) { tviBuild(a); continue; }
         // broadcast order of the fields (a capture may store field 2 first)
         std::stable_sort(a.words.begin(), a.words.end(), [](const TviWord& x, const TviWord& y) { return x.frame != y.frame ? x.frame < y.frame : x.field < y.field; });
         tvi3Build(a, legacyReportDir(opt.sourcePath.empty() ? path : opt.sourcePath), g.pal ? 25.0 : 30000.0 / 1001.0);
         for (auto& l : a.report) note(l);
+    }
+    if (!rtrRows.empty()) {
+        auto d = d8.snapshot(path_join(legacyReportDir(opt.sourcePath.empty() ? path : opt.sourcePath),"tv_d8"));
+        for (auto& l : d.report) note(l);
+        if (!d.d8Lines.empty()) res.tvinform.push_back(std::move(d));
     }
     if (g.pal && !runLegacy(res, opt, path, note, err)) return false;
     if (g.pal) liveTeletext(res, opt, path, note);

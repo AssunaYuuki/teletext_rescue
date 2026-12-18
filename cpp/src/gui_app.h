@@ -47,7 +47,7 @@ void lines_window(HWND owner, const ResultPtr &r);      // raw VBI lines: raster
 // found are written at once, without asking
 void split_window(HWND owner, const std::string &path, VbiFormat force, bool autoWrite);
 // recordings cut into channels, the same channel and date glued, decoded (vbichannels.h); first = "" asks for it
-void channels_window(HWND owner, const std::string &first);
+void channels_window(HWND owner, const std::string &first, bool russianMode = false);
 // decodes a recording with line types set by hand (VBI lines window -> main window)
 std::function<void(const std::string &, VbiFormat, const std::map<int, LineForce> &)> &decode_lines_hook();
 void starsight_window(HWND owner, const ResultPtr &r);

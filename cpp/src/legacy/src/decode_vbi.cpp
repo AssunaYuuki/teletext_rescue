@@ -11,6 +11,18 @@ float line_std(const u8 *y, int n) {
     for (int i = 0; i < n; i++) { s += y[i]; s2 += (double)y[i] * y[i]; }
     double m = s / n; return (float)sqrt(std::max(0.0, s2 / n - m * m));
 }
+// Almost-empty WST rows (e.g. background-only, all spaces 0x20, or a few characters) have mostly 0-bits in the
+// 40-byte payload, so their full-line std can drop below 20 (often 14-19) even on clean captures. The 24-bit
+// clock run-in + framing code (55 55 27) and MRAG still swing 50/50 regardless of payload content.
+static bool has_wst_signal(const u8 *y, int n, double win_lo = -1, double win_hi = -1) {
+    if (line_std(y, n) > 20.0f) return true;
+    if (win_lo >= 0 && win_hi >= win_lo) {
+        int a = std::clamp((int)win_lo, 0, n);
+        int b = std::clamp((int)(win_hi + 40.0 * tpl::SPB), a, n);
+        if (b - a >= 32 && line_std(y + a, b - a) > 8.0f) return true;
+    }
+    return n > 200 && line_std(y + 100, std::min(1800, n - 100)) > 10.0f;
+}
 
 int wst_par_bad(const u8 *p) { int n = 0; for (int k = 2; k < 42; k++) n += !odd_parity(p[k]); return n; }
 // Bytes 2-9 of a page header (number, subcode, flags) are Hamming 8/4, and every codeword is of odd parity: two wrong
@@ -53,7 +65,7 @@ std::vector<std::pair<int, int>> VbiReader::sample(int n_frames, int n_lines, un
     std::shuffle(fs.begin(), fs.end(), rng);
     fs.resize(std::min(N, n_frames)); std::sort(fs.begin(), fs.end());
     std::vector<std::pair<int, int>> cand;
-    for (int f : fs) for (int l = 0; l < lpf; l++) if (use_line(l) && line_std(line(f, l), 2048) > 20) cand.push_back({f, l});
+    for (int f : fs) for (int l = 0; l < lpf; l++) if (use_line(l) && has_wst_signal(line(f, l), 2048)) cand.push_back({f, l});
     std::shuffle(cand.begin(), cand.end(), rng);
     if ((int)cand.size() > n_lines) cand.resize(n_lines);
     return cand;
@@ -279,33 +291,46 @@ static bool fast_read(const u8 *y, int n, double lo, double hi, std::array<u8, 4
     int a = std::max(0, (int)(lo + 16 * spb)), b = std::min(n - 1, (int)(hi + 360 * spb));
     if (b - a < 200) return false;
     double sum = 0, mn = 255, mx = 0;
-    for (int i = a; i < b; i++) { sum += y[i]; mn = std::min(mn, (double)y[i]); mx = std::max(mx, (double)y[i]); }
+    int hist[256] = {0};
+    for (int i = a; i < b; i++) { sum += y[i]; mn = std::min(mn, (double)y[i]); mx = std::max(mx, (double)y[i]); hist[y[i]]++; }
     if (mx - mn < 40) { FR[0]++; return false; }
-    const double th = sum / (b - a);
+    const double th_mean = sum / (b - a);
+    // On almost-empty (all spaces / background-only) or dense-graphics rows, the mean is skewed away from the
+    // 0/1 midpoint; also try the 5th/95th-percentile midpoint when the mean fails.
+    int cnt = b - a, p5 = (int)mn, p95 = (int)mx, acc = 0;
+    for (int v = 0; v < 256; v++) { acc += hist[v]; if (acc * 20 >= cnt) { p5 = v; break; } }
+    acc = 0;
+    for (int v = 255; v >= 0; v--) { acc += hist[v]; if (acc * 20 >= cnt) { p95 = v; break; } }
+    const double th_mid = 0.5 * (p5 + p95);
+    const double ths[2] = {th_mean, th_mid};
+    const int nths = (p95 - p5 >= 35 && fabs(th_mid - th_mean) > 3.0) ? 2 : 1;
     bool framed = false;
-    for (double t = std::max(0.0, lo - 2); t <= hi + 2; t += 0.25) {
-        int fc = 0;
-        for (int k = 0; k < 8; k++) fc |= (at(t + (16 + k + 0.5) * spb) > th) << k;
-        if (fc != 0x27) continue;
-        framed = true;
-        for (int bb = 0; bb < 42; bb++) {
-            int v = 0;
-            for (int k = 0; k < 8; k++) v |= (at(t + (24 + bb * 8 + k + 0.5) * spb) > th) << k;
-            out[bb] = (u8)v;
-            if (bb == 1 && (ham::dec[out[0]] < 0 || ham::dec[out[1]] < 0)) break;
+    for (int ti = 0; ti < nths; ti++) {
+        const double th = ths[ti];
+        for (double t = std::max(0.0, lo - 2); t <= hi + 2; t += 0.25) {
+            int fc = 0;
+            for (int k = 0; k < 8; k++) fc |= (at(t + (16 + k + 0.5) * spb) > th) << k;
+            if (fc != 0x27) continue;
+            framed = true;
+            for (int bb = 0; bb < 42; bb++) {
+                int v = 0;
+                for (int k = 0; k < 8; k++) v |= (at(t + (24 + bb * 8 + k + 0.5) * spb) > th) << k;
+                out[bb] = (u8)v;
+                if (bb == 1 && (ham::dec[out[0]] < 0 || ham::dec[out[1]] < 0)) break;
+            }
+            int ad = ham::dec[out[0]], c = ham::dec[out[1]];
+            if (ad < 0 || c < 0) { FR[3]++; continue; }
+            int row = (ad >> 3) | (c << 1);
+            bool good = true;
+            if (row == 0) {
+                for (int k = 2; k < 10 && good; k++) good = ham::dec[out[k]] >= 0;
+                for (int k = 10; k < 42 && good; k++) good = odd_parity(out[k]);
+            } else if (row <= 25) {
+                for (int k = 2; k < 42 && good; k++) good = odd_parity(out[k]);
+            } else good = false;                             // служебные пакеты 26–31 — тяжёлому декодеру
+            if (good) return true;
+            FR[row == 0 ? 4 : 5]++;
         }
-        int ad = ham::dec[out[0]], c = ham::dec[out[1]];
-        if (ad < 0 || c < 0) { FR[3]++; continue; }
-        int row = (ad >> 3) | (c << 1);
-        bool good = true;
-        if (row == 0) {
-            for (int k = 2; k < 10 && good; k++) good = ham::dec[out[k]] >= 0;
-            for (int k = 10; k < 42 && good; k++) good = odd_parity(out[k]);
-        } else if (row <= 25) {
-            for (int k = 2; k < 42 && good; k++) good = odd_parity(out[k]);
-        } else good = false;                             // служебные пакеты 26–31 — тяжёлому декодеру
-        if (good) return true;
-        FR[row == 0 ? 4 : 5]++;
     }
     if (!framed) FR[2]++;
     return false;
@@ -465,7 +490,7 @@ std::map<std::pair<int, int>, std::array<u8, 42>> VbiReader::decode_all(const st
     {
         std::vector<std::vector<std::pair<int, int>>> per(frames.size());
         parallel_for(frames.size(), [&](size_t i) {
-            for (int l = 0; l < lpf; l++) if (use_line(l) && line_std(line(frames[i], l), 2048) > 20) per[i].push_back({frames[i], l});
+            for (int l = 0; l < lpf; l++) if (use_line(l) && has_wst_signal(line(frames[i], l), 2048, win_lo, win_hi)) per[i].push_back({frames[i], l});
         }, &pr, 64);
         for (auto &v : per) sel.insert(sel.end(), v.begin(), v.end());
     }

@@ -583,10 +583,10 @@ struct CaptureWin : Window {
     }
     void stop()
     {
-        if (dec.recording()) toggle_record();
         cap.stop();
         stop_presenter();
-        dec.stopWorker();
+        dec.stopWorker(true);
+        if (dec.recording()) toggle_record();
         if (b_epg) update_epg_button(dec.pages525().get());
         KillTimer(hwnd, 1);
         KillTimer(hwnd, 2);
@@ -1204,7 +1204,7 @@ struct CaptureWin : Window {
         // its samples, no stretching between lines), levels stretched to the frame's range
         const VbiGeometry &g = snap.geom;
         int L = g.linesPerFrame, nData = 0;
-        for (auto &l : snap.lines) if (l.kind == "WST teletext" || l.kind == "CC 608") nData++;
+        for (auto &l : snap.lines) if (l.rtr || l.kind == "WST teletext" || l.kind == "CC 608") nData++;
         std::string info = L ? cap.vbiInfo() : std::string();
         std::string head = L ? fmt("%d VBI lines", L) + (info.empty() ? std::string() : "  \xC2\xB7  " + info) : "VBI lines";
         if (L) head += nData ? fmt("  \xC2\xB7  data read live on %d of them", nData) : std::string("  \xC2\xB7  no data line read yet");
@@ -1254,13 +1254,14 @@ struct CaptureWin : Window {
                 int y = y0 + l.index * lh;
                 if (y >= ras.top && y + lh <= ras.top + rowsAll * lh) lineHits.push_back({RECT{ras.left, y, rLines.right, y + lh}, l.index});
                 // decoded live (teletext, captions) first, then the full decoder's line map, then the clock rate
-                bool live = l.kind == "WST teletext" || l.kind == "CC 608" || l.kind == "VPS" || l.kind == "WSS" || l.kind == "VITC";
+                bool live = l.rtr || l.kind == "WST teletext" || l.kind == "CC 608" || l.kind == "VPS" || l.kind == "WSS" || l.kind == "VITC";
                 std::string k = live ? l.kind : !l.probe.empty() ? l.probe : l.kind.empty() ? "empty" : l.kind == "signal" ? "picture or unknown signal" : l.kind;
                 RECT sw{ras.right + S(hwnd, 6), y, ras.right + S(hwnd, 12), y + std::max(2, lh - gap)};
                 fill(dc, sw, service_colour(k));
                 if (l.mode == kLiveLineOff) k = "off (click: automatic)";
                 std::string t = fmt("%d", l.lineNo) + "  " + k;
                 if (live) t += fmt("  %d%%", (int)std::lround(l.good * 100));
+                if (l.rtr && l.kind.rfind("TV-Inform",0)==0) t += fmt("  %d packets",l.packets);
                 if (!l.vitc.empty()) t += "  VITC " + l.vitc;
                 if (l.force && l.force != (int)LineForce::None) t += std::string("  [by hand: ") + lineForceKey((LineForce)l.force) + "]";
                 else if (l.mode == kLiveLineTeletext) t += "  [teletext by hand]";

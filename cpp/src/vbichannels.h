@@ -23,6 +23,7 @@ struct ChanOptions {
     bool again = false;        // decode the source recordings again even where results exist
     bool scanOnly = false;     // only tell the parts and the groups (nothing written)
     bool keepVbi = true;       // keep the glued .vbi after decoding (false: only its results folder stays)
+    bool russianMode = false;  // Russian channels: MLSE VHS scan, TELEINF section merging, body-row dates & clock-jump splitting
     double gapSec = 2.0;       // frames of one channel with less than this of nothing between them are one part
     double minUnknown = 20;    // a stretch with no channel this long (s) is a recording of its own (unknown_X)
     std::function<void(const std::string &)> log;

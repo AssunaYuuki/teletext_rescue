@@ -65,6 +65,7 @@ struct TviFile {
 };
 
 struct TviStream {
+    std::string d8Lines;   // combined RTR D8 channel, physical TV lines
     int rate = 1;             // clock index used (0..2)
     int nbits = 180;
     // 1 = an fТ1 Hamming(7,4) stream over several lines (tviJoin): words = the lines read on a fixed bit grid,

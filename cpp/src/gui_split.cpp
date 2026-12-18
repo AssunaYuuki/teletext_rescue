@@ -448,29 +448,32 @@ struct SplitWin : Window {
 
 // every recording cut into channels told by what they send, the parts of one channel and date glued, decoded, the
 // pages written as text (vbichannels.h): <first recording>_channels
-void channels_window(HWND owner, const std::string &first)
+void channels_window(HWND owner, const std::string &first, bool russianMode)
 {
     std::vector<std::string> recs;
-    std::string p = first.empty() ? open_file(owner, "Recording to cut into channels", {{"VBI recording", "*.vbi"}, {"All files", "*.*"}}) : first;
+    std::string p = first.empty() ? open_file(owner, russianMode ? "Russian recording to split by date / clock" : "Recording to cut into channels", {{"VBI recording", "*.vbi"}, {"All files", "*.*"}}) : first;
     if (p.empty()) return;
     recs.push_back(p);
     for (;;) {
         std::string list;
         for (auto &r : recs) list += "  " + r + "\n";
-        if (ask(owner, "Cut into channels",
-                "The recordings are cut into channels by what each channel sends (page headers, 8/30, VPS); the parts of one "
-                "channel with one date are glued from all of them, decoded, and the pages written as text, each in its own "
-                "character set.\n\nRecordings:\n" + list + "\nAdd another recording (another capture of the same tape, another tape)?",
+        if (ask(owner, russianMode ? "Cut Russian channels (by date / clock)" : "Cut into channels",
+                (russianMode
+                    ? "Russian channels mode: reads VHS teletext headers and page dates with MLSE, merges TELEINF section headers, and splits different broadcast days by date and on-air clock jumps.\n\nRecordings:\n"
+                    : "The recordings are cut into channels by what each channel sends (page headers, 8/30, VPS); the parts of one "
+                      "channel with one date are glued from all of them, decoded, and the pages written as text, each in its own "
+                      "character set.\n\nRecordings:\n") + list + "\nAdd another recording (another capture of the same tape, another tape)?",
                 MB_YESNO | MB_ICONQUESTION) != IDYES)
             break;
         std::string q = open_file(owner, "Another recording", {{"VBI recording", "*.vbi"}, {"All files", "*.*"}});
         if (q.empty()) break;
         if (std::find(recs.begin(), recs.end(), q) == recs.end()) recs.push_back(q);
     }
-    std::string out = path_join(dirname(recs[0]), basename(stem_path(recs[0])) + "_channels");
-    run_task(owner, "Cutting into channels", [recs, out](Progress &pr) {
+    std::string out = path_join(dirname(recs[0]), basename(stem_path(recs[0])) + (russianMode ? "_ru_channels" : "_channels"));
+    run_task(owner, russianMode ? "Splitting Russian channels (by date / clock)" : "Cutting into channels", [recs, out, russianMode](Progress &pr) {
         ChanOptions o;
         o.gpu = true;
+        o.russianMode = russianMode;
         o.cancel = &pr.cancel;
         o.log = [&](const std::string &s) {
             if (s.rfind("===", 0) == 0) pr.step(s.substr(4));

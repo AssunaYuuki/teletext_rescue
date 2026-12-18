@@ -129,7 +129,10 @@ std::string wst_service_charset(const std::string &label) {
     const std::string name = lower(label);
     if (name.find("gulfax") != std::string::npos || name.find("escdxoj") != std::string::npos)
         return "latin_ar";
-    if (name.find("txt-tvr") != std::string::npos || name.find("antena 1") != std::string::npos)
+    if (name.find("txt-tvr") != std::string::npos || name.find("antena 1") != std::string::npos ||
+        name.find("telegazeta") != std::string::npos || name.find("tvp1") != std::string::npos ||
+        name.find("tvp2") != std::string::npos || name.find("tvp ") != std::string::npos ||
+        name.find("polsat") != std::string::npos)
         return "latin_e";
     return {};
 }
@@ -198,7 +201,9 @@ static bool word_char(char32_t c) {
 static const char *WORDS_E[] = {
     "nie", "się", "jest", "dla", "oraz", "przez", "lub", "tylko", "też", "już", "może", "będzie", "który", "która", "które",
     "kanał", "serwis", "antenowy", "antenowe", "nadajniki", "godz", "informacje", "pogoda", "telewizji", "strona", "strony",
-    "wiadomości", "jutro", "dziś", "ceny", "polska", "polski", "warszawa", "kraków", "poznań", "łódź", "gdańsk",
+    "wiadomości", "jutro", "dziś", "dzisiaj", "wczoraj", "ceny", "polska", "polski", "polsce", "warszawa", "kraków", "poznań", "łódź", "gdańsk",
+    "telegazeta", "tvp", "poniedziałek", "wtorek", "środa", "czwartek", "piątek", "sobota", "niedziela", "zapraszamy",
+    "wszystkie", "wszystkich", "więcej", "również", "ponadto", "między", "przed", "których", "można", "aktualności", "ogłoszenia", "kultura", "gospodarka", "kraj", "świat",
     "jsou", "není", "také", "který", "která", "které", "nebo", "podle", "bude", "jsme", "zprávy", "počasí", "strana", "dnes", "zítra",
     "és", "nem", "egy", "hogy", "műsor", "időjárás", "oldal", "már", "csak", "budapest",
     "este", "pentru", "care", "sunt", "vremea", "știri", "nije", "ili", "kao", "što", "danas", "vrijeme", "vijesti"};
@@ -252,12 +257,20 @@ std::string guess_charset(const std::vector<const u8 *> &rows, int national) {
     if (getenv("TR_CS_DEBUG"))
         fprintf(stderr, "charset words: western %ld, cyrillic %ld (long %ld), eastern %ld, southern %ld, baltic %ld\n", sc[0], sc[1], longC, sc[2], sc[3], sc[4]);
     if (sc[best] >= 6 && sc[best] > 2 * longC && sc[best] * 2 > sc[0]) return best == 2 ? "latin_e" : best == 3 ? "latin_tr" : "latin_bal";
-    return (sc[1] > 1.5 * sc[0] && sc[1] >= 10) ? "cyr2" : "latin";
+    if (sc[best] >= 3 && longC == 0 && sc[best] * 2 > sc[0]) return best == 2 ? "latin_e" : best == 3 ? "latin_tr" : "latin_bal";
+    // Require 3+ letter Russian words (longC) before choosing Cyrillic: 1-2 letter Polish words
+    // ("w", "i", "na", "do", "po", "za", "o", "z") share exact byte codes with Russian words in WORDS_CYR.
+    return (sc[1] > 1.5 * sc[0] && sc[1] >= 10 && longC >= 3 && longC >= sc[best]) ? "cyr2" : "latin";
 }
 
 double latin_first_vote(const Rows &rows, const Charset &cyr, const Charset &lat, int *nwords, int *sure) {
-    // every word of 3+ letters: how much more it looks Latin than Russian (letter pairs, the dictionaries),
+    // every word of 3+ letters: whether it is known unambiguously in Russian or English/German,
     // counted for a Latin start of the row when it stands before an even number of ESCs, against it after an odd one
+    static const std::set<std::u32string> kEn3 = {
+        U"the", U"and", U"for", U"are", U"has", U"had", U"you", U"all", U"can", U"one", U"our", U"out",
+        U"day", U"get", U"his", U"how", U"its", U"may", U"new", U"old", U"see", U"two", U"way", U"who",
+        U"did", U"any", U"she", U"too", U"use", U"why", U"own", U"end", U"big", U"few", U"off", U"put",
+        U"run", U"say", U"set", U"try", U"yes"};
     double v = 0;
     int n = 0;
     for (auto &kv : rows) {
@@ -266,22 +279,25 @@ double latin_first_vote(const Rows &rows, const Charset &cyr, const Charset &lat
         std::u32string cy, la;
         auto flush = [&] {
             if (cy.size() >= 3) {
-                // only words a dictionary knows vote: letter pairs alone are chance on binary pages (Бизнес-Текст
-                // 1995: random bytes voted their pages over) and on Russian words of few letters
-                // a word is the run of Cyrillic letters: ы ш щ ч э ю ъ read in Latin as & { } ~ | ` ', so a Latin
-                // reading with those inside is no English word - a Russian one (сырое / s&roe; cutting the word
-                // there left "рое" / "roe", which the English dictionary knows)
+                // Only real dictionary words vote: broken mosaic runs (мэээээ / m‖‖‖‖, ыЛЛЛЛ / &LLLL, h||||)
+                // and damaged text + symbols (from↑ / фромЧ) are not in the Russian dictionary and must NOT vote.
+                // Words known in BOTH dictionaries (Sport/Спорт, plan/план, hotel/хотел, State/Стате, press/пресс,
+                // Bob/Боб, firm/фирм) are ambiguous and do not vote either.
                 bool sym = false;
                 for (char32_t x : la) sym |= !((x | 0x20) >= 'a' && (x | 0x20) <= 'z');
-                bool en = false;
-                double s = sym ? -99 : latin_score(cy, la, &en);
-                if (en && la.size() < 4) en = false;   // 3-letter English words are Russian syllables too (топ, фар)
-                if (getenv("TR_SWAP_WORDS")) fprintf(stderr, "  %s / %s: %.2f%s%s\n", from_u32(cy).c_str(), from_u32(la).c_str(), s, en ? " en" : "", odd ? " (after ESC)" : "");
-                if (s <= -50 || en) {
-                    // a word the dictionary knows where a Latin start of the row puts it: English before an even
-                    // number of ESCs, Russian (not only "has ы ш щ") after an odd one - binary pages have none
-                    if (sure && ((en && !odd) || (s <= -50 && !sym && odd))) (*sure)++;
-                    s = s <= -50 ? -3.0 : 2.0;   // a Russian word / an English one
+                const bool ruK = dict_known("cyr2", cy);
+                bool enK = !sym && dict_known("latin", la);
+                if (enK && la.size() < 4) {
+                    std::u32string lo;
+                    for (char32_t x : la) lo += (x >= 'A' && x <= 'Z') ? (x + 32) : x;
+                    enK = kEn3.count(lo) > 0;
+                }
+                if (getenv("TR_SWAP_WORDS") && (ruK || enK))
+                    fprintf(stderr, "  %s / %s: %s%s%s\n", from_u32(cy).c_str(), from_u32(la).c_str(),
+                            ruK ? "ru" : "", enK ? "en" : "", odd ? " (after ESC)" : "");
+                if (ruK != enK) {
+                    if (sure && ((enK && !odd) || (ruK && odd))) (*sure)++;
+                    double s = ruK ? -2.5 : 2.0;   // a Russian word / an English one
                     v += odd ? -s : s;
                     n++;
                 }

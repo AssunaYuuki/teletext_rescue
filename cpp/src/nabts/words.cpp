@@ -87,6 +87,16 @@ struct Tok { int k0, len; };
 
 #include "abc_pairs.inc"
 
+bool dict_known(const std::string &charset, const std::u32string &word)
+{
+    const Dict *d = dict_for(charset);
+    if (!d) return false;
+    std::u32string w;
+    w.reserve(word.size());
+    for (char32_t x : word) w += norm(x);
+    return d->known(w);
+}
+
 double latin_score(const std::u32string &cyr, const std::u32string &lat, bool *enKnown)
 {
     if (enKnown) *enKnown = false;

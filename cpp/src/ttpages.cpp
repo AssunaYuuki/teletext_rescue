@@ -59,6 +59,7 @@ bool ttBuild(const Bytes& stream, bool is525, const std::string& dir0, const std
         pr.on_log = [&](const std::string& m) { if (log) log("teletext: " + m); };
         pr.on_step = [&](const std::string& m) { if (log) log("teletext: " + m); };
         build_project(f, dir, "", 0, "", pr);
+        if (!is525) ttRecheckCharset(dir);
         Project P;
         if (!P.open(dir)) { err = "the teletext project was not written"; return false; }
         // 525-line teletext was North American (English): noisy tape can make the

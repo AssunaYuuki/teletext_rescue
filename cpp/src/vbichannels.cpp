@@ -3,6 +3,7 @@
 #include "decoder.h"
 #include "eurodata.h"
 #include "finds.h"
+#include "live.h"
 #include "rescache.h"
 #include "vbicodes.h"
 #include "vitc.h"
@@ -218,6 +219,42 @@ bool headerDate(const std::string &h, Ymd &out)
         if (okYmd(d)) { out = d; return true; }
     }
     return false;
+}
+
+// HH:MM:SS on-air clock in a teletext header -> seconds since midnight (0..86399), or -1 if none
+int headerClockSec(const std::string &h)
+{
+    for (int i = (int)h.size() - 8; i >= 0; i--) {
+        if (!isdigit((unsigned char)h[i]) || !isdigit((unsigned char)h[i + 1]) ||
+            !isdigit((unsigned char)h[i + 3]) || !isdigit((unsigned char)h[i + 4]) ||
+            !isdigit((unsigned char)h[i + 6]) || !isdigit((unsigned char)h[i + 7])) continue;
+        if (h[i + 2] != ':' && h[i + 2] != '.' && h[i + 2] != '/') continue;
+        if (h[i + 5] != ':' && h[i + 5] != '.' && h[i + 5] != '/') continue;
+        int hh = (h[i] - '0') * 10 + (h[i + 1] - '0');
+        int mm = (h[i + 3] - '0') * 10 + (h[i + 4] - '0');
+        int ss = (h[i + 6] - '0') * 10 + (h[i + 7] - '0');
+        if (hh >= 0 && hh < 24 && mm >= 0 && mm < 60 && ss >= 0 && ss < 60)
+            return hh * 3600 + mm * 60 + ss;
+    }
+    return -1;
+}
+
+// Merge section headers of Russian teletext services (especially TELEINF, whose headers carry section names
+// like NOWOSTI / FINANS / MEDICINA / KALEJDOSKOP / KOMMENTARII / GOROSKOP / MINI-VURNAL) into one channel name.
+std::string normalizeRussianStation(const std::string &st)
+{
+    std::string sq = squeeze(st);
+    if (sq.empty()) return st;
+    if (sq.find("TELEINF") != std::string::npos || sq.find("TJLEINF") != std::string::npos || sq.find("JLMINF") != std::string::npos ||
+        sq.rfind("NOWOS", 0) == 0 || sq.rfind("FINANS", 0) == 0 || sq.rfind("MEDICIN", 0) == 0 || sq.rfind("MEDECIN", 0) == 0 ||
+        sq.rfind("MKDICIN", 0) == 0 || sq.rfind("KALEJD", 0) == 0 || sq.rfind("KOMMEN", 0) == 0 || sq.rfind("GOROSK", 0) == 0 ||
+        sq.rfind("ASTROP", 0) == 0 || sq.rfind("MINIVURN", 0) == 0 || sq.rfind("POZDRAWL", 0) == 0 || sq.rfind("REKLAM", 0) == 0 ||
+        sq.rfind("POGOD", 0) == 0 || sq.rfind("PROGRAM", 0) == 0 || sq.rfind("KULTUR", 0) == 0)
+        return "TELEINF";
+    if (sq.rfind("RTR", 0) == 0 || sq.find("RTEL") != std::string::npos) return "RTR";
+    if (sq.rfind("OSTANK", 0) == 0 || sq == "ORT" || sq.rfind("ORT", 0) == 0) return "ORT";
+    if (sq == "NTV" || sq == "NTW" || sq.rfind("NTV", 0) == 0) return "NTV";
+    return st;
 }
 
 std::string ymdText(const Ymd &a)
@@ -572,6 +609,73 @@ bool featurePass(const std::string &path, VbiFormat format, SplitFeatures &f, st
     return true;
 }
 
+// Fast sampled MLSE pass for VHS / Russian tapes where WstQuick's threshold slicer finds almost no headers:
+// reads short bursts (12 frames every 150 frames = 6 s) with LiveDecoder to recover page headers, 8/30 packets,
+// on-air clocks, and broadcast dates printed on rows 1-4 (e.g. TELEINF "22.09.97   w&pusk 17:00").
+void mlseScanPass(const std::string &path, const SplitFeatures &f, std::vector<Pk> &hdr, std::vector<Pk> &p830,
+                  std::vector<std::pair<int64_t, int>> &bodyDateAt, int64_t &display, const ChanOptions &o)
+{
+    if (!f.geom.pal || f.frames <= 0 || f.frameBytes <= 0) return;
+    FILE *in = _wfopen(widen(path).c_str(), L"rb");
+    if (!in) return;
+    say(o, "  scanning VHS teletext headers & page dates with MLSE...");
+    LiveDecoder dec;
+    dec.reset(f.geom);
+    dec.setGpu(false);
+    const int64_t stride = std::max<int64_t>(25, (int64_t)std::llround(6.0 * f.fps));
+    const int64_t burst = 12;
+    std::vector<uint8_t> frame((size_t)f.frameBytes);
+    size_t prevPk = 0;
+    int lastPct = -1;
+    for (int64_t f0 = 0; f0 < f.frames; f0 += stride) {
+        if (o.cancel && *o.cancel) break;
+        if (_fseeki64(in, f0 * f.frameBytes, SEEK_SET) != 0) break;
+        for (int64_t j = 0; j < burst && f0 + j < f.frames; j++) {
+            if (fread(frame.data(), 1, (size_t)f.frameBytes, in) != (size_t)f.frameBytes) break;
+            dec.feed(frame.data());
+            std::vector<uint8_t> all = dec.sessionPackets();
+            const int64_t fr = f0 + j;
+            for (size_t q = prevPk; q + 42 <= all.size(); q += 42) {
+                const uint8_t *p = &all[q];
+                int a = ham::fix[p[0]], b = ham::fix[p[1]];
+                if (a < 0 || b < 0) continue;
+                int row = (a >> 3) | (b << 1);
+                Pk pk;
+                pk.frame = fr;
+                memcpy(pk.b, p, 42);
+                pk.b[0] = ham::enc[a];
+                pk.b[1] = ham::enc[b];
+                if (row == 0) hdr.push_back(pk);
+                else if (row == 30 && (a & 7) == 0) p830.push_back(pk);
+                else {
+                    display++;
+                    if (row >= 1 && row <= 4) {
+                        int bad = 0;
+                        std::string s(40, ' ');
+                        for (int k = 0; k < 40; k++) {
+                            uint8_t c = p[2 + k];
+                            if (!oddPar(c)) { bad++; s[k] = ' '; continue; }
+                            c &= 0x7F;
+                            s[k] = (c >= 0x20 && c < 0x7F) ? (char)c : ' ';
+                        }
+                        Ymd d;
+                        if (bad <= 3 && headerDate(s, d) && d.y >= 1990 && d.y <= 2030)
+                            bodyDateAt.push_back({fr, packYmd(d)});
+                    }
+                }
+            }
+            prevPk = all.size();
+        }
+        int pc = (int)(100 * f0 / f.frames);
+        if (pc / 20 != lastPct / 20) { lastPct = pc; say(o, fmt("  MLSE scan: %d%% (%zu headers, %zu page dates)", pc, hdr.size(), bodyDateAt.size())); }
+    }
+    fclose(in);
+    dec.joinProbe();
+    dec.waitTemplates();
+    dec.waitBent();
+    say(o, fmt("  MLSE scan done: %zu headers, %zu page dates", hdr.size(), bodyDateAt.size()));
+}
+
 }  // namespace
 
 // ================================================================ one recording
@@ -594,8 +698,11 @@ bool chanScan(const std::string &rec, const ChanOptions &o, std::vector<ChanPart
     std::vector<uint32_t> vitcF;
     std::vector<int> vitcSecF;
     std::vector<Pk> hdrP, p830P, wp3daP;
+    std::vector<std::pair<int64_t, int>> bodyDateAt;
     int64_t display = 0;
     if (!featurePass(rec, format, f, cniF, b4F, vitcF, vitcSecF, hdrP, p830P, wp3daP, display, o, err)) return false;
+    if ((o.russianMode || hdrP.size() < 20) && f.geom.pal && f.frames > 0)
+        mlseScanPass(rec, f, hdrP, p830P, bodyDateAt, display, o);
     const int64_t N = f.frames;
     const double fps = f.fps;
     std::string info = fmt("format %s, %dx%d@%dHz %s\n", formatKey(f.geom.format), f.geom.lineBytes, f.lines, f.geom.pal ? 25 : 30, f.geom.pal ? "PAL/SECAM" : "NTSC");
@@ -605,6 +712,7 @@ bool chanScan(const std::string &rec, const ChanOptions &o, std::vector<ChanPart
     std::vector<std::string> keyName;
     std::vector<std::pair<int64_t, int>> hdrAt;          // frame, header station
     std::vector<std::pair<int64_t, int>> dateAt;         // frame, header date (packed)
+    std::vector<std::pair<int64_t, int>> clockAt;        // frame, on-air clock seconds (0..86399)
     std::vector<std::pair<int64_t, int>> niAt, mjdAt;    // frame, NI / 8/30 date
     std::map<int, std::map<std::string, int>> statusOf;  // NI -> status texts
     const int64_t headers = (int64_t)hdrP.size();
@@ -638,6 +746,7 @@ bool chanScan(const std::string &rec, const ChanOptions &o, std::vector<ChanPart
             // Normalize noisy Turkish TRT Telegun headers ("PELEGN", "TELEG^N" -> "TRT TELEGUN")
             std::string sq = squeeze(st);
             if (sq == "TELEGN" || sq == "PELEGN" || sq == "TELEGUN" || sq == "TRTTELEGUN" || sq == "TRTTELEGN") st = "TRT TELEGUN";
+            if (o.russianMode) st = normalizeRussianStation(st);
             auto it = keyId.find(st);
             int id;
             if (it != keyId.end()) id = it->second;
@@ -646,6 +755,8 @@ bool chanScan(const std::string &rec, const ChanOptions &o, std::vector<ChanPart
         }
         Ymd d;
         if (bad == 0 && headerDate(h, d)) dateAt.push_back({fr, packYmd(d)});
+        int clk = bad <= 2 ? headerClockSec(h) : -1;
+        if (clk >= 0) clockAt.push_back({fr, clk});
     }
     // Extract exact dates from Page 3DA sub=0078 Win32 SYSTEMTIME heartbeats
     for (auto &pk : wp3daP) {
@@ -926,6 +1037,46 @@ bool chanScan(const std::string &rec, const ChanOptions &o, std::vector<ChanPart
         runs.swap(out);
     }
 
+    // ---- Russian channels / clock-jump split: consecutive recordings of the same channel on different days
+    // (e.g. TELEINF where headers have HH:MM:SS clock but no date) show a sharp jump in (clockSec - frame/fps)
+    if (o.russianMode && clockAt.size() >= 10) {
+        std::sort(clockAt.begin(), clockAt.end());
+        auto medOf = [](std::vector<int> v) {
+            std::nth_element(v.begin(), v.begin() + v.size() / 2, v.end());
+            return v[v.size() / 2];
+        };
+        std::vector<Run> out;
+        for (auto &x : runs) {
+            std::vector<std::pair<int64_t, int>> pts;
+            for (auto it = std::lower_bound(clockAt.begin(), clockAt.end(), std::pair<int64_t, int>{x.s, INT32_MIN});
+                 it != clockAt.end() && it->first < x.e; ++it) {
+                pts.push_back({it->first, it->second - (int)std::llround(it->first / fps)});
+            }
+            if (pts.size() < 10) { out.push_back(x); continue; }
+            std::vector<int64_t> cuts;
+            int64_t lastCut = x.s;
+            const int W = 4;
+            for (size_t i = W; i + W < pts.size(); i++) {
+                std::vector<int> a, b;
+                for (int k = 0; k < W; k++) { a.push_back(pts[i - k].second); b.push_back(pts[i + 1 + k].second); }
+                int ma = medOf(a), mb = medOf(b);
+                int diff = std::abs(mb - ma);
+                if (std::abs(diff - 86400) <= 120) continue;   // midnight wrap
+                if (diff > 120 && pts[i + 1].first - lastCut >= (int64_t)(30 * fps) && x.e - pts[i + 1].first >= (int64_t)(30 * fps)) {
+                    int64_t cut = (pts[i].first + pts[i + 1].first) / 2;
+                    cuts.push_back(cut);
+                    lastCut = cut;
+                    i += W;
+                }
+            }
+            if (cuts.empty()) { out.push_back(x); continue; }
+            int64_t from = x.s;
+            for (int64_t cut : cuts) { Run y = x; y.s = from; y.e = cut; out.push_back(y); from = cut; }
+            Run y = x; y.s = from; out.push_back(y);
+        }
+        runs.swap(out);
+    }
+
     // ---- names of the channels
     std::map<int, std::string> nameOf, whyOf, countryOf, keyOf;
     {
@@ -1042,7 +1193,26 @@ bool chanScan(const std::string &rec, const ChanOptions &o, std::vector<ChanPart
             p.why += fmt("; date: page headers, no year (%d)", np) + (nm >= 1 ? ", year 8/30" : v.y ? ", year VITC user bits" : "");
         }
         else { d = vitcDate(x.s, x.e); if (d.m) p.why += "; date: VITC user bits"; }
+        if (!d.m && !bodyDateAt.empty()) {
+            std::map<int, int> bc;
+            for (auto &bd : bodyDateAt)
+                if (bd.first >= x.s && bd.first < x.e && bd.second / 10000 >= 1990) bc[bd.second]++;
+            int bestD = 0, bestN = 0;
+            for (auto &kv : bc) if (kv.second >= 2 && kv.first > bestD) { bestD = kv.first; bestN = kv.second; }
+            if (!bestD) for (auto &kv : bc) if (kv.second > bestN) { bestD = kv.first; bestN = kv.second; }
+            if (bestD) { d = unpackYmd(bestD); p.why += fmt("; date: page rows (%d)", bestN); }
+        }
+        int clkFirst = -1, clkLast = -1;
+        for (auto it = std::lower_bound(clockAt.begin(), clockAt.end(), std::pair<int64_t, int>{x.s, INT32_MIN});
+             it != clockAt.end() && it->first < x.e; ++it) {
+            if (clkFirst < 0) clkFirst = it->second;
+            clkLast = it->second;
+        }
+        if (clkFirst >= 0)
+            p.why += fmt("; clock %02d:%02d-%02d:%02d", clkFirst / 3600, (clkFirst % 3600) / 60, clkLast / 3600, (clkLast % 3600) / 60);
         p.date = d.m && d.y ? ymdText(d) : "";
+        if (o.russianMode && p.date.empty() && clkFirst >= 0)
+            p.date = fmt("part%zu_%02dh%02d", mine.size() + 1, clkFirst / 3600, (clkFirst % 3600) / 60);
         partial.push_back(d);
         mine.push_back(p);
     }
@@ -1063,7 +1233,7 @@ bool chanScan(const std::string &rec, const ChanOptions &o, std::vector<ChanPart
         if (year) mine[i].why += " (year from the neighbouring part)";
     }
     // no date at all: the date of the nearest part of the same channel in this recording
-    for (size_t i = 0; i < mine.size(); i++) {
+    if (!o.russianMode) for (size_t i = 0; i < mine.size(); i++) {
         if (!mine[i].date.empty()) continue;
         int64_t bd = INT64_MAX;
         std::string date;

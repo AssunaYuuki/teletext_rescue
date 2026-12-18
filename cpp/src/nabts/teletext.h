@@ -108,6 +108,7 @@ bool rows_start_latin(const std::vector<const Rows *> &versions, const Charset &
 // of its letter pairs, abc_pairs.inc), -99 when the Russian dictionary knows it or a letter is outside
 // both alphabets; enKnown: the English / German dictionary knows the Latin reading (words.cpp)
 double latin_score(const std::u32string &cyr, const std::u32string &lat, bool *enKnown);
+bool dict_known(const std::string &charset, const std::u32string &word);
 
 // Teletext level detection (ETSI EN 300 706): 10 = Level 1, 15 = Level 1.5, 25 = Level 2.5, 35 = Level 3.5
 int l25_triplet_level(int tr);

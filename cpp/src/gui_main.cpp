@@ -737,7 +737,7 @@ void recording_window(HWND owner, const ResultPtr &r)
 // ================================================================ main window
 namespace {
 enum {
-    M_OPEN_VBI = 1000, M_OPEN_PK = 1010, M_CAPTURE = 1011, M_VIEW_LINES = 1012, M_OPEN_TS = 1013, M_BBC = 1014, M_BBC_OPEN = 1015, M_SPLIT = 1016, M_SPLIT_AUTO = 1017, M_CHANNELS = 1018, M_EXIT = 1001, M_DEVICE, M_UNVERIFIED, M_ABOUT, M_UPDATE, M_RECENT0 = 1100, M_FORMAT0 = 1200,
+    M_OPEN_VBI = 1000, M_OPEN_PK = 1010, M_CAPTURE = 1011, M_VIEW_LINES = 1012, M_OPEN_TS = 1013, M_BBC = 1014, M_BBC_OPEN = 1015, M_SPLIT = 1016, M_SPLIT_AUTO = 1017, M_CHANNELS = 1018, M_CHANNELS_RU = 1019, M_EXIT = 1001, M_DEVICE, M_UNVERIFIED, M_ABOUT, M_UPDATE, M_RECENT0 = 1100, M_FORMAT0 = 1200,
 };
 constexpr UINT kReleaseChecked = WM_APP + 90;
 constexpr UINT_PTR kReleaseStartup = 700;
@@ -802,6 +802,7 @@ struct App : Window {
         AppendMenuW(fm, MF_STRING, M_SPLIT, L"Split a long recording into parts (channels one after another)\x2026");
         AppendMenuW(fm, MF_STRING, M_SPLIT_AUTO, L"Split a long recording into parts automatically\x2026");
         AppendMenuW(fm, MF_STRING, M_CHANNELS, L"Identify and split recordings by channel\x2026");
+        AppendMenuW(fm, MF_STRING, M_CHANNELS_RU, L"Identify and split Russian channels (by date / clock)\x2026");
         AppendMenuW(fm, MF_STRING, M_CAPTURE,L"Capture card (live)\x2026");
         rmenu = CreatePopupMenu();
         AppendMenuW(fm, MF_POPUP, (UINT_PTR)rmenu, L"Recent");
@@ -1053,7 +1054,8 @@ struct App : Window {
                 break;
             }
             case M_VIEW_LINES: view_lines(); break;
-            case M_CHANNELS: channels_window(hwnd, ""); break;
+            case M_CHANNELS: channels_window(hwnd, "", false); break;
+            case M_CHANNELS_RU: channels_window(hwnd, "", true); break;
             case M_SPLIT:
             case M_SPLIT_AUTO: {
                 std::string f = open_file(hwnd, "Recording to split", {{"VBI recording", "*.vbi"}, {"All files", "*.*"}});

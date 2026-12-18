@@ -138,6 +138,15 @@ static std::string utf8Head(const std::string& s, size_t n)
 void addTviFinds(std::vector<Find>& out, const TviStream& t, const std::string& where)
 {
     std::string svc = t.rate < 0 ? std::string(kTvi) + " (Norpak packets, 5.73 Mbit/s)" : std::string(kTvi) + (t.rate == 0 ? " (f\xD0\xA2" "1)" : t.rate == 1 ? " (f\xD0\xA2" "2)" : " (f\xD0\xA2" "3, 6.94 Mbit/s)");
+    if (!t.d8Lines.empty()) {
+        if (t.rate == 1) svc = std::string(kTvi) + " (RTR D8)";
+        Find x;
+        x.kind = Find::Text; x.service = svc; x.where = where;
+        x.name = t.rate == 1 ? "RTR D8 / fT1 transfer" : "fT1 file transfer"; x.type = "packet report";
+        x.text = t.report;
+        x.status = t.fileInfo.empty() && t.rate == 1 ? "Waiting for file data" : fmt("%zu files",t.fileInfo.size());
+        out.push_back(x);
+    }
     for (auto& f : t.fileInfo) {
         Find x;
         x.kind = f.path.empty() && !f.have ? Find::Announced : Find::File;
@@ -147,6 +156,14 @@ void addTviFinds(std::vector<Find>& out, const TviStream& t, const std::string& 
         x.when = f.time.empty() ? "" : "written " + f.time;
         x.size = f.size; x.blocks = f.blocks; x.have = f.have;
         x.status = f.have >= f.blocks ? "complete" : fmt("%d of %d blocks", f.have, f.blocks) + (f.damaged.empty() ? "" : fmt(" + %zu damaged", f.damaged.size()));
+        if (!t.d8Lines.empty()) {
+            bool ft1=f.name.rfind("FT1_",0)==0;
+            x.blockBytes = ft1 ? 29 : 13;
+            if (ft1) x.service=std::string(kTvi)+" (RTR fT1)";
+            x.type = f.name.substr(f.name.find_last_of('.')+1);
+            size_t n = f.size - f.unread.size();
+            x.status = fmt("%zu/%u bytes (%.2f%%), unverified",n,f.size,100.*n/f.size);
+        }
         x.path = f.path;
         x.note = f.note;
         x.text = f.text;
@@ -601,7 +618,8 @@ std::vector<Find> findsCompute(const DecodeResult& r, const FindStatus& status)
     }
     for (auto& t : r.tvinform) {
         std::string w;
-        if (t.rate < 0) {
+        if (!t.d8Lines.empty()) w = t.d8Lines;
+        else if (t.rate < 0) {
             for (auto& li : r.lines)
                 if (li.kind.rfind("TV-Inform packets", 0) == 0) w += (w.empty() ? "lines " : ", ") + fmt("%d", li.lineNo) + (li.field == 2 ? "/f2" : "");
             if (w.empty()) w = "lines 7-9";

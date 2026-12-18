@@ -72,8 +72,6 @@ bool tvTimeProbe(VbiFile& vf, int line, int frames)
 bool tvTimeDecode(VbiFile& vf, int line, int64_t maxFrames, TvTimeCode& out, std::atomic<bool>* cancel)
 {
     const VbiGeometry& g = vf.geom();
-    out = TvTimeCode();
-    out.line = line;
     int64_t total = maxFrames > 0 ? std::min(maxFrames, g.frames) : g.frames;
     std::string seq;
     std::vector<uint8_t> buf;
@@ -87,6 +85,20 @@ bool tvTimeDecode(VbiFile& vf, int line, int64_t maxFrames, TvTimeCode& out, std
         }
         if (n < 500) break;
     }
+    return tvTimeSequence(g, line, seq, out);
+}
+
+char tvTimeSymbol(const uint8_t* p, const VbiGeometry& g)
+{
+    bool head;
+    char c = symbolOf(p, g, head);
+    return head ? c : '-';
+}
+
+bool tvTimeSequence(const VbiGeometry& g, int line, const std::string& seq, TvTimeCode& out)
+{
+    out = TvTimeCode();
+    out.line = line;
     out.frames = (int64_t)seq.size();
     for (char c : seq) out.symbols += c == 'A' || c == 'B' || c == 'C';
     // a second: the mark, the gap, then 23 symbols
