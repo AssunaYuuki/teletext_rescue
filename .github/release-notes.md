@@ -3,13 +3,13 @@
 
 ### What is new in 1.7.9
 
-- **Channel 4 / Broadcast IDENT Support (`identview.cpp`, `printdocs.cpp`, `t42replay.h`)**:
-  - Full **`.t42` live playback** (`T42Replay`) with automatic broadcast-clock slot-rate detection in Live mode (`TeletextRescue`, `TeletextRescueX`, `trcli --replay`) and `trcli --ident <stream.t42> <dir>` CLI export.
-  - **Formatted IDENT view** directly inside both **Live** and the **Teletext** editor window (`IDENT view` toggle, enabled automatically for IDENT projects): clean `DIRECTORY` (`FULL INDEX`, section indexes), programme `LISTINGS`, `ALLOCATION` summaries, `PRINT TEXT` documents, and `DATA` reception maps, with readable titles in the page list.
-  - Automatic `IDENT/` export (decoded `print/*.txt` documents, `101.txt`/`SCHED*.TXT` schedule snapshots, and raw `data/*.bin` + `rows.csv`) during both Live `Save pages` and standard decoding/export.
-- **View VBI Lines — Per-Line Enable / Disable Checkboxes & Strict Filtering**:
-  - Added 1-click `[✓]` / `[ ]` checkboxes next to every VBI line in **View VBI lines**, visual dimming/strikethrough for disabled lines, live enabled-line count on the **Decode** button, and quick menu actions (`Read ONLY this line`, `Disable all lines`, `Enable all lines`).
-  - Fixed `liveTeletext` (`liveReadTeletext`), WSS 525 / CGMS-A, and Extra VBI passes so lines disabled in **View VBI lines** (`LineForce::None`) are strictly skipped by every decoder.
+- **Channel 4 / Broadcast IDENT & `.t42` Live Playback (`identview.cpp`, `printdocs.cpp`, `t42replay.h`)**:
+  - Added native **`.t42` live playback** (`T42Replay`) with automatic broadcast-clock slot-rate detection in Live mode (Windows, Linux, macOS, and `trcli --replay`), plus `trcli --ident <stream.t42> <dir>` for standalone IDENT export.
+  - Added **formatted `IDENT view`** directly inside both **Live** and the **Teletext** window on **Windows (`gui_teletext.cpp`) and Linux/macOS (`xgui/teletext_win.cpp`)**: automatically formats IDENT directories (`FULL INDEX`, section indexes), programme `LISTINGS`, `ALLOCATION` summaries, `PRINT TEXT` documents, and `DATA` reception maps, with readable titles in the page list and a one-click `IDENT view` toggle back to raw teletext rows.
+  - Added automatic `IDENT/` export (`print/*.txt` documents, `101.txt`/`SCHED*.TXT` schedule snapshots, and raw `data/*.bin` + `rows.csv`) during both Live `Save pages` and standard decoding/export.
+- **View VBI Lines — Per-Line Enable / Disable Checkboxes & Strict Filtering (`gui_lines.cpp`, `decoder.cpp`, `live.cpp`)**:
+  - Added 1-click `[✓]` / `[ ]` checkboxes next to every VBI line in **View VBI lines**, dimming/strikethrough for disabled lines, live enabled-line counter on the **Decode** button, and quick menu actions (`Read ONLY this line`, `Disable all lines`, `Enable all lines`).
+  - Fixed `liveTeletext` (`liveReadTeletext`), WSS 525 / CGMS-A, and Extra VBI passes so lines disabled in **View VBI lines** (`LineForce::None`) are strictly skipped by every decoder and only enabled lines are read.
 
 ### What is new in 1.7.8
 
