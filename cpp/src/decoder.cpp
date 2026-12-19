@@ -146,9 +146,21 @@ bool looksLikeTestSignal(const std::vector<uint8_t>& probe, int probeN, const Vb
 static const char* const kForceName[] = {
     "Automatic", "Nothing (skip the line)", "Captions / XDS / StarSight (32 x fH)", "Silent Radio (80 x fH)",
     "Nielsen AMOL I (64 x fH)", "Gemstar 2x / 1x", "TV-Inform fT1 (111 x fH)", "TV-Inform fT2 (222 x fH)",
-    "5.7 Mbit/s: NABTS / WST 525 / 2D", "Teletext WST 625 (old engine)", "VITC time code", "Test signal (VITS)",
-    "TV-Inform packets, Norpak (55 55 E7, 5.73 Mbit/s)", "TV-Inform fT3, RTR: file transfer (444 x fH, header FB AC)"};
-static const char* const kForceKey[] = {"auto", "none", "cc", "sr", "amol", "gemstar", "tvi1", "tvi2", "fast", "wst", "vitc", "test", "norpak", "tvi3"};
+    "5.7 Mbit/s, kind found automatically (NABTS / WST 525 / 2D)", "Teletext WST 625 (old engine)", "VITC time code", "Test signal (VITS)",
+    "TV-Inform packets, Norpak (55 55 E7, 5.73 Mbit/s)", "TV-Inform fT3, RTR: file transfer (444 x fH, header FB AC)",
+    "NABTS (5.7 Mbit/s, sync 55 55 E7)", "Teletext WST 525 (5.7 Mbit/s, sync 55 55 27)"};
+static const char* const kForceKey[] = {"auto", "none", "cc", "sr", "amol", "gemstar", "tvi1", "tvi2", "fast", "wst", "vitc", "test", "norpak", "tvi3", "nabts", "wst525"};
+static_assert(sizeof kForceName / sizeof *kForceName == (size_t)LineForce::Count, "a name for every LineForce");
+static_assert(sizeof kForceKey / sizeof *kForceKey == (size_t)LineForce::Count, "a key for every LineForce");
+const LineForce kLineForceMenu[(int)LineForce::Count] = {
+    LineForce::Auto, LineForce::None, LineForce::Captions, LineForce::SilentRadio, LineForce::Amol, LineForce::Gemstar,
+    LineForce::TviT1, LineForce::TviT2, LineForce::Fast, LineForce::Nabts, LineForce::Wst525, LineForce::Teletext625,
+    LineForce::Vitc, LineForce::Test, LineForce::Norpak, LineForce::TviT3};
+bool lineForceOffered(LineForce f, bool pal)
+{
+    // 625 lines: no Silent Radio; WST is the old engine's (Teletext625). 525 lines: no WST 625, no Norpak packets
+    return pal ? f != LineForce::SilentRadio && f != LineForce::Wst525 : f != LineForce::Teletext625 && f != LineForce::Norpak;
+}
 const char* lineForceName(LineForce f) { return (int)f < (int)LineForce::Count ? kForceName[(int)f] : "?"; }
 const char* lineForceKey(LineForce f) { return (int)f < (int)LineForce::Count ? kForceKey[(int)f] : "?"; }
 LineForce lineForceFromKey(const std::string& k)
@@ -399,7 +411,8 @@ static bool runLegacy(DecodeResult& res, const DecodeOptions& opt, const std::st
     std::map<int, std::string> force;
     for (auto& kv : opt.lineForce)
         if (kv.second != LineForce::Auto)
-            force[kv.first] = kv.second == LineForce::Teletext625 ? "WST PAL teletext" : (kv.second == LineForce::Fast || kv.second == LineForce::Norpak) ? "NABTS" : "empty";
+            force[kv.first] = kv.second == LineForce::Teletext625 || kv.second == LineForce::Wst525 ? "WST PAL teletext"
+                            : (kv.second == LineForce::Fast || kv.second == LineForce::Nabts || kv.second == LineForce::Norpak) ? "NABTS" : "empty";
     for (auto& li : res.lines)
         if (li.kind == "TV-Inform D8" || li.kind.rfind("Time code (",0) == 0) force.emplace(li.index,"empty");
     // weak teletext lines: euronews 1996 lines 8 / 321 mostly blanked (the first 120 samples at the blanking level), a
@@ -634,7 +647,7 @@ static void liveTeletext(DecodeResult& res, const DecodeOptions& opt, const std:
     bool anyAllowed = false;
     for (int l = 0; l < g.linesPerFrame; l++) {
         auto it = opt.lineForce.find(l);
-        if (it != opt.lineForce.end() && it->second != LineForce::Auto && it->second != LineForce::Teletext625)
+        if (it != opt.lineForce.end() && it->second != LineForce::Auto && it->second != LineForce::Teletext625 && it->second != LineForce::Wst525)
             allowed[l] = false;
         anyAllowed |= allowed[l];
     }
@@ -1481,6 +1494,9 @@ bool decodeFile(const std::string& path, const DecodeOptions& opt, DecodeResult&
     // lines set by hand: the decoder takes that signal there and looks for nothing else
     res.lineForce = opt.lineForce;
     auto forced = [&](int l) { auto it = opt.lineForce.find(l); return it == opt.lineForce.end() ? LineForce::Auto : it->second; };
+    // 5.7 Mbit/s set by hand: any kind (Fast) or one kind ('N' NABTS / 'W' WST 525, 0 for any)
+    auto fastByHand = [&](int l) { LineForce f = forced(l); return f == LineForce::Fast || f == LineForce::Nabts || f == LineForce::Wst525; };
+    auto handKind = [&](int l) -> char { LineForce f = forced(l); return f == LineForce::Nabts ? 'N' : f == LineForce::Wst525 ? 'W' : 0; };
     auto lineName = [&](int l) {
         return "line " + std::to_string(lineNoOf(g, l)) + " field " + std::to_string(fieldOf(g, l));
     };
@@ -1785,8 +1801,8 @@ bool decodeFile(const std::string& path, const DecodeOptions& opt, DecodeResult&
             for (auto& a : tviLines) used |= a.index == l;
             for (auto& a : vitcLines) used |= a.index == l;
             if (forced(l) == LineForce::Test) { testLines.push_back(l); continue; }
-            if (used || (forced(l) != LineForce::Auto && forced(l) != LineForce::Fast)) continue;
-            if (forced(l) == LineForce::Fast && !g.pal) { cand.push_back(l); continue; }
+            if (used || (forced(l) != LineForce::Auto && !fastByHand(l))) continue;
+            if (fastByHand(l) && !g.pal) { cand.push_back(l); continue; }
             int sig = 0;
             for (int i = 0; i < probeN; i++) {
                 float info[4];
@@ -1820,12 +1836,13 @@ bool decodeFile(const std::string& path, const DecodeOptions& opt, DecodeResult&
                 }
                 std::vector<const uint8_t*> ptr;
                 for (int f = 0; f < got; f++) ptr.push_back(&cbuf[(size_t)f * g.frameBytes() + (size_t)l * g.lineBytes]);
-                FastCalib c = fdCalibrate(ptr, g);
-                if (!c.ok || (c.syncRate < 0.35 && forced(l) != LineForce::Fast)) {
+                const char hk = handKind(l);
+                FastCalib c = fdCalibrate(ptr, g, 0, hk);
+                if (!c.ok || (c.syncRate < 0.35 && !fastByHand(l))) {
                     char b[128];
                     snprintf(b, sizeof b, "line index %d: no 5.7 Mbit/s sync (best %.0f%%)", l, c.syncRate * 100);
                     note(b);
-                    if (forced(l) == LineForce::Fast) note(lineName(l) + ": set by hand to 5.7 Mbit/s, but no packet sync found");
+                    if (fastByHand(l)) note(lineName(l) + ": set by hand to " + lineForceName(forced(l)) + ", but no packet sync found");
                     else {
                         weakCand.push_back({l, c.syncRate});
                         if (looksLikeTestSignal(probe, probeN, g, l)) testLines.push_back(l);
@@ -1845,6 +1862,7 @@ bool decodeFile(const std::string& path, const DecodeOptions& opt, DecodeResult&
                 li.mode = MODE_FAST;
                 li.detectRate = c.syncRate;
                 li.kind = c.kind == 'N' ? "NABTS" : c.kind == 'W' ? "WST teletext" : "Encrypted datacast (5.7 Mbit/s, framing 2D)";
+                if (hk) note(lineName(l) + ": set by hand to " + lineForceName(forced(l)));
                 fastLine.push_back(res.lines.size());
                 res.lines.push_back(li);
                 char b[200];
@@ -2075,7 +2093,7 @@ bool decodeFile(const std::string& path, const DecodeOptions& opt, DecodeResult&
                     const uint8_t* b = &fbits[((size_t)f * fastJobs.size() + j) * kFastBits];
                     char kind;
                     int pos, e;
-                    if (!fdFindSync(b, kFastBits, kind, pos, e)) continue;
+                    if (!fdFindSync(b, kFastBits, kind, pos, e, handKind(fastJobs[j].line))) continue;
                     FastPacket pk = fdMakePacket(b, kFastBits, kind, pos, e);
                     const LineInfo& li = res.lines[fastLine[j]];
                     pk.frame = f0 + f;
@@ -2189,6 +2207,9 @@ bool decodeFile(const std::string& path, const DecodeOptions& opt, DecodeResult&
     // throw up stray syncs of another kind. Per line: the majority kind wins,
     // NABTS must have mostly valid Hamming headers, the rest is dropped.
     std::map<std::pair<int, int>, char> lineKind; // (line, field) -> N W X, E = NABTS sync with a foreign header, ? = unclear
+    std::map<std::pair<int, int>, char> handLine; // (line, field) -> the kind set by hand (N / W)
+    for (auto& fj : fastJobs)
+        if (char hk = handKind(fj.line)) { int ln, fl; lineOf(g, fj.line, ln, fl); handLine[{ln, fl}] = hk; }
     if (!res.fastPackets.empty()) {
         std::map<std::pair<int, int>, std::map<char, int>> kinds;   // (line, field) -> kind -> packets
         std::map<std::pair<int, int>, std::pair<int, int>> ham;     // NABTS header bytes valid / all
@@ -2220,6 +2241,8 @@ bool decodeFile(const std::string& path, const DecodeOptions& opt, DecodeResult&
             // sliced at 5.73 Mbit/s is 1010.., so its "payload" is half AA/55 (CBS 1997 line 18, WVIZ 1995 lines
             // 19/20: the same waveform); real 2D data has ~0.3 such bytes a packet, WST/NABTS bytes with odd parity none
             if (all && (double)fill2d[kv.first] / all >= 8) best = 'T';
+            auto hand = handLine.find(kv.first);
+            if (hand != handLine.end()) best = hand->second;   // set by hand: no vote
             char b[220];
             snprintf(b, sizeof b, "5.7 Mbit/s line %d field %d: NABTS %d, WST %d, 2D %d packets; NABTS prefix valid in %.0f%%, AA/55 bytes %.1f a packet -> %c",
                      kv.first.first, kv.first.second, nN, nW, nX, h.second ? 100.0 * h.first / h.second : 0.0, all ? (double)fill2d[kv.first] / all : 0.0, best);
@@ -2256,7 +2279,7 @@ bool decodeFile(const std::string& path, const DecodeOptions& opt, DecodeResult&
             int ln, fl;
             lineOf(g, l, ln, fl);
             auto it = lineKind.find({ln, fl});
-            if (it != lineKind.end() && (it->second == 'E' || it->second == 'X')) eSlots.push_back(l % (g.linesPerFrame / 2));
+            if (it != lineKind.end() && (it->second == 'E' || it->second == 'X') && !handLine.count({ln, fl})) eSlots.push_back(l % (g.linesPerFrame / 2));
         }
         // a probe of a few hundred rows: on the processor (on the graphics card its small calls cost more than the work:
         // tbs star wars test.vbi 2-4 s against 0.2 s); the reading of a JTES recording itself goes where chosen
@@ -2273,7 +2296,7 @@ bool decodeFile(const std::string& path, const DecodeOptions& opt, DecodeResult&
             for (int l : {s, s + 12}) {
                 int ln, fl;
                 lineOf(g, l, ln, fl);
-                jtesLines.insert({ln, fl});
+                if (!handLine.count({ln, fl})) jtesLines.insert({ln, fl});   // a line set by hand keeps its kind
             }
     }
     // --- 5.7 Mbit/s: second reading with a channel model fitted to every line
@@ -2287,6 +2310,7 @@ bool decodeFile(const std::string& path, const DecodeOptions& opt, DecodeResult&
             if (it == lineKind.end() || !strchr("NWXE", it->second)) continue;
             if (jtesLines.count({j.lineNo, j.field})) continue;   // read by the JTES receiver below
             j.kind = it->second;
+            j.byHand = handLine.count({j.lineNo, j.field}) > 0;
             if (j.kind == 'X') { // the line's service bytes (3 % of its packets or more)
                 std::map<int, int> sv;
                 int tot = 0;
@@ -2349,6 +2373,7 @@ bool decodeFile(const std::string& path, const DecodeOptions& opt, DecodeResult&
         note(fmt("JTES receiver: %lld lines read, %lld packets (%lld at once, %lld refined, %lld by a wide timing search), %lld idle; %.1f s",
                  (long long)st.scanned, (long long)pk.size(), (long long)st.found, (long long)st.refined, (long long)st.wide,
                  (long long)st.idle, now() - ts));
+        pk.erase(std::remove_if(pk.begin(), pk.end(), [&](const FastPacket& p) { return handLine.count({p.lineNo, p.field}) > 0; }), pk.end());
         std::map<std::pair<int, int>, int64_t> per;
         for (auto& p : pk) per[{p.lineNo, p.field}]++;
         // the receiver's lines replace whatever the general reading made of them
@@ -2414,7 +2439,7 @@ bool decodeFile(const std::string& path, const DecodeOptions& opt, DecodeResult&
         if (!g.pal && res.teletext.pages == 0 && res.fastText.empty()) {
             bool demoted = false;
             for (auto& li : res.lines) {
-                if (li.mode == MODE_FAST && li.kind == "WST teletext" && (li.lineNo == 17 || li.lineNo == 18)) {
+                if (li.mode == MODE_FAST && li.kind == "WST teletext" && (li.lineNo == 17 || li.lineNo == 18) && !handLine.count({li.lineNo, li.field})) {
                     li.mode = MODE_TEST;
                     li.kind = "Test signal (VITS)";
                     demoted = true;
@@ -2422,7 +2447,7 @@ bool decodeFile(const std::string& path, const DecodeOptions& opt, DecodeResult&
             }
             if (demoted) {
                 res.fastPackets.erase(std::remove_if(res.fastPackets.begin(), res.fastPackets.end(),
-                    [](const FastPacket& p) { return p.kind == 'W' && (p.lineNo == 17 || p.lineNo == 18); }),
+                    [&](const FastPacket& p) { return p.kind == 'W' && (p.lineNo == 17 || p.lineNo == 18) && !handLine.count({p.lineNo, p.field}); }),
                     res.fastPackets.end());
                 res.fastReport.clear();
             }

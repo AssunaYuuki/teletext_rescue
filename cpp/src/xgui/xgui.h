@@ -9,6 +9,7 @@
 #include <SDL3/SDL.h>
 #include <atomic>
 #include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -108,6 +109,8 @@ void gemstar_window(const ResultPtr &r);
 void nabts_window(const ResultPtr &r);
 void data_window(const ResultPtr &r, const std::string &kind);
 void lines_window(const ResultPtr &r);
+// decode the recording again with line types set by hand (VBI lines window), in the given layout
+void decode_lines(const std::string &f, VbiFormat fm, const std::map<int, LineForce> &lf);
 void capture_window();
 void export_all(const ResultPtr &r);
 

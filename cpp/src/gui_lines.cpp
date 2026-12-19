@@ -80,10 +80,10 @@ struct LinesWin : Window {
     void pick_force(POINT at)
     {
         HMENU m = CreatePopupMenu();
-        for (int i = 0; i < (int)LineForce::Count; i++) {
-            if (g.pal ? (LineForce)i == LineForce::SilentRadio : ((LineForce)i == LineForce::Teletext625 || (LineForce)i == LineForce::Norpak)) continue;
-            AppendMenuW(m, MF_STRING | (force_of(sel) == (LineForce)i ? MF_CHECKED : 0), 700 + i, W(lineForceName((LineForce)i)).c_str());
-            if (i == 1) AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+        for (LineForce f : kLineForceMenu) {
+            if (!lineForceOffered(f, g.pal)) continue;
+            AppendMenuW(m, MF_STRING | (force_of(sel) == f ? MF_CHECKED : 0), 700 + (int)f, W(lineForceName(f)).c_str());
+            if (f == LineForce::None) AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
         }
         AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
         AppendMenuW(m, MF_STRING, 697, L"Read ONLY this line (disable all others)");
@@ -600,7 +600,7 @@ struct LinesWin : Window {
             }
             SelectObject(dc, ocb); SelectObject(dc, ocp); DeleteObject(cpen);
             RECT m{rast.left + chkW + lab, y0 + 1, rast.left + chkW + lab + mark, std::max(y0 + 2, y1 - 1)};
-            static const char *const kForceKind[] = {"", "empty", "CC", "Silent Radio", "AMOL", "Gemstar", "TV-Inform", "TV-Inform", "NABTS", "WST", "VITC", "test", "TV-Inform packets (Norpak, 55 55 E7)", "TV-Inform"};
+            static const char *const kForceKind[] = {"", "empty", "CC", "Silent Radio", "AMOL", "Gemstar", "TV-Inform", "TV-Inform", "NABTS", "WST", "VITC", "test", "TV-Inform packets (Norpak, 55 55 E7)", "TV-Inform", "NABTS", "WST"};
             static_assert(sizeof kForceKind / sizeof *kForceKind == (size_t)LineForce::Count, "a colour for every LineForce");
             fill(dc, m, fl != LineForce::Auto ? service_colour(kForceKind[(int)fl]) : li ? service_colour(li->kind) : service_colour("empty"));
             if (rh >= S(hwnd, 11))
