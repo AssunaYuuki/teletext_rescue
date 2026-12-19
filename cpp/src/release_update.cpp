@@ -54,22 +54,23 @@ std::string releaseNotes(std::string body, std::string version)
     return text;
 }
 
-bool versionParts(std::string_view text, std::array<int, 4> &parts)
+bool versionParts(std::string_view text, std::array<int, 5> &parts)
 {
+    parts.fill(0);
     if (text.starts_with('v')) text.remove_prefix(1);
-    for (size_t i = 0; i < 3; ++i) {
+    for (size_t i = 0; i < 4; ++i) {
         if (text.empty()) return false;
         const auto result = std::from_chars(text.data(), text.data() + text.size(), parts[i]);
         if (result.ec != std::errc{} || parts[i] < 0) return false;
         text.remove_prefix(result.ptr - text.data());
         if (text.empty()) return i >= 1;
-        if (i == 2 || !text.starts_with('.')) {
+        if (i == 3 || !text.starts_with('.')) {
             if (i == 0 || !(text.starts_with("-fix") || text.starts_with(" fix"))) return false;
             text.remove_prefix(4);
-            parts[3] = 1;
+            parts[4] = 1;
             if (text.empty()) return true;
-            const auto fix = std::from_chars(text.data(), text.data() + text.size(), parts[3]);
-            return fix.ec == std::errc{} && fix.ptr == text.data() + text.size() && parts[3] >= 1;
+            const auto fix = std::from_chars(text.data(), text.data() + text.size(), parts[4]);
+            return fix.ec == std::errc{} && fix.ptr == text.data() + text.size() && parts[4] >= 1;
         }
         text.remove_prefix(1);
     }
@@ -162,7 +163,7 @@ ReleaseUpdate parseReleaseUpdate(const std::string &json, const std::string &cur
         const Json root = Json::parse(json);
         ReleaseUpdate result;
         const auto tag = root.get_str("tag_name");
-        std::array<int, 4> version{}, installed{};
+        std::array<int, 5> version{}, installed{};
         if (!tag.starts_with('v') || tag.size() > 30 || tag.find(' ') != std::string::npos ||
             !versionParts(tag, version) || !versionParts(currentVersion, installed) ||
             root.get_bool("draft") || root.get_bool("prerelease"))
