@@ -12,6 +12,7 @@
 #include "project.h"
 #include "teletext.h"
 #include "ttpages.h"
+#include "nabts/printdocs.h"
 #include <cmath>
 #include <set>
 
@@ -37,7 +38,9 @@ struct TtWin : Win {
     bool flash_on = true, last_flash = false, last_box = false;
     double flash_at = 0;
     std::map<std::string, std::vector<Version>> full_cache;
-    bool reveal = false, full = false, tv = false, codes = false, quality_tab = false, cleaned = false;
+    std::map<std::string, IdentPageView> ident_views;
+    std::map<std::string, std::vector<Version>> ident_versions;
+    bool reveal = false, full = false, tv = false, codes = false, ident_on = false, quality_tab = false, cleaned = false;
     bool follow = false, screen_focus = false, redraw = true;
     char search[64] = "", pnum[8] = "", keys[5][8] = {};
     std::string kpage;
@@ -56,6 +59,17 @@ struct TtWin : Win {
         catch (std::exception &e) { status(e.what()); return false; }
         projDir = path;
         P = np; has_project = true; pages = pg; edited = ed; dirty = false; undo.clear(); full_cache.clear();
+        ident_views = ident_formatted_pages(P.stream);
+        ident_versions.clear();
+        for (auto &kv : ident_views) {
+            auto &vec = ident_versions[kv.first];
+            for (auto &sub : kv.second.subpages) {
+                Version v;
+                v.rows = sub;
+                vec.push_back(std::move(v));
+            }
+        }
+        ident_on = !ident_views.empty();
         ids.clear();
         for (auto &kv : pages) ids.push_back(kv.first);
         cur = pages.count("100") ? "100" : ids[0];
@@ -75,12 +89,13 @@ struct TtWin : Win {
         std::vector<It> items;
         for (auto &p : ids) {
             Page &pg = pages[p];
-            std::string title = P.page_title(pg, p);
+            bool useIdent = ident_on && ident_views.count(p);
+            std::string title = useIdent ? ident_views[p].title : P.page_title(pg, p);
             if (!f.empty() && p.find(f) == std::string::npos && lower(title).find(f) == std::string::npos) continue;
-            std::string nt = P.page_level(pg, pg.versions.empty() ? nullptr : &pg.versions[0]);
-            if (pg.ex.boxed) nt += " \xC2\xB7 service";
+            std::string nt = useIdent ? "IDENT" : P.page_level(pg, pg.versions.empty() ? nullptr : &pg.versions[0]);
+            if (!useIdent && pg.ex.boxed) nt += " \xC2\xB7 service";
             if (pg.deleted) nt = "deleted";
-            items.push_back({p, title, nt, pg.ex.tx, pg.versions.size()});
+            items.push_back({p, title, nt, pg.ex.tx, useIdent ? ident_versions[p].size() : pg.versions.size()});
         }
         std::stable_sort(items.begin(), items.end(), [&](const It &a, const It &b) {
             if (sort_key == "t") return a.title < b.title;
@@ -103,8 +118,10 @@ struct TtWin : Win {
         return FG;
     }
     Page &page() { return pages[cur]; }
+    bool ident_active() const { return ident_on && ident_versions.count(cur); }
     const std::vector<Version> &versions()
     {
+        if (ident_active()) return ident_versions[cur];
         Page &pg = page();
         if (!full) return pg.versions;
         auto it = full_cache.find(cur);
@@ -131,11 +148,16 @@ struct TtWin : Win {
     void step_ver(int d) { size_t n = versions().size(); if (!n) return; ver = (ver + d + n) % n; draw_page(); }
     Version &snap_mut() { auto &V = page().versions; return V[std::min(ver, V.size() - 1)]; }
     const Version &snap() { auto &V = versions(); return V[std::min(ver, V.size() - 1)]; }
-    bool editable() { if (full) { status("the complete page is assembled from versions \xE2\x80\x94 untick \xE2\x80\x9C" "complete page\xE2\x80\x9D to edit"); return false; } return true; }
+    bool editable() { if (ident_active()) { status("untick \xE2\x80\x9C" "IDENT view\xE2\x80\x9D to edit raw teletext rows"); return false; } if (full) { status("the complete page is assembled from versions \xE2\x80\x94 untick \xE2\x80\x9C" "complete page\xE2\x80\x9D to edit"); return false; } return true; }
     Image current_image()
     {
         const Version &s = snap();
         Page &pg = page();
+        if (ident_active()) {
+            RenderOpts o;
+            o.reveal = reveal; o.flash_on = flash_on; o.tv = tv; o.codes = codes;
+            return render_teletext(s.rows, charset_table("latin", 0), nullptr, nullptr, o, &last_flash, &last_box);
+        }
         const Charset &t = P.table(&pg, &s);
         Over x = P.fitted(s.rows, P.overlay(pg, &s), t);
         RenderOpts o;
@@ -456,7 +478,8 @@ struct TtWin : Win {
         if (has_project && !cur.empty()) {
             Page view = page();
             view.versions = versions();
-            ImGui::TextUnformatted(P.version_label(view, std::min(ver, view.versions.size() - 1)).c_str());
+            if (ident_active()) ImGui::TextUnformatted(fmt("IDENT %zu/%zu  \xC2\xB7  %s", std::min(ver, view.versions.size() - 1) + 1, view.versions.size(), ident_views[cur].title.c_str()).c_str());
+            else ImGui::TextUnformatted(P.version_label(view, std::min(ver, view.versions.size() - 1)).c_str());
         }
         ImGui::SameLine();
         if (ImGui::Button("\xE2\x96\xB6##v", ImVec2(px(34), 0))) step_ver(1);
@@ -467,6 +490,10 @@ struct TtWin : Win {
         if (ImGui::Checkbox("as on a TV screen", &tv)) draw_page();
         ImGui::SameLine();
         if (ImGui::Checkbox("show control codes", &codes)) draw_page();
+        if (!ident_views.empty()) {
+            ImGui::SameLine();
+            if (ImGui::Checkbox("IDENT view", &ident_on)) { ver = 0; fill_list(); draw_page(); }
+        }
         if (has_project && !cur.empty()) {
             Page &pg = page();
             const Version &s = snap();
