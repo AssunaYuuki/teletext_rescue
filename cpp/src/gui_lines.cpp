@@ -58,12 +58,23 @@ struct LinesWin : Window {
     static constexpr UINT WM_REPAIR = WM_APP + 7;
     bool decoded() const { return !R->slicerName.empty(); }
     LineForce force_of(int l) const { auto it = force.find(l); return it == force.end() ? LineForce::Auto : it->second; }
+    void toggle_line(int l)
+    {
+        if (force_of(l) == LineForce::None) force.erase(l);
+        else force[l] = LineForce::None;
+        update_force_button();
+        load();
+    }
     void update_force_button()
     {
         LineForce f = force_of(sel);
         set_text(b_force, f == LineForce::Auto ? std::string("Line signal: automatic \xE2\x96\xBE") : std::string("Line signal: ") + lineForceKey(f) + " \xE2\x96\xBE");
         set_button_style(b_force, f == LineForce::Auto ? BTN_NORMAL : BTN_ACCENT);
-        set_text(b_decode, force.empty() ? (decoded() ? "Decode again" : "Decode") : fmt("Decode with %zu line type%s", force.size(), force.size() == 1 ? "" : "s"));
+        int off = 0, typed = 0;
+        for (auto &kv : force) { if (kv.second == LineForce::None) off++; else if (kv.second != LineForce::Auto) typed++; }
+        if (force.empty()) set_text(b_decode, decoded() ? "Decode again" : "Decode");
+        else if (off && !typed) set_text(b_decode, fmt("Decode (%d/%d lines)", std::max(0, g.linesPerFrame - off), g.linesPerFrame));
+        else set_text(b_decode, fmt("Decode (%d/%d lines, %d set)", std::max(0, g.linesPerFrame - off), g.linesPerFrame, typed));
     }
     // the menu of signals for the selected line
     void pick_force(POINT at)
@@ -75,10 +86,19 @@ struct LinesWin : Window {
             if (i == 1) AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
         }
         AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
-        AppendMenuW(m, MF_STRING | (force.empty() ? MF_GRAYED : 0), 699, L"All lines back to automatic");
+        AppendMenuW(m, MF_STRING, 697, L"Read ONLY this line (disable all others)");
+        AppendMenuW(m, MF_STRING, 698, L"Disable all lines");
+        AppendMenuW(m, MF_STRING | (force.empty() ? MF_GRAYED : 0), 699, L"Enable all lines (automatic)");
         int c = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, at.x, at.y, 0, hwnd, nullptr);
         DestroyMenu(m);
         if (c == 699) force.clear();
+        else if (c == 698) { for (int i = 0; i < g.linesPerFrame; i++) force[i] = LineForce::None; }
+        else if (c == 697) {
+            for (int i = 0; i < g.linesPerFrame; i++) {
+                if (i == sel) { if (force_of(i) == LineForce::None) force.erase(i); }
+                else force[i] = LineForce::None;
+            }
+        }
         else if (c >= 700) { if (c == 700) force.erase(sel); else force[sel] = (LineForce)(c - 700); }
         else return;
         update_force_button();
@@ -548,10 +568,10 @@ struct LinesWin : Window {
     {
         HFONT small = font(hwnd, 8), smallb = font(hwnd, 9, true);
         if (cur.empty()) return;
-        // raster of the frame, a label and a colour mark per line
+        // raster of the frame, an enable checkbox, a label and a colour mark per line
         fill(dc, rast, PANEL);
-        int lab = S(hwnd, 64), mark = S(hwnd, 6);
-        RECT img{rast.left + lab + mark + S(hwnd, 4), rast.top + S(hwnd, 6), rast.right - S(hwnd, 6), rast.bottom - S(hwnd, 6)};
+        int chkW = S(hwnd, 20), lab = S(hwnd, 62), mark = S(hwnd, 6);
+        RECT img{rast.left + chkW + lab + mark + S(hwnd, 4), rast.top + S(hwnd, 6), rast.right - S(hwnd, 6), rast.bottom - S(hwnd, 6)};
         int L = g.linesPerFrame;
         Image im = secamColour ? colour_raster(cur, L, [&](int y) { return std::make_pair(0, y); })
                                : raster(cur, L, [&](int y) { return line_of(cur, 0, y); });
@@ -561,13 +581,38 @@ struct LinesWin : Window {
             int y0 = img.top + (int)(l * rh), y1 = img.top + (int)((l + 1) * rh);
             const LineInfo *li = info_of(l);
             const LineForce fl = force_of(l);
-            RECT m{rast.left + lab, y0 + 1, rast.left + lab + mark, std::max(y0 + 2, y1 - 1)};
+            const bool off = (fl == LineForce::None);
+            // Checkbox on the left of each line
+            int box = std::max(S(hwnd, 9), std::min(S(hwnd, 13), (int)rh - S(hwnd, 3)));
+            int bx = rast.left + S(hwnd, 5), by = y0 + ((y1 - y0) - box) / 2;
+            RECT cb{bx, by, bx + box, by + box};
+            fill(dc, cb, off ? RGB(0x22, 0x24, 0x2a) : ACCENT);
+            HPEN cpen = CreatePen(PS_SOLID, 1, off ? RGB(0x55, 0x5b, 0x66) : ACCENT);
+            HGDIOBJ ocp = SelectObject(dc, cpen), ocb = SelectObject(dc, GetStockObject(NULL_BRUSH));
+            Rectangle(dc, cb.left, cb.top, cb.right, cb.bottom);
+            if (!off) {
+                HPEN tpen = CreatePen(PS_SOLID, std::max(1, S(hwnd, 2)), RGB(0x10, 0x12, 0x16));
+                SelectObject(dc, tpen);
+                MoveToEx(dc, cb.left + box * 2 / 10, cb.top + box * 5 / 10, nullptr);
+                LineTo(dc, cb.left + box * 45 / 100, cb.top + box * 78 / 100);
+                LineTo(dc, cb.left + box * 82 / 100, cb.top + box * 25 / 100);
+                SelectObject(dc, cpen); DeleteObject(tpen);
+            }
+            SelectObject(dc, ocb); SelectObject(dc, ocp); DeleteObject(cpen);
+            RECT m{rast.left + chkW + lab, y0 + 1, rast.left + chkW + lab + mark, std::max(y0 + 2, y1 - 1)};
             static const char *const kForceKind[] = {"", "empty", "CC", "Silent Radio", "AMOL", "Gemstar", "TV-Inform", "TV-Inform", "NABTS", "WST", "VITC", "test", "TV-Inform packets (Norpak, 55 55 E7)", "TV-Inform"};
             static_assert(sizeof kForceKind / sizeof *kForceKind == (size_t)LineForce::Count, "a colour for every LineForce");
             fill(dc, m, fl != LineForce::Auto ? service_colour(kForceKind[(int)fl]) : li ? service_colour(li->kind) : service_colour("empty"));
             if (rh >= S(hwnd, 11))
-                text_out(dc, rast.left + S(hwnd, 6), y0 + (int)(rh - S(hwnd, 13)) / 2, line_label(l) + (fl != LineForce::Auto ? " *" : ""),
-                         l == sel ? ACCENT : fl != LineForce::Auto ? ACCENT2 : MUTED, small);
+                text_out(dc, rast.left + chkW + S(hwnd, 4), y0 + (int)(rh - S(hwnd, 13)) / 2, line_label(l) + (fl != LineForce::Auto && !off ? " *" : ""),
+                         off ? RGB(0x5a, 0x60, 0x6a) : l == sel ? ACCENT : fl != LineForce::Auto ? ACCENT2 : MUTED, small);
+            if (off) {
+                HPEN dpen = CreatePen(PS_SOLID, 1, RGB(0x80, 0x38, 0x38));
+                HGDIOBJ odp = SelectObject(dc, dpen);
+                int ym = (y0 + y1) / 2;
+                MoveToEx(dc, img.left, ym, nullptr); LineTo(dc, img.right, ym);
+                SelectObject(dc, odp); DeleteObject(dpen);
+            }
             if (l == sel) {
                 HPEN pen = CreatePen(PS_SOLID, std::max(1, S(hwnd, 2)), ACCENT); HGDIOBJ op = SelectObject(dc, pen);
                 HGDIOBJ ob = SelectObject(dc, GetStockObject(NULL_BRUSH));
@@ -692,7 +737,12 @@ struct LinesWin : Window {
             POINT pt{GET_X_LPARAM(l), GET_Y_LPARAM(l)};
             SetFocus(hwnd);
             int top = rast.top + S(hwnd, 6), h = rast.bottom - S(hwnd, 6) - top;
-            if (PtInRect(&rast, pt) && h > 0) { sel = std::max(0, std::min(g.linesPerFrame - 1, (int)((pt.y - top) * (int64_t)g.linesPerFrame / h))); z0 = 0; z1 = 1; update_force_button(); load(); }
+            if (PtInRect(&rast, pt) && h > 0) {
+                int hit = std::max(0, std::min(g.linesPerFrame - 1, (int)((pt.y - top) * (int64_t)g.linesPerFrame / h)));
+                sel = hit; z0 = 0; z1 = 1;
+                if (pt.x < rast.left + S(hwnd, 24)) toggle_line(hit);
+                else { update_force_button(); load(); }
+            }
             int ht = hist.top + S(hwnd, 22), hh = hist.bottom - S(hwnd, 6) - ht;
             if (PtInRect(&hist, pt) && hh > 0 && pt.y >= ht) go(frame + (pt.y - ht) * (int64_t)kHist / hh);
             if (view == WAVE && PtInRect(&plot, pt)) { dragFrom = dragTo = pt.x; SetCapture(hwnd); }

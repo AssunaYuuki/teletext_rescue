@@ -18,6 +18,8 @@
 #include <mutex>
 #include <string>
 #include "live.h"
+#include "t42replay.h"
+#include "nabts/printdocs.h"
 #include "norpak26dec.h"
 #include <map>
 #include "vbisplit.h"
@@ -173,22 +175,12 @@ static int norpak26Cli(const std::vector<std::string>& args)
 #endif
 #include "capture.h"
 
-// trcli --replay <rec.vbi> [--format key]: a recording through the live decoder -> <rec>.t42 and
+// trcli --replay <rec.vbi|stream.t42> [--format key]: a recording through the live decoder -> <rec>.t42 and
 // <rec>.raw.t42 (every packet with a good address, binary rows included)
 static int replayCli(const std::vector<std::string>& args)
 {
-    if (args.size() < 2) { fprintf(stderr, "trcli --replay <rec.vbi> [--format saa713x-pal] [--start F] [--frames N] [--realtime] [--loops N]\n"); return 1; }
+    if (args.size() < 2) { fprintf(stderr, "trcli --replay <rec.vbi|stream.t42> [--format saa713x-pal] [--start F] [--frames N] [--realtime] [--loops N]\n"); return 1; }
     std::string in = args[1], key;
-    // the streams written next to the recording replace the ones there (a live capture's own .t42 / .raw.t42):
-    // those are kept as .bak first (once - an older .bak is the original)
-    for (const char* ext : {".t42", ".raw.t42"}) {
-        std::string p = in.substr(0, in.find_last_of('.')) + ext;
-        std::error_code ec;
-        if (exists(p) && std::filesystem::file_size(std::filesystem::u8path(p), ec) > 0 && !exists(p + ".bak")) {
-            std::filesystem::rename(std::filesystem::u8path(p), std::filesystem::u8path(p + ".bak"), ec);
-            if (!ec) printf("kept %s as .bak\n", p.c_str());
-        }
-    }
     int64_t start = 0, limit = -1;
     bool manual = false, realtime = false;   // --realtime: frame by frame at the speed of the air, waiting for nothing
     int loops = 1;                           // --loops: played over and over, as "Test file" does
@@ -202,6 +194,34 @@ static int replayCli(const std::vector<std::string>& args)
         else if (args[i] == "--start") start = atoll(args[i + 1].c_str());
         else if (args[i] == "--frames") limit = atoll(args[i + 1].c_str());
         else if (args[i] == "--loops") loops = std::max(1, atoi(args[i + 1].c_str()));
+    }
+    // A T42 input is already a packet stream. Never move or truncate it
+    // as a sidecar of a VBI recording.
+    if (ends_with_i(in, ".t42")) {
+        T42Replay stream;
+        std::string err;
+        if (!stream.open(in, err)) { fprintf(stderr, "%s\n", err.c_str()); return 1; }
+        printf("%s\n", stream.info.c_str());
+        start = std::clamp<int64_t>(start, 0, stream.geom.frames);
+        auto n = stream.geom.frames - start;
+        if (limit >= 0) n = std::min(n, limit);
+        LiveDecoder dec;
+        dec.reset(stream.geom);
+        if (!start && limit<0) dec.indexIdent(in);
+        std::vector<uint8_t> buf;
+        auto next = std::chrono::steady_clock::now();
+        for (int loop = 0; loop < loops; ++loop) for (int64_t i = 0; i < n; ++i) {
+            if (!stream.read(start+i, buf)) { fprintf(stderr, "T42 read failed\n"); return 1; }
+            if (realtime) { std::this_thread::sleep_until(next); next += std::chrono::milliseconds(40); }
+            dec.feedT42(buf.data(), buf.size(), i+1 == n);
+        }
+        LiveSnapshot snap;
+        dec.snapshot(snap, -1, true);
+        printf("%lld frames, %zu packets, %zu bad addresses, %zu pages\n", (long long)snap.frames,
+               snap.packets, snap.badPackets, snap.list.size());
+        for (auto& [pn, count] : snap.list) printf(" %03X(%d)", pn, count);
+        printf("\n");
+        return 0;
     }
     if (key.empty()) {   // the layout as the capture window finds it for a test file
         DecodeResult r;
@@ -224,6 +244,16 @@ static int replayCli(const std::vector<std::string>& args)
     dec.reset(g);
     dec.setManual(manual);
     for (auto& f : forces) dec.setLineForce(f.first, (int)f.second);
+    // the streams written next to the recording replace the ones there (a live capture's own .t42 / .raw.t42):
+    // those are kept as .bak first (once - an older .bak is the original)
+    for (const char* ext : {".t42", ".raw.t42"}) {
+        std::string p = in.substr(0, in.find_last_of('.')) + ext;
+        std::error_code ec;
+        if (exists(p) && std::filesystem::file_size(std::filesystem::u8path(p), ec) > 0 && !exists(p + ".bak")) {
+            std::filesystem::rename(std::filesystem::u8path(p), std::filesystem::u8path(p + ".bak"), ec);
+            if (!ec) printf("kept %s as .bak\n", p.c_str());
+        }
+    }
     if (!dec.record(in, err, false)) { fprintf(stderr, "%s\n", err.c_str()); return 1; }
     std::vector<uint8_t> frame;
     const int64_t whole = n * loops;
@@ -610,6 +640,17 @@ int main(int argc, char** argv)
 #ifdef _WIN32
     if (!args.empty() && args[0] == "--follow") return followCli(args);
 #endif
+    if (!args.empty() && args[0] == "--ident") {
+        if (args.size() != 3 || !ends_with_i(args[1], ".t42")) {
+            fprintf(stderr, "Usage: trcli --ident <stream.t42> <output directory>\n");
+            return 1;
+        }
+        try {
+            int count = export_ident(args[1], args[2]);
+            printf("%d IDENT text files\n", count);
+            return count ? 0 : 2;
+        } catch (const std::exception& e) { fprintf(stderr, "%s\n", e.what()); return 1; }
+    }
     if (!args.empty() && args[0] == "--rtr-log") {
         if (args.size()!=3 || exists(args[2])) {
             fprintf(stderr,"Usage: trcli --rtr-log <packets.csv or ft1.csv> <new output folder>\n");

@@ -6,6 +6,7 @@
 #include "wavetop.h"
 #include "project.h"
 #include "pagebuild.h"
+#include "nabts/printdocs.h"
 
 // Rows of the teletext stream that no page shows: a display packet (rows 1-24) whose text is on no page of its
 // magazine - a version of a page whose header was lost, rows a service sent without a page, a row whose address was
@@ -491,6 +492,10 @@ std::string exportResult(const DecodeResult& r, const std::string& dir, Progress
             // один собранный экземпляр каждой подстраницы: teletext/clean.t42 — открывается программой как поток
             try { P.squash(pages); done.push_back("teletext/clean.t42 (one assembled copy of each subpage)"); }
             catch (std::exception&) {}
+            try {
+                if (int ni = export_ident(P.stream, path_join(dir, "IDENT")); ni > 0)
+                    done.push_back(fmt("IDENT/ (%d IDENT text files + raw data)", ni));
+            } catch (std::exception&) {}
             done.push_back(fmt("teletext/ (%zu pages: output.html, html/, output.t42, png/)", pages.size()));
         }
     }

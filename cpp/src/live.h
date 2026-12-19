@@ -59,7 +59,8 @@ struct LiveReadStats {
 bool hasWst625Packets(VbiFile& file, const std::atomic<bool>* cancel);
 std::vector<uint8_t> liveReadTeletext(const std::string& path, const VbiGeometry& g, int64_t frames, bool gpu,
                                       const std::function<void(double, const std::string&)>& progress,
-                                      const std::atomic<bool>* cancel, LiveReadStats& st, int64_t first = 0);   // from frame first
+                                      const std::atomic<bool>* cancel, LiveReadStats& st, int64_t first = 0,
+                                      const std::vector<bool>* allowedLines = nullptr);   // from frame first
 
 // what a VBI repair does to the teletext of frames [from, from + count) of a recording: the frames read by the live
 // decoder (run-in, MLSE for tapes) as recorded and as repaired; the 50 frames before them let it find the lines first
@@ -126,6 +127,7 @@ struct LiveSnapshot {
     std::vector<uint8_t> frame;                 // the last frame (for the raster)
     std::map<int, std::map<int, LivePage>> pages; // page -> subcode -> page (filled only when asked)
     std::vector<std::pair<int, int>> list;      // page, subpages (all pages seen)
+    int firstReadable = 0;                     // first page with actual body text for file playback
     Row header{};                               // last header row (rolling header, clock)
     bool hasHeader = false;
     uint8_t clock[8] = {};                      // columns 32..39 of the headers, each kept from its last clean reading
@@ -228,6 +230,10 @@ bool gpuActive();                            // the card took the work (a kernel
     void setRepair(const VbiRepair& r);
     // copy for the window; page = which page to copy in full (0 = none)
     void snapshot(LiveSnapshot& s, int page, bool listAllPages = false);
+    // One 40 ms batch of already sliced packets. No analog processing.
+    void feedT42(const uint8_t* data, size_t bytes, bool endOfStream);
+    // For file playback only. Never feed future packets into the live clock or schedule.
+    void indexIdent(const std::string& path);
     // for tests: teletext packets (.t42, 42 bytes each) through the page store and file decoders, as lines give them
     void testPackets(const uint8_t* t42, size_t bytes)
     {
@@ -307,7 +313,9 @@ private:
         int wssv = 0;
     };
     LineOut line(int index, const uint8_t* p);   // runs in parallel: touches only its own LineAcc
-    void packet(const uint8_t* p, bool identifyFromHeader = true);   // 42 bytes after the framing code
+    void receiveWst(const uint8_t* p, int line);
+    void updateCharset();
+    void packet(const uint8_t* p, bool identifyFromHeader = true, int line = -1);   // 42 bytes after the framing code
     void closePage(int m);           // the page being received in magazine m is complete
     std::vector<uint8_t> session_;   // all packets of the session (under mu_)
     TeleinfDecoder teleinf_;
@@ -410,6 +418,7 @@ private:
     std::string vpsRunCode_;
     int64_t lastHdrFrame_ = -100000;
     std::map<int, std::map<int, LivePage>> pages_;
+    std::map<int, std::map<int, LivePage>> identIndex_;
     std::map<int, int64_t> pageTx_;   // transmissions of each page closed so far
     // transmissions of a page under 0000 whose text differs from every subpage, seen once: a page of the rotation is
     // made only when its text comes a second time (one copy may be a tape's damage, not another page)
@@ -424,6 +433,9 @@ private:
     size_t prevAt_[8] = {}, lastAt_[8] = {};
     uint8_t lastPk_[8][42] = {}, skip_[8][42] = {};
     bool hasSkip_[8] = {};
+    bool openIdent_[8] = {};   // IDENT runs independently of the main serial service
+    bool identSchedule_[8] = {};
+    int64_t identLineUntil_[64] = {};
     bool openErase_[8] = {};   // its header had C4 (erase page)
     Row header_{};
     bool hasHeader_ = false;

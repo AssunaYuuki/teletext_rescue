@@ -1,4 +1,5 @@
 #include "decoder.h"
+#include "pal18.h"
 #include "lab.h"
 #include "videocrypt.h"
 #include "antiope.h"
@@ -586,6 +587,39 @@ static bool halvesOfOneLine(const std::string& path)
     return lines >= 100 && across > 0 && beside > 0 && both > 0.8 * std::sqrt(across * beside);
 }
 
+// A 720-sample NTSC interpretation can score highly on filtered WST.
+// Verify continuity at sample 720, then require the active/blank pattern
+// to repeat at 18 lines and not at the competing 12, 16, 19 or 20.
+bool confirmedPal18(const std::string& path)
+{
+    if (!halvesOfOneLine(path)) return false;
+    VbiFile f;
+    std::string err;
+    if (!f.open(path, err, VbiFormat::Cx23885Pal)) return false;
+    std::vector<uint8_t> data;
+    if (f.read(0, 40, data) != 40) return false;
+    int active[18] = {};
+    for (int l = 0; l < 80 * 18; ++l) {
+        const auto p = data.data() + l * 1440;
+        int lo = 255, hi = 0;
+        for (int i = 0; i < 1440; i += 16) {
+            lo = std::min<int>(lo, p[i]);
+            hi = std::max<int>(hi, p[i]);
+        }
+        if (hi - lo > 45) ++active[l % 18];
+    }
+    int quiet = 0, busy = 0;
+    for (int n : active) { quiet += n <= 4; busy += n >= 76; }
+    if (quiet < 2 || busy < 3) return false;
+    for (int period : {12, 16, 19, 20}) {
+        int changes = 0;
+        for (int i = 0; i < 18; ++i)
+            changes += std::abs(active[i] - active[(i + period) % 18]) >= 72;
+        if (changes < 2) return false;
+    }
+    return true;
+}
+
 // 27 MHz captures of our own live window (SAA7231 / SAA713x, 1440 samples): the old engine resamples
 // them to the bt8x8 layout and may read no teletext at all, while the live decoder (run-in by
 // correlation, then the channel-fitting MLSE at the place it found) reads the same lines well
@@ -596,6 +630,15 @@ static void liveTeletext(DecodeResult& res, const DecodeOptions& opt, const std:
 {
     const VbiGeometry& g = res.geom;
     if (g.lineSamples * g.lineRate < 26e6 || g.lineSamples * g.lineRate > 28e6) return;
+    std::vector<bool> allowed(g.linesPerFrame, true);
+    bool anyAllowed = false;
+    for (int l = 0; l < g.linesPerFrame; l++) {
+        auto it = opt.lineForce.find(l);
+        if (it != opt.lineForce.end() && it->second != LineForce::Auto && it->second != LineForce::Teletext625)
+            allowed[l] = false;
+        anyAllowed |= allowed[l];
+    }
+    if (!anyAllowed) return;
     int wst = 0;
     for (auto& li : res.lines) wst += li.kind.find("WST") != std::string::npos;
     if (!wst && res.teletext.pages > 0) return;
@@ -606,7 +649,7 @@ static void liveTeletext(DecodeResult& res, const DecodeOptions& opt, const std:
         if (f0 && fb0 > 0) { _fseeki64(f0, 0, SEEK_END); n0 = _ftelli64(f0) / fb0; }
         if (f0) fclose(f0);
         LiveReadStats q;
-        liveReadTeletext(path, g, std::min<int64_t>(n0, 1500), false, {}, opt.cancel, q, std::max<int64_t>(0, n0 / 2 - 750));
+        liveReadTeletext(path, g, std::min<int64_t>(n0, 1500), false, {}, opt.cancel, q, std::max<int64_t>(0, n0 / 2 - 750), &allowed);
         if (q.packets < 200) return;
     }
     // rows 1-24 that came at least twice exactly the same (address and text), of all different rows: the old
@@ -672,14 +715,14 @@ static void liveTeletext(DecodeResult& res, const DecodeOptions& opt, const std:
     if (cleanStream) {   // a quick look at the middle: only a clean broadcast is read the live way as well
         LiveReadStats q;
         int64_t m = std::min<int64_t>(n, 500);
-        Rows r = rowsOf(liveReadTeletext(path, g, m, opt.gpu, {}, opt.cancel, q, (n - m) / 2));
+        Rows r = rowsOf(liveReadTeletext(path, g, m, opt.gpu, {}, opt.cancel, q, (n - m) / 2, &allowed));
         if (r.rows < 500 || r.clean < 0.9 * r.rows) return;
     }
     std::string dir = path_join(legacyReportDir(opt.sourcePath.empty() ? path : opt.sourcePath), "teletext");
     make_dirs(dir);
     // in batches on the device chosen (graphics card / processor), not frame by frame on the processor
     LiveReadStats rs;
-    Bytes st = liveReadTeletext(path, g, n, opt.gpu, opt.progress, opt.cancel, rs);
+    Bytes st = liveReadTeletext(path, g, n, opt.gpu, opt.progress, opt.cancel, rs, 0, &allowed);
     {
         std::string ls;
         for (int l : rs.lines) ls += (ls.empty() ? "" : ", ") + std::to_string(lineNoOf(g, l)) + (fieldOf(g, l) == 2 ? "/f2" : "");
@@ -1330,14 +1373,20 @@ bool decodeFile(const std::string& path, const DecodeOptions& opt, DecodeResult&
         }
         // Bt8x8 uses the same 2048 x 32 storage for both TV systems. A readable WST packet stream at
         // 35.47 MHz settles the ambiguity even with a partial last frame or in the splitter's probe.
-        bool bttvPalConfirmed = false;
+        bool palConfirmed = false;
+        if (!want525 && !clearCaptions && !jtesLayout && wholeFrames(VbiFormat::Cx23885Pal) &&
+            confirmedPal18(path)) {
+            formatLog += "continuous 1440-sample lines with an 18-line field period: taking cx23885-pal\n";
+            format = VbiFormat::Cx23885Pal;
+            palConfirmed = true;
+        }
         if (!want525 && !formatGeometry(format).pal && std::find(cands.begin(), cands.end(), VbiFormat::BttvPal) != cands.end()) {
             VbiFile wst;
             std::string werr;
             if (wst.open(path, werr, VbiFormat::BttvPal) && hasWst625Packets(wst, opt.cancel)) {
                 formatLog += "taking bttv-pal: verified 625-line teletext packets\n";
                 format = VbiFormat::BttvPal;
-                bttvPalConfirmed = true;
+                palConfirmed = true;
             }
         }
         // 625-line layouts of one file size (ntv111.vbi: 9 013 153 792 bytes = 137 529 bttv frames = 195 597 SAA713x
@@ -1350,7 +1399,7 @@ bool decodeFile(const std::string& path, const DecodeOptions& opt, DecodeResult&
         // (not when the 525-line layout has captions whose bytes have good parity on half the frames or more: that is
         // no carrier passing for captions - channel surfing test data.vbi spent a minute here for nothing)
         const bool parityCaptions = format != VbiFormat::Unknown && !formatGeometry(format).pal && capsOf[format] >= 0.5;
-        if (!opt.probeOnly && !bttvPalConfirmed && (best < 0.5 || (best < 0.9 && !legacyPick && !formatGeometry(format).pal && !parityCaptions)) && !want525) {
+        if (!opt.probeOnly && !palConfirmed && (best < 0.5 || (best < 0.9 && !legacyPick && !formatGeometry(format).pal && !parityCaptions)) && !want525) {
             std::vector<VbiFormat> tries;
             for (const char* k : {"bttv-pal", "cx88-pal", "cx23885-pal", "em28xx-pal", "saa7134-pal", "saa713x-pal", "ivtv-pal", "tbc-pal"}) {
                 VbiFormat c = formatFromKey(k);
@@ -2644,6 +2693,7 @@ bool decodeFile(const std::string& path, const DecodeOptions& opt, DecodeResult&
                 y[i] = g.fmt == 1 ? (p[2 * i] | (p[2 * i + 1] << 8)) / 256.0f : (float)p[i];
         };
         for (int l = 0; l < g.linesPerFrame; l++) {
+            if (forced(l) != LineForce::Auto) continue;
             int ln = 0, fl = 1;
             lineOf(g, l, ln, fl);
             if (ln < 19 || ln > 21) continue;
@@ -2718,7 +2768,7 @@ bool decodeFile(const std::string& path, const DecodeOptions& opt, DecodeResult&
         std::vector<int> ldRows;
         int wfRow = -1;
         for (int l = 0; l < g.linesPerFrame; l++) {
-            if (isClaimed(l)) continue;
+            if (forced(l) != LineForce::Auto || isClaimed(l)) continue;
             int ln, fl;
             lineOf(g, l, ln, fl);
             int cueHits = 0, ldHits = 0, gcrHits = 0, macHits = 0, wfHits = 0;

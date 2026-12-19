@@ -35,6 +35,8 @@ public:
     // force: the layout the recording's decoder found (Unknown: guessed here from the size)
     bool openFile(const std::string& path, std::string& err, VbiFormat force = VbiFormat::Unknown);
     bool isFile() const;
+    bool isT42() const;
+    std::function<void(const uint8_t*, size_t, bool endOfStream)> onPackets;
     int64_t loops() const;                      // file: times it was played to the end
     void close();
     bool isOpen() const;

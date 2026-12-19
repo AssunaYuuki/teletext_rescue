@@ -7,6 +7,8 @@
 #include "gui_app.h"
 #include "capture.h"
 #include "live.h"
+#include "pal18.h"
+#include "nabts/printdocs.h"
 #include "export.h"
 #include "linecolour.h"
 #include "decoder.h"
@@ -139,6 +141,8 @@ struct CaptureWin : Window {
     bool videoNew = false;
     LiveSnapshot snap;
     int page = 0x100, subShown = kAutoSub;
+    bool pickFirstPage = false;
+    std::string t42Path;
     bool reveal = false;
     std::string lastRecording;
     ULONGLONG startedAt = 0, recAt = 0;
@@ -208,12 +212,19 @@ struct CaptureWin : Window {
     void test_file(const std::string &path)
     {
         if (path.empty()) return;
-        // a teletext packet stream (.t42 / .t34 / .t33) is not a VBI recording: it goes to the decoder, pages and all,
-        // exactly as dropped on the main window or given on the command line
+        // Only the 625-line packet format can be replayed as WST here.
         std::string ext = path.size() > 4 ? path.substr(path.size() - 4) : path;
         for (auto &c : ext) c = (char)tolower((unsigned char)c);
-        if ((ext == ".t42" || ext == ".t34" || ext == ".t33") && open_recording_hook()) { open_recording_hook()(path); return; }
+        if ((ext == ".t34" || ext == ".t33") && open_recording_hook()) { open_recording_hook()(path); return; }
         stop();
+        if (ext == ".t42") {
+            std::string err;
+            if (!cap.openFile(path, err)) { set_status("Cannot play " + path + ": " + err); return; }
+            t42Path=path;
+            { std::lock_guard<std::mutex> lk(vmu); video = Image(); }
+            start(false);
+            return;
+        }
         // the layout as the recording's decoder finds it (several layouts share a file size: the NHK TBC u16 file
         // read as 8-bit samples was only noise): the saved results, else the decoder's format probe
         auto fmt = std::make_shared<VbiFormat>(VbiFormat::Unknown);
@@ -231,7 +242,12 @@ struct CaptureWin : Window {
             }
             DecodeResult r;
             std::string err;
-            if (resultsCached(path) && loadResults(path, r, err)) { *fmt = r.geom.format; return; }
+            if (resultsCached(path) && loadResults(path, r, err)) {
+                *fmt = r.geom.format;
+                if (*fmt == VbiFormat::Em28xx && !exists(*playPath + ".info") && confirmedPal18(*playPath))
+                    *fmt = VbiFormat::Cx23885Pal;
+                return;
+            }
             if (*playPath != path && resultsCached(*playPath) && loadResults(*playPath, r, err)) { *fmt = r.geom.format; return; }
             DecodeOptions opt;
             opt.probeOnly = true; opt.cancel = &pr.cancel;
@@ -259,7 +275,9 @@ struct CaptureWin : Window {
     void open_device()
     {
         stop();
+        bool wasT42 = cap.isT42();
         cap.close();
+        if (wasT42) SendMessageW(hwnd, WM_SIZE, 0, 0);
         int i = combo_sel(c_dev);
         combo_fill(c_input, {}, -1);
         if (i < 0 || i >= (int)devs.size()) { set_status("No capture card."); return; }
@@ -539,7 +557,8 @@ struct CaptureWin : Window {
         if (!cap.isOpen()) open_device();
         if (!cap.isOpen()) return;
         saveDir.clear();   // a new session: «Save pages» asks for a folder again
-        std::string file = record ? ask_file() : std::string();   // where to record; Cancel: watch only
+        std::string file = record && !cap.isT42() ? ask_file() : std::string();   // where to record; Cancel: watch only
+        cap.onPackets = [this](const uint8_t* p, size_t n, bool end) { dec.feedT42(p, n, end); };
         cap.onFrame = [this](const uint8_t *f) { dec.push(f, cap.geom().frameBytes()); };
         cap.onVideo = [this](const uint8_t *p, int w, int h, int stride) { picture(p, w, h, stride); };
         std::string err;
@@ -548,6 +567,7 @@ struct CaptureWin : Window {
         dec.enableLab(); dec.setGpu(gpuWanted);
         auto resetDecoder = [&] {
             dec.reset(cap.geom());
+            if (cap.isT42()) dec.indexIdent(t42Path);
             dec.setLineOffset(numShift);
             dec.setManual(false);
         };
@@ -564,21 +584,27 @@ struct CaptureWin : Window {
             if (!cap.run(err)) { set_status("Cannot start: " + err); return; }
         }
         if (!replay) resetDecoder();   // the capture card negotiates its geometry in run()
-        vbi_note();
-        if (replay) note = "test file: decoded as live; right click on a line to set its signal by hand";
+        if (!replay) vbi_note();
+        SendMessageW(hwnd, WM_SIZE, 0, 0);
+        pickFirstPage = replay;
+        pageListRow = 0;
+        refresh();
+        if (cap.isT42()) note.clear();
+        else if (replay) note = "test file: decoded as live; right click on a line to set its signal by hand";
         findsShown = 0; findsOpened = false; btOpened = false;
         update_epg_button(nullptr);
         startedAt = GetTickCount64();
         subShown = kAutoSub;
         set_text(b_start, "\xE2\x96\xA0  Stop");
         EnableWindow(b_watch, FALSE);
-        EnableWindow(b_rec, TRUE);
-        save_choice();
+        EnableWindow(b_rec, !cap.isT42());
+        if (!replay) save_choice();
         SetTimer(hwnd, 1, 200, nullptr);
         nextTunerPoll=0;
         SetTimer(hwnd, 2, 16, nullptr);
-        start_presenter();
-        if (!file.empty()) begin_record(file);
+        if (!replay) start_presenter();
+        if (cap.isT42()) set_status(cap.vbiInfo());
+        else if (!file.empty()) begin_record(file);
         else set_status("Not recording \xE2\x80\x94 press Record to write a file.");
     }
     void stop()
@@ -602,7 +628,7 @@ struct CaptureWin : Window {
             EnableWindow(b_decode, !lastRecording.empty());
             return;
         }
-        if (!cap.running()) return;
+        if (!cap.running() || cap.isT42()) return;
         std::string f = ask_file();
         if (!f.empty()) begin_record(f);
     }
@@ -781,6 +807,7 @@ struct CaptureWin : Window {
             bool ok = false;
             try {
                 if (parts.empty()) {
+                    export_ident(t42, path_join(out, "IDENT"));
                     ok = decodeFile(t42, opt, r, err);
                     if (ok) { Progress pr; exportResult(r, out, pr); }
                 } else {
@@ -788,6 +815,7 @@ struct CaptureWin : Window {
                     for (auto &pt : parts) {
                         DecodeResult rc;
                         std::string e;
+                        export_ident(pt.first, path_join(pt.second, "IDENT"));
                         if (decodeFile(pt.first, opt, rc, e)) { Progress pr; exportResult(rc, pt.second, pr); ok = true; r.slicerName = rc.slicerName; }
                         else if (err.empty()) err = e;
                     }
@@ -1147,6 +1175,7 @@ struct CaptureWin : Window {
     {
         bool unnumbered = p > kLiveUnnumbered && snap.pages.count(p) + std::count_if(snap.list.begin(), snap.list.end(), [&](const std::pair<int, int> &x) { return x.first == p; }) > 0;
         if (!unnumbered) { if (p < 0x100) p = 0x8FF; if (p > 0x8FF) p = 0x100; }
+        pickFirstPage = false;
         page = p; subShown = kAutoSub; showSelectedPage = true;
         if (edit) set_text(e_page, page > kLiveUnnumbered ? fmt("#%d", page - kLiveUnnumbered) : fmt("%03X", page));
         refresh();
@@ -1180,7 +1209,13 @@ struct CaptureWin : Window {
     }
     void refresh()
     {
-        dec.snapshot(snap, page, true);
+        dec.snapshot(snap, pickFirstPage ? -1 : page, true);
+        if (pickFirstPage && snap.firstReadable) {
+            pickFirstPage = false;
+            page = snap.firstReadable;
+            showSelectedPage = true;
+            set_text(e_page, fmt("%03X", page));
+        }
         InvalidateRect(hwnd, nullptr, FALSE);
     }
 
@@ -1199,7 +1234,7 @@ struct CaptureWin : Window {
     void paint(HDC dc, RECT rc)
     {
         HFONT f = font(hwnd), fb = font(hwnd, 10, true), fm = font(hwnd, 9, false, L"Consolas");
-        draw_video(dc);
+        if (!cap.isT42()) draw_video(dc);
         // VBI lines: every line a band of its own next to its label, sharp (each pixel is the mean of
         // its samples, no stretching between lines), levels stretched to the frame's range
         const VbiGeometry &g = snap.geom;
@@ -1208,6 +1243,7 @@ struct CaptureWin : Window {
         std::string info = L ? cap.vbiInfo() : std::string();
         std::string head = L ? fmt("%d VBI lines", L) + (info.empty() ? std::string() : "  \xC2\xB7  " + info) : "VBI lines";
         if (L) head += nData ? fmt("  \xC2\xB7  data read live on %d of them", nData) : std::string("  \xC2\xB7  no data line read yet");
+        if (cap.isT42()) head = cap.vbiInfo();
         text_out(dc, rLines.left, rLines.top, head, FG, fb);
         int top = rLines.top + S(hwnd, 22), labW = std::min(S(hwnd, 380), (int)(rLines.right - rLines.left) / 2);
         RECT ras{rLines.left, top, rLines.right - labW, rLines.bottom};
@@ -1269,7 +1305,25 @@ struct CaptureWin : Window {
                 if (lh >= S(hwnd, 10)) text_out(dc, ras.right + S(hwnd, 16), y + lh / 2 - S(hwnd, 7), t, dim ? DIM : live ? ACCENT2 : FG, fs);
             }
             RestoreDC(dc, saved);
-        } else fill(dc, ras, PANEL);
+        } else {
+            lineHits.clear();
+            if (cap.isT42()) {
+                const int x = rLines.left, dy = S(hwnd, 24);
+                const int64_t length = std::max<int64_t>(1, g.frames);
+                const int64_t pos = snap.frames ? (snap.frames-1) % length + 1 : 0;
+                text_out(dc, x, top, clock(pos*40) + " / " + clock(length*40) +
+                         fmt("     %.0f packets/s", snap.packetsPerSecond), ACCENT2, fb);
+                RECT bar{x, top + dy, rLines.right, top + dy + S(hwnd, 5)};
+                fill(dc, bar, PANEL);
+                bar.right = x + (LONG)((bar.right - x) * pos / length);
+                fill(dc, bar, ACCENT2);
+                if (top + 3*dy <= rLines.bottom)
+                    text_out(dc, x, top + 2*dy, fmt("%zu packets received    %zu rejected addresses",
+                             snap.packets, snap.badPackets), FG, fm);
+                if (top + 4*dy <= rLines.bottom)
+                    text_out(dc, x, top + 3*dy, "Select a page below or enter its number. Save pages exports the received stream.", MUTED, f);
+            } else fill(dc, ras, PANEL);
+        }
         // teletext page
         const LivePage *pg = shown_page();
         Rows rows;
@@ -1383,7 +1437,7 @@ struct CaptureWin : Window {
         s += fmt("   \xC2\xB7   teletext %.0f packets/s", snap.packetsPerSecond);
         // who reads the teletext lines: the graphics card once its channel model is learnt (seconds after the first
         // teletext lines), the processor before that or without a card
-        if (snap.packetsPerSecond > 0 || dec.gpuActive())
+        if (!cap.isT42() && (snap.packetsPerSecond > 0 || dec.gpuActive()))
             s += dec.gpuActive() ? fmt("   \xC2\xB7   on the graphics card (%lld frames)", (long long)dec.gpuFrames())
                  : gpuOn() ? std::string("   \xC2\xB7   on the processor until the graphics card has the channel model")
                            : std::string("   \xC2\xB7   on the processor (no graphics card with OpenCL)");
@@ -1535,10 +1589,19 @@ struct CaptureWin : Window {
             rPage = {rx, py, rx + std::min(rw, ph * 480 / 500), py + ph};
             rList = {rx, rPage.bottom + S(hwnd, 30), rc.right - p, bottom};
             rText = {p + vw + S(hwnd, 12), y, p + lw, y + vh};
+            EnableWindow(b_lines, !cap.isT42());
+            if (cap.isT42()) {
+                // Packet streams have neither video nor an analog raster.
+                // Use the full height for the page and put navigation at left.
+                rVideo = {};
+                rLines = {p, y, p + lw, ry - gap};
+                rList = {p, ry + ch + gap, p + lw, bottom};
+                rPage = {rx, py, rx + rw, bottom - S(hwnd, 28)};
+            }
             InvalidateRect(hwnd, nullptr, TRUE);
             return 0;
         }
-        case WM_VIDEO: videoPosted = false; paint_video(); return 0;
+        case WM_VIDEO: videoPosted = false; if (!cap.isFile()) paint_video(); return 0;
         case WM_DROPFILES: {
             HDROP dr = (HDROP)w;
             wchar_t p[MAX_PATH * 2] = {};
@@ -1573,6 +1636,7 @@ struct CaptureWin : Window {
             return 0;
         case WM_RBUTTONUP: {
             POINT pt{GET_X_LPARAM(l), GET_Y_LPARAM(l)};
+            if(cap.isT42()) return 0;
             if(PtInRect(&rVideo,pt) || (PtInRect(&rLines,pt) && pt.y<rLines.top+S(hwnd,22))){picturePanel();return 0;}
             for (auto &h : lineHits) if (PtInRect(&h.first, pt)) { line_menu(h.second, pt); break; }
             return 0;
@@ -1740,7 +1804,7 @@ struct CaptureWin : Window {
                 lastStatus.clear(); update_status();
                 break;
             }
-            case ID_TESTFILE: test_file(open_file(hwnd, "VBI recording to play live", {{"VBI recording", "*.vbi;*.tbc;*.flac"}, {"All files", "*.*"}})); break;
+            case ID_TESTFILE: test_file(open_file(hwnd, "Live playback", {{"VBI or teletext", "*.vbi;*.tbc;*.flac;*.t42"}, {"Teletext packets", "*.t42"}, {"All files", "*.*"}})); break;
             case ID_RECORD: toggle_record(); break;
             case ID_DECODE: decode_recording(); break;
             case ID_PREV: step_page(-1); break;

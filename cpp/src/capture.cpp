@@ -5,6 +5,8 @@
 // Fields are paired into frames in the layout of the capture chips' .vbi files (field 1 lines,
 // then field 2 lines), so the frames can be written as a recording and read by the decoder.
 #include "capture.h"
+#include "t42replay.h"
+#include "pal18.h"
 #include "legacy_bridge.h"
 #include "ui/util.h"
 #include <algorithm>
@@ -380,6 +382,7 @@ struct Capture::Impl {
     }
 
     // a .vbi file instead of a card
+    std::unique_ptr<T42Replay> t42;
     std::string filePath;
     VbiFormat fileFormat = VbiFormat::Unknown;
     std::thread fileThread;
@@ -392,6 +395,7 @@ struct Capture::Impl {
     }
     void playFile()
     {
+        if (t42) return t42->play(fileRun, nFields, nLoops, self->onPackets);
         VbiFile vf;
         std::string err;
         if (!vf.open(filePath, err, fileFormat)) return;
@@ -421,6 +425,7 @@ struct Capture::Impl {
     {
         stopFile();
         filePath.clear();
+        t42.reset();
         if (mc && running) mc->Stop();
         running = false; connected = false;
         stopDeviceAudio(); removeCardAudio();
@@ -761,9 +766,20 @@ bool Capture::isOpen() const { return d->cap != nullptr || !d->filePath.empty();
 bool Capture::isFile() const { return !d->filePath.empty(); }
 int64_t Capture::loops() const { return d->nLoops; }
 
+bool Capture::isT42() const { return d->t42 != nullptr; }
+
 bool Capture::openFile(const std::string& path, std::string& err, VbiFormat force)
 {
     close();
+    if (ends_with_i(path, ".t42")) {
+        auto stream = std::make_unique<T42Replay>();
+        if (!stream->open(path, err)) return false;
+        d->g = stream->geom; d->filePath = path; d->info = stream->info;
+        d->t42 = std::move(stream);
+        return true;
+    }
+    if (force == VbiFormat::Unknown && !exists(path + ".info") && confirmedPal18(path))
+        force = VbiFormat::Cx23885Pal;
     // the layout as the recording's decoder finds it: several chips share a file size (2с.vbi, SAA713x
     // PAL 1440 x 32, also fits CX23885 1440 x 24 with a part frame), and a wrong one rolls the lines
     VbiFormat fm = force;

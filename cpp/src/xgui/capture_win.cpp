@@ -25,6 +25,7 @@ struct LiveCaptureWin : Win {
     std::string statusMsg;
 
     int curPage = 0x100;
+    bool pickFirstPage = false;
     int curSub = 0;
     bool reveal = false;
     bool readAll = false;
@@ -83,13 +84,15 @@ struct LiveCaptureWin : Win {
             return;
         }
         inputs.clear();
-        startStream();
+        startStream(path);
     }
 
-    void startStream()
+    void startStream(const std::string& path = {})
     {
         dec.enableLab(); dec.reset(cap.geom());
+        if (cap.isT42()) dec.indexIdent(path);
         dec.setReadAll(readAll);
+        cap.onPackets = [this](const uint8_t* p, size_t n, bool end) { dec.feedT42(p, n, end); };
         const int fbytes = cap.geom().frameBytes();
         cap.onFrame = [this, fbytes](const uint8_t *frame) {
             dec.push(frame, fbytes);
@@ -100,6 +103,7 @@ struct LiveCaptureWin : Win {
             cap.close();
             return;
         }
+        pickFirstPage = cap.isFile();
         statusMsg = cap.vbiInfo();
     }
 
@@ -120,6 +124,8 @@ struct LiveCaptureWin : Win {
 
         Rows rows = lp.rows;
         if (snap.hasHeader && !rows.count(0)) rows[0] = snap.header;
+        if (snap.hasClock && rows.count(0)) for (int k = 0; k < 8; ++k)
+            if (snap.clock[k] >= 0x20) rows[0][32+k] = snap.clock[k];
         std::string cs = snap.charset.empty() ? "latin" : snap.charset;
         const Charset &t = charset_table(cs, lp.national);
         const Charset *t2 = (cs.rfind("cyr", 0) == 0 || cs == "greek" || cs == "hebrew" || cs == "arabic")
@@ -138,7 +144,8 @@ struct LiveCaptureWin : Win {
         if (now - flashAt > 0.5) { flashAt = now; flashOn = !flashOn; }
         if (cap.running() && now - lastSnapAt > 0.12) {
             lastSnapAt = now;
-            dec.snapshot(snap, curPage, true);
+            dec.snapshot(snap, pickFirstPage ? -1 : curPage, true);
+            if (pickFirstPage && snap.firstReadable) { curPage = snap.firstReadable; pickFirstPage = false; }
             renderCurrentPage();
         }
 
@@ -162,8 +169,8 @@ struct LiveCaptureWin : Win {
             if (ImGui::Button("Stop", ImVec2(px(80), 0))) stopCapture();
         }
         ImGui::SameLine();
-        if (ImGui::Button("Test .vbi file\xE2\x80\xA6")) {
-            open_file_dialog("Open .vbi recording for live replay", "vbi", [this](std::string p) {
+        if (ImGui::Button("Test file\xE2\x80\xA6")) {
+            open_file_dialog("Live VBI or T42 playback", "vbi;t42", [this](std::string p) {
                 if (!p.empty()) startFile(p);
             });
         }
@@ -258,7 +265,7 @@ struct LiveCaptureWin : Win {
         if (pageTex.t) {
             image_fit(pageTex, ImVec2(ImGui::GetContentRegionAvail().x, ImGui::GetContentRegionAvail().y - px(28)), 1.0);
         } else {
-            wrapped(MUTED, cap.running() ? "Waiting for teletext pages\xE2\x80\xA6" : "Select a V4L2 / DirectShow device or open a .vbi file, then press Start.");
+            wrapped(MUTED, cap.running() ? "Waiting for teletext pages\xE2\x80\xA6" : "Select a V4L2 / DirectShow device or open a .vbi or .t42 file.");
         }
         if (!snap.captions.empty()) wrapped(FG, "CC: " + snap.captions);
         ImGui::EndChild();
@@ -273,6 +280,7 @@ struct LiveCaptureWin : Win {
                                           ? fmt("#%d", kv.first - kLiveUnnumbered + 1)
                                           : fmt("%03X (%d)", kv.first, kv.second);
                     if (ImGui::Selectable(lbl.c_str(), kv.first == curPage)) {
+                        pickFirstPage = false;
                         curPage = kv.first;
                         curSub = 0;
                         dec.snapshot(snap, curPage, true);

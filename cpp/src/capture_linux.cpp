@@ -4,6 +4,8 @@
 //   - Linux DVB demux devices (/dev/dvb/adapterN/demux0) via <linux/dvb/dmx.h>
 //   - Replay of recorded .vbi files at TV frame rate (same interface as src/capture.cpp on Windows)
 #include "capture.h"
+#include "t42replay.h"
+#include "pal18.h"
 #include "ui/util.h"
 #include <algorithm>
 #include <atomic>
@@ -168,6 +170,7 @@ struct Capture::Impl {
 
     std::string devPath;
     int fd = -1;
+    std::unique_ptr<T42Replay> t42;
     VbiFile vf;
 
     VbiGeometry geom;
@@ -310,9 +313,21 @@ bool Capture::open(int index, std::string& err)
 #endif
 }
 
+bool Capture::isT42() const { return d->t42 != nullptr; }
+
 bool Capture::openFile(const std::string& path, std::string& err, VbiFormat force)
 {
     close();
+    if (ends_with_i(path, ".t42")) {
+        auto stream = std::make_unique<T42Replay>();
+        if (!stream->open(path, err)) return false;
+        d->geom = stream->geom; d->vbiInfoStr = stream->info;
+        d->opened = d->isFile = true;
+        d->t42 = std::move(stream);
+        return true;
+    }
+    if (force == VbiFormat::Unknown && !exists(path + ".info") && confirmedPal18(path))
+        force = VbiFormat::Cx23885Pal;
     if (!d->vf.open(path, err, force)) return false;
     d->geom = d->vf.geom();
     d->isFile = true;
@@ -333,6 +348,7 @@ void Capture::close()
     if (d->fd >= 0) { ::close(d->fd); d->fd = -1; }
 #endif
     d->vf.close();
+    d->t42.reset();
     d->opened = false;
     d->isFile = false;
     d->isDvb = false;
@@ -436,6 +452,7 @@ bool Capture::run(std::string& err)
 
     if (d->isFile) {
         d->th = std::thread([this]() {
+            if (d->t42) return d->t42->play(d->run, d->fields, d->loops, onPackets);
             const double fps = d->geom.pal ? 25.0 : (30000.0 / 1001.0);
             const auto period = std::chrono::microseconds((int64_t)(1e6 / fps));
             std::vector<uint8_t> buf;

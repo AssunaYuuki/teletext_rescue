@@ -19,6 +19,7 @@
 #include "project.h"
 #include "ttpages.h"
 #include "teletext.h"
+#include "nabts/printdocs.h"
 #include <array>
 #include <uxtheme.h>
 #include <windowsx.h>
@@ -73,7 +74,7 @@ int bar_hit(RECT r, size_t n, POINT p, HWND ref)
 namespace {
 enum {
     ID_SEARCH = 100, ID_LIST, ID_SAVE, ID_EXPORT, ID_UNDO, ID_OPENHTML, ID_TAB_PAGE, ID_TAB_QUAL, ID_SQUASH, ID_WORDS, ID_VSQUASH,
-    ID_PREV, ID_PNUM, ID_NEXT, ID_VPREV, ID_VNEXT, ID_REVEAL, ID_TV, ID_CODES, ID_PENCIL,
+    ID_PREV, ID_PNUM, ID_NEXT, ID_VPREV, ID_VNEXT, ID_REVEAL, ID_TV, ID_CODES, ID_IDENT, ID_PENCIL,
     ID_KEY0 = 130, ID_ACT0 = 140, ID_PAL0 = 160, ID_PAL2_0 = 180, ID_QLIST = 200,
     M_SAVE = 1000, M_EXPORT, M_EXPORT_FULL, M_EXPORT_SRT, M_PNG, M_OPEN_FOLDER, M_CLOSE, M_SQUASH, M_WORDS, M_VSQUASH, M_ORIGINAL_VERSIONS,
     M_CS0 = 1200, M_CS2_0 = 1300,
@@ -108,8 +109,10 @@ struct TeletextWin : Window {
     Json quality;
     HMENU menu = nullptr, csmenu = nullptr, tools_menu = nullptr;
     bool original_versions = false;
+    std::map<std::string, IdentPageView> ident_views;
+    std::map<std::string, std::vector<Version>> ident_versions;
     HWND b_save, b_export, b_undo, b_html, b_squash, b_vsquash, b_words, msg, search, hint, list, tab_page, tab_qual;
-    HWND b_prev, pnum, b_next, b_vprev, vinfo, b_vnext, c_reveal, c_tv, c_codes, note;
+    HWND b_prev, pnum, b_next, b_vprev, vinfo, b_vnext, c_reveal, c_tv, c_codes, c_ident, note;
     Screen screen; Chart chart;
     HWND keys_l, keys[5], keys_hint, acts[6], pal[14], pal_l1, pal_l2, pal2[7], c_pencil, stat, help;
     bool stroke = false, stroke_saved = false;   // a pencil stroke goes on (one undo step for all of it)
@@ -157,7 +160,7 @@ struct TeletextWin : Window {
         tab_page = button(hwnd, ID_TAB_PAGE, "Page"); tab_qual = button(hwnd, ID_TAB_QUAL, "Tape quality");
         b_prev = button(hwnd, ID_PREV, "\xE2\x97\x80 page"); pnum = edit(hwnd, ID_PNUM, "", ES_CENTER); b_next = button(hwnd, ID_NEXT, "page \xE2\x96\xB6");
         b_vprev = button(hwnd, ID_VPREV, "\xE2\x97\x80"); vinfo = label(hwnd, "", 0, SS_CENTER | SS_CENTERIMAGE | SS_ENDELLIPSIS); b_vnext = button(hwnd, ID_VNEXT, "\xE2\x96\xB6");
-        c_reveal = button(hwnd, ID_REVEAL, "concealed text", BTN_CHECK); c_tv = button(hwnd, ID_TV, "as on a TV screen", BTN_CHECK); c_codes = button(hwnd, ID_CODES, "show control codes", BTN_CHECK);
+        c_reveal = button(hwnd, ID_REVEAL, "concealed text", BTN_CHECK); c_tv = button(hwnd, ID_TV, "as on a TV screen", BTN_CHECK); c_codes = button(hwnd, ID_CODES, "show control codes", BTN_CHECK); c_ident = button(hwnd, ID_IDENT, "IDENT view", BTN_CHECK); ShowWindow(c_ident, SW_HIDE);
         note = label(hwnd, ""); set_label_colour(note, ACCENT);
         Window::register_class(L"TRTtScreen", brBG);
         screen.app = this;
@@ -187,6 +190,7 @@ struct TeletextWin : Window {
     std::vector<HWND> page_ctrls()
     {
         std::vector<HWND> v = {b_prev, pnum, b_next, b_vprev, vinfo, b_vnext, c_reveal, c_tv, c_codes, note, screen.hwnd, keys_l, keys_hint, stat, help, pal_l1, pal_l2, c_pencil};
+        if (!ident_views.empty()) v.push_back(c_ident);
         for (auto h : keys) v.push_back(h);
         for (auto h : acts) v.push_back(h);
         for (auto h : pal) v.push_back(h);
@@ -249,6 +253,7 @@ struct TeletextWin : Window {
             place(b_vprev, S(hwnd, 34)); place(vinfo, std::min(S(hwnd, 380), std::max(S(hwnd, 200), rw - (x - rx) - S(hwnd, 50))), bh); place(b_vnext, S(hwnd, 34));
             y += bh + S(hwnd, 4); x = rx;
             place(c_reveal, tw(c_reveal) + S(hwnd, 6)); place(c_tv, tw(c_tv) + S(hwnd, 6)); place(c_codes, tw(c_codes) + S(hwnd, 6));
+            if (!ident_views.empty()) place(c_ident, tw(c_ident) + S(hwnd, 6));
             MoveWindow(note, x + S(hwnd, 8), y + S(hwnd, 5), std::max(0, rx + rw - x - S(hwnd, 8)), S(hwnd, 20), TRUE);
             y += bh + S(hwnd, 4);
             int bottom_h = hk + ha + hp + h2 + S(hwnd, 44) + S(hwnd, 6);
@@ -283,6 +288,19 @@ struct TeletextWin : Window {
         catch (std::exception &e) { status(e.what()); return false; }
         projDir = path;
         P = np; has_project = true; pages = pg; edited = ed; dirty = false; undo.clear(); full_cache.clear();
+        ident_views = ident_formatted_pages(P.stream);
+        ident_versions.clear();
+        for (auto &kv : ident_views) {
+            auto &vec = ident_versions[kv.first];
+            for (size_t i = 0; i < kv.second.subpages.size(); i++) {
+                Version v;
+                v.rows = kv.second.subpages[i];
+                vec.push_back(std::move(v));
+            }
+        }
+        set_checked(c_ident, !ident_views.empty());
+        ShowWindow(c_ident, !ident_views.empty() && !tab_quality ? SW_SHOW : SW_HIDE);
+        layout();
         ids.clear(); for (auto &kv : pages) ids.push_back(kv.first);
         cur = pages.count("100") ? "100" : ids[0]; ver = 0; cursor_r = 1; cursor_c = 0; kpage.clear();
         std::string lvl = P.detected_level();
@@ -314,12 +332,14 @@ struct TeletextWin : Window {
         struct It { std::string p, title, note; int tx; size_t nv; };
         std::vector<It> items;
         for (auto &p : ids) {
-            Page &pg = pages[p]; std::string title = P.page_title(pg, p);
+            Page &pg = pages[p];
+            bool useIdent = !ident_views.empty() && checked(c_ident) && ident_views.count(p);
+            std::string title = useIdent ? ident_views[p].title : P.page_title(pg, p);
             if (!f.empty() && p.find(f) == std::string::npos && lower(title).find(f) == std::string::npos) continue;
-            std::string nt = P.page_level(pg, pg.versions.empty() ? nullptr : &pg.versions[0]);
-            if (pg.ex.boxed) nt += " \xC2\xB7 service";
+            std::string nt = useIdent ? "IDENT" : P.page_level(pg, pg.versions.empty() ? nullptr : &pg.versions[0]);
+            if (!useIdent && pg.ex.boxed) nt += " \xC2\xB7 service";
             if (pg.deleted) nt = "deleted";
-            items.push_back({p, title, nt, pg.ex.tx, pg.versions.size()});
+            items.push_back({p, title, nt, pg.ex.tx, useIdent ? ident_versions[p].size() : pg.versions.size()});
         }
         std::stable_sort(items.begin(), items.end(), [&](const It &a, const It &b) {
             if (sort_key == "t") return a.title < b.title;
@@ -360,9 +380,11 @@ struct TeletextWin : Window {
 
     // ---------------------------------------------------------------- navigation and view
     Page &page() { return pages[cur]; }
-    bool assembled_view() { return !original_versions && page().versions.size() > 1; }
+    bool ident_active() const { return !ident_views.empty() && checked(c_ident) && ident_versions.count(cur); }
+    bool assembled_view() { return !ident_active() && !original_versions && page().versions.size() > 1; }
     const std::vector<Version> &versions()
     {
+        if (ident_active()) return ident_versions[cur];
         Page &pg = page();
         if (!assembled_view()) return pg.versions;
         auto it = full_cache.find(cur);
@@ -389,6 +411,7 @@ struct TeletextWin : Window {
     const Version &snap() { auto &V = versions(); return V[std::min(ver, V.size() - 1)]; }
     bool editable()
     {
+        if (ident_active()) { status("Uncheck IDENT view to edit raw teletext rows"); return false; }
         if (!assembled_view()) return true;
         status("Choose Tools > Edit original versions to edit this page");
         return false;
@@ -396,6 +419,10 @@ struct TeletextWin : Window {
     Image current_image()
     {
         const Version &s = snap(); Page &pg = page();
+        if (ident_active()) {
+            RenderOpts o; o.reveal = checked(c_reveal); o.flash_on = flash_on; o.tv = checked(c_tv); o.codes = checked(c_codes);
+            return render_teletext(s.rows, charset_table("latin", 0), nullptr, nullptr, o, &last_flash, &last_box);
+        }
         const Charset &t = P.table(&pg, &s);
         Over x = P.fitted(s.rows, P.overlay(pg, &s), t);
         RenderOpts o; o.reveal = checked(c_reveal); o.flash_on = flash_on; o.tv = checked(c_tv); o.codes = checked(c_codes); o.cursor_r = cursor_r; o.cursor_c = cursor_c; o.l25 = P.l25(pg, &s);
@@ -412,7 +439,8 @@ struct TeletextWin : Window {
         set_text(pnum, cur);
         Page &pg = page();
         Page view = pg; view.versions = versions();
-        set_text(vinfo, P.version_label(view, std::min(ver, view.versions.size() - 1)));
+        if (ident_active()) set_text(vinfo, fmt("IDENT %zu/%zu  \xC2\xB7  %s", std::min(ver, view.versions.size() - 1) + 1, view.versions.size(), ident_views[cur].title.c_str()));
+        else set_text(vinfo, P.version_label(view, std::min(ver, view.versions.size() - 1)));
         if (!last_box && checked(c_tv)) status("this page has no boxes \xE2\x80\x94 on a TV screen its text is not shown");
         const Version &s = snap();
         std::string plvl = P.page_level(pg, &s);
@@ -904,6 +932,7 @@ struct TeletextWin : Window {
             case ID_PREV: step(-1); break; case ID_NEXT: step(1); break;
             case ID_VPREV: step_ver(-1); break; case ID_VNEXT: step_ver(1); break;
             case ID_REVEAL: case ID_TV: case ID_CODES: draw(); break;
+            case ID_IDENT: ver = 0; fill_list(); select_in_list(); draw(); break;
             case ID_PENCIL: status(checked(c_pencil) ? "pencil: left button draws the mosaic pixels in its colour (the M buttons choose it, Ctrl+click or the middle button takes it from the page), right button erases anything; Ctrl+Z undoes a stroke" : "pencil off: click a character and type"); SetFocus(screen.hwnd); break;
             case M_ORIGINAL_VERSIONS:
                 original_versions = !original_versions;

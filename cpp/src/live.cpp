@@ -5,6 +5,7 @@
 //   Line kinds: valid teletext packets or 608 pairs name a line; otherwise the clock rate the
 //   zero crossings lock to (zc_coherence of the original program's probe).
 #include "live.h"
+#include "nabts/printdocs.h"
 #include "tvtime.h"
 #include "teleinf_analog.inc"
 #include "lab.h"
@@ -30,6 +31,7 @@ namespace legacy {
 #include <atomic>
 #include <thread>
 #include <cerrno>
+#include <sstream>
 #ifdef _WIN32
 #include <io.h>
 #else
@@ -629,6 +631,7 @@ void LiveDecoder::reset(const VbiGeometry& g)
     lineStats_.clear();
     last_.clear();
     pages_.clear();
+    identIndex_.clear();
     pageTx_.clear();
     pending_.clear();
     session_.clear();
@@ -637,6 +640,10 @@ void LiveDecoder::reset(const VbiGeometry& g)
     for (auto& m : lineForce_) m = 0;
     for (int& o : open_) o = -1;
     rowOrder_ = {};
+    hasClock_ = false;
+    std::fill_n(clock_, 8, 0);
+    std::fill_n(openIdent_, 8, false);
+    std::fill_n(identLineUntil_, 64, 0);
     hasHeader_ = false; service_.clear(); cc_.clear(); charset_.clear(); charsetAt_ = -1000;
     ccTextMode_[0] = ccTextMode_[1] = false; ccChan_ = 0;
     ccTrigBuf_[0].clear(); ccTrigBuf_[1].clear(); liveTriggers_.clear();
@@ -867,18 +874,7 @@ void LiveDecoder::feedAt(const uint8_t* frame, int64_t sourceFrame)
     if (frames_ - probeAt_ >= 125 && ring_.size() >= 100 && !probing_) startProbe();
     for (int l = 0; l < L; l++) {
         if (out[l].wst) {
-            packet(out[l].pk);
-            epg_.guidePacket(out[l].pk);
-            session_.insert(session_.end(), out[l].pk, out[l].pk + 42);
-            chanPackets_.insert(chanPackets_.end(), out[l].pk, out[l].pk + 42);
-            if (t42_ && fwrite(out[l].pk, 1, 42, t42_) == 42) t42Packets_++;
-            if (raw_) fwrite(out[l].pk, 1, 42, raw_);
-            bt_.packet(out[l].pk, frames_);
-            td_.packet(out[l].pk);
-            teledata_.packet(out[l].pk);
-            euro_.packet(out[l].pk, frames_);
-            ts_.packet(out[l].pk);
-            its_.packet(out[l].pk, frames_, l);
+            receiveWst(out[l].pk, l);
         } else if (out[l].raw) {
             if (raw_) fwrite(out[l].rpk, 1, 42, raw_);
             epg_.guidePacket(out[l].rpk);
@@ -1026,6 +1022,46 @@ void LiveDecoder::feedAt(const uint8_t* frame, int64_t sourceFrame)
         st.force = lineForce_[l];
         st.vitc = l < 64 && vitcAt_[l] > 0 && frames_ - vitcAt_[l] < 25 ? vitcText_[l] : std::string();
     }
+    updateCharset();
+}
+
+// Called with mu_ held for both the slicer and direct packet playback.
+void LiveDecoder::receiveWst(const uint8_t* p, int line)
+{
+    packet(p, true, line);
+    epg_.guidePacket(p);
+    session_.insert(session_.end(), p, p + 42);
+    chanPackets_.insert(chanPackets_.end(), p, p + 42);
+    if (t42_ && fwrite(p, 1, 42, t42_) == 42) t42Packets_++;
+    if (raw_) fwrite(p, 1, 42, raw_);
+    bt_.packet(p, frames_);
+    td_.packet(p);
+    teledata_.packet(p);
+    euro_.packet(p, frames_);
+    ts_.packet(p);
+    its_.packet(p, frames_, line);
+}
+
+void LiveDecoder::feedT42(const uint8_t* data, size_t bytes, bool endOfStream)
+{
+    std::lock_guard<std::mutex> lk(mu_);
+    for (size_t i = 0; i + 42 <= bytes; i += 42) {
+        const auto p = data + i;
+        if (!p[0] && !p[1] && std::all_of(p+2, p+42, [](uint8_t c) { return !c; })) continue;
+        if (!usable(p)) { ++bad_; continue; }
+        teleinf_.packet(p, frames_);
+        receiveWst(p, -1);
+    }
+    if (endOfStream) for (int m = 0; m < 8; ++m) closePage(m);
+    ++frames_;
+    if (frames_ % 25 == 0) chanTick();
+    rate_.push_back({frames_, packets_});
+    if (rate_.size() > 50) rate_.erase(rate_.begin());
+    updateCharset();
+}
+
+void LiveDecoder::updateCharset()
+{
     if (frames_ - charsetAt_ >= 50 && !pages_.empty()) {   // every 2 s: words of all pages decide Latin / Cyrillic
         charsetAt_ = frames_;
         std::vector<const u8*> rows;
@@ -1633,7 +1669,7 @@ LiveVps LiveDecoder::vpsInfo()
     return v;
 }
 
-void LiveDecoder::packet(const uint8_t* p, bool identifyFromHeader)
+void LiveDecoder::packet(const uint8_t* p, bool identifyFromHeader, int line)
 {
     using ham::fix;
     int a = fix[p[0]], b = fix[p[1]];
@@ -1645,12 +1681,28 @@ void LiveDecoder::packet(const uint8_t* p, bool identifyFromHeader)
         // "correct" to 7 - so only a header whose page number and subcode read exactly is taken (as pagebuild)
         bool hdr = row == 0;
         for (int k = 2; k < 8 && hdr; k++) hdr = ham::dec[p[k]] >= 0;
-        if (!hdr) return;
+        if (!hdr) { if (g_.linesPerFrame == 0) { --packets_; ++bad_; } return; }
     }
     if (row == 0) {
         int pu0 = fix[p[2]], pt0 = fix[p[3]];
         bool hexPage = (pu0 >= 10 || pt0 >= 10);
-        if (identifyFromHeader && !hexPage) {
+        // Channel 4 IDENT inserts its own serial headers among ORACLE
+        // packets. A control byte followed by a hidden counter distinguishes
+        // this service from a normal title containing the word IDENT.
+        int match = 0;
+        for (int i = 0; i < 5; ++i) match += (p[14+i] & 127) == "IDENT"[i];
+        const bool ident = match >= 3 && (p[24] & 127) == 0x18 && (p[19] & 127) < 8;
+        if (ident) {
+            // Short English listings and tabular data give unreliable language votes.
+            charset_ = "latin";
+            charsetAt_ = frames_;
+            if (line >= 0 && line < 64) {
+                identLineUntil_[line] = frames_ + 250;
+                if (g_.linesPerFrame > 0 && g_.linesPerFrame <= 64)
+                    identLineUntil_[(line + g_.linesPerFrame / 2) % g_.linesPerFrame] = frames_ + 250;
+            }
+        }
+        if (identifyFromHeader && !hexPage && !ident) {
             std::string text;
             for (int k = 10; k < 42; k++) text += oddParity(p[k]) ? (char)((p[k] & 0x7F) < 0x20 ? ' ' : (p[k] & 0x7F)) : '?';
             std::string st = headerStation(text, -1), code = st.empty() ? "" : "H:" + squeeze(st);
@@ -1679,9 +1731,12 @@ void LiveDecoder::packet(const uint8_t* p, bool identifyFromHeader)
         // page number and subcode exactly: a corrected digit on tape is often another page's
         for (int k = 0; k < 8; k++) h[k] = k < 6 ? ham::dec[p[2 + k]] : fix[p[2 + k]];
         bool serial = h[7] >= 0 && (h[7] & 1);
-        rowOrder_.header(m, serial);
-        if (serial) for (int k = 0; k < 8; k++) closePage(k);
-        else closePage(m);
+        rowOrder_.header(m, serial && !ident);
+        for (int k = 0; k < 8; k++)
+            if (k == m || (serial && !ident && !openIdent_[k])) closePage(k);
+        openIdent_[m] = ident;
+        identSchedule_[m] = ident && h[6] == 6; // update + interrupted sequence
+        if (ident && h[6] >= 0 && (h[6] & 8)) return; // C10 inhibits display
         // the clock goes on with every header (also time filling ones), as on a TV: each character from its last clean reading
         for (int k = 32; k < 40; k++) if (oddParity(p[2 + k])) { clock_[k - 32] = p[2 + k] & 0x7F; hasClock_ = true; }
         if (h[0] < 0 || h[1] < 0 || h[0] > 9 || h[1] > 9) return;   // time filling / hex pages
@@ -1728,6 +1783,9 @@ void LiveDecoder::packet(const uint8_t* p, bool identifyFromHeader)
     }
     if (row <= 24) {
         if (open_[m] < 0) return;
+        // Do not attach rows of the independent service to an ORACLE
+        // page of the same magazine after a missing header.
+        if (line >= 0 && line < 64 && identLineUntil_[line] > frames_ && !openIdent_[m]) return;
         LivePage& pg = pages_[open_[m]][openSub_[m]];
         auto put = [&](int rw, const uint8_t* q) {
             auto at = pg.rows.find(rw);
@@ -1739,6 +1797,31 @@ void LiveDecoder::packet(const uint8_t* p, bool identifyFromHeader)
             }
             pg.frame = frames_;
         };
+        // IDENT sends sparse patches, sometimes out of order. A binary
+        // or badly damaged row must not overwrite the readable display.
+        if (openIdent_[m]) {
+            if (parityBad(p) > 6) return;
+            // Directory entries have a fixed page column. Reject stray file rows.
+            if (!pg.sub && (pg.number & 15)==0 && row!=1 && row!=5 && row!=6) {
+                int x=pg.number==0x100?4:1;
+                for (int j=x;j<x+3;++j) if (!std::isdigit(p[j+2]&127)) return;
+            }
+            if (pg.sub==1 && pg.rows.count(0) && ident_kind(pg.rows.at(0))==IdentKind::Screen &&
+                row!=6 && row!=8) { closePage(m); return; }
+            if (identSchedule_[m]) {
+                // A missing print-page header can leave its plain tabular
+                // data between the double-height schedule rows.
+                const int x = p[2] & 127, y = p[3] & 127;
+                if (x != 0x0d && y != 0x0d && x != 0x14 &&
+                    !std::all_of(p+2, p+42, [](uint8_t c) { return (c & 127) == ' '; })) return;
+            }
+            put(row, p);
+            // IDENT pads the current item's duration with NULs. Display
+            // spaces here so the trailing countdown retains its colour.
+            if (row==2 && (pg.number&255)==1 && pg.rows[2][4]==':' && pg.rows[2][7]==':')
+                for (auto& c:pg.rows[2]) if (!c) c=' ';
+            return;
+        }
         rowOrder_.row(m, row);
         if (rowOrder_.descending()) {
             if (openRow_[m] > 0 && openRow_[m] < 8 && row >= 18 && pg.rows.size() > 6 && !pg.rows.count(row)) {
@@ -1970,6 +2053,29 @@ void LiveDecoder::closePage(int m)
     if (it == subs.end()) return;
     LivePage t = it->second;
     subs.erase(it);
+    if (openIdent_[m]) {
+        // The clock, countdown and running order change in place. Retain
+        // omitted rows until erase, without voting different seconds together.
+        if (t.rows.size() == 1 && !openErase_[m]) {
+            if (subs.empty()) pages_.erase(pn);
+            return;
+        }
+        LivePage& pg = subs[t.sub];
+        if (openErase_[m] || !pg.number) pg = t;
+        else {
+            for (const auto& [r, row] : t.rows) {
+                auto [dest, added] = pg.rows.try_emplace(r, row);
+                if (!added) for (int i = 0; i < 40; ++i)
+                    if (!(t.bad[r] & (1ull << i))) dest->second[i] = row[i];
+            }
+            pg.frame = t.frame;
+            pg.errors = t.errors;
+            pg.national = t.national;
+            pg.level = std::max(pg.level, t.level);
+        }
+        pg.tx = ++pageTx_[pn];
+        return;
+    }
     int rows = textRows(t);
     // a header with no text after it (the next page's header came at once) is no transmission
     if (!rows && !subs.empty()) return;
@@ -2114,7 +2220,8 @@ void LiveDecoder::closePage(int m)
 
 std::vector<uint8_t> liveReadTeletext(const std::string& path, const VbiGeometry& g, int64_t frames, bool gpu,
                                       const std::function<void(double, const std::string&)>& progress,
-                                      const std::atomic<bool>* cancel, LiveReadStats& st, int64_t first)
+                                      const std::atomic<bool>* cancel, LiveReadStats& st, int64_t first,
+                                      const std::vector<bool>* allowedLines)
 {
     std::vector<uint8_t> out;
     st = LiveReadStats();
@@ -2142,6 +2249,7 @@ std::vector<uint8_t> liveReadTeletext(const std::string& path, const VbiGeometry
     for (int i = 0; i < S; i++) {
         int64_t f = frames * i / S;
         for (int l = 0; l < L; l++) {
+            if (allowedLines && l < (int)allowedLines->size() && !(*allowedLines)[l]) continue;
             readLine(f, l, y.data());
             auto r = learn.decode(y.data(), n, 0, far, 0.5);
             if (r.data.size() == 42 && ham::dec[r.data[0]] >= 0 && ham::dec[r.data[1]] >= 0 && parityBad(r.data.data()) <= 6) offs[l].push_back(r.off);
@@ -2790,6 +2898,17 @@ void LiveDecoder::cc(int a, int b)
     if (cc_.size() > 4000) cc_.erase(0, cc_.size() - 3000);
 }
 
+namespace {
+IdentKind pageKind(const LivePage& p)
+{
+    auto it = p.rows.find(0);
+    return it == p.rows.end() ? IdentKind::Other : ident_kind(it->second);
+}
+
+}
+void identPreview(int pn, std::map<int, LivePage>& subs,
+                  const std::map<int, std::map<int,LivePage>>& source);
+
 void LiveDecoder::snapshot(LiveSnapshot& s, int page, bool listAllPages)
 {
     std::lock_guard<std::mutex> lk(mu_);
@@ -2838,9 +2957,23 @@ void LiveDecoder::snapshot(LiveSnapshot& s, int page, bool listAllPages)
     }
     s.list.clear();
     s.pages.clear();
+    s.firstReadable = 0;
+    int bestRows = 0;
     std::map<int, int> receivedPages;
     auto listPages = [&](const auto &pages) {
         for (const auto &entry : pages) {
+            if (page < 0) for (const auto& sub : entry.second) {
+                int rows = textRows(sub.second);
+                // Let the first schedule arrive before locking file playback
+                // onto a printer block or the other service's page 201.
+                const auto kind = pageKind(sub.second);
+                if (kind != IdentKind::Other) {
+                    if (entry.first == 0x101 && rows) rows += 100;
+                    else if (frames_ < 75) continue;
+                    else if (kind == IdentKind::Screen && rows) rows += 30;
+                }
+                if (rows > bestRows) { s.firstReadable = entry.first; bestRows = rows; }
+            }
             int n = (int)entry.second.size();
             if (n > 1 && entry.second.count(kLiveReceiving)) n--;
             receivedPages[entry.first] = std::max(receivedPages[entry.first], n);
@@ -2853,6 +2986,7 @@ void LiveDecoder::snapshot(LiveSnapshot& s, int page, bool listAllPages)
     };
     listPages(pages_);
     const Store *archived = nullptr;
+    if (page < 0) page = s.firstReadable;
     auto current = pages_.find(page);
     if (listAllPages) {
         // The window shows page numbers without a channel selector. Use another store only
@@ -2866,9 +3000,19 @@ void LiveDecoder::snapshot(LiveSnapshot& s, int page, bool listAllPages)
                 archived = &store.second;
         }
     }
+    for (const auto& [pn,subs]:identIndex_) receivedPages[pn]=(int)subs.size();
+    if (!page && frames_>=75 && !identIndex_.empty()) page=s.firstReadable=identIndex_.begin()->first;
     s.list.assign(receivedPages.begin(), receivedPages.end());
     if (archived) s.pages[page] = archived->pages.at(page);
     else if (current != pages_.end()) s.pages[page] = current->second;
+    if (auto indexed=identIndex_.find(page); indexed!=identIndex_.end()) {
+        s.pages[page]=indexed->second;
+        for (auto& [key,pg]:s.pages[page]) pg.frame=frames_;
+    } else if (auto selected = s.pages.find(page); selected != s.pages.end()) {
+        identPreview(page,selected->second,archived ? archived->pages : pages_);
+        if (!selected->second.empty() && selected->second.begin()->second.counter && pageKind(selected->second.begin()->second)!=IdentKind::Other)
+            for (auto& item : s.list) if (item.first==page) item.second=(int)selected->second.size();
+    }
     s.header = header_; s.hasHeader = hasHeader_;
     memcpy(s.clock, clock_, sizeof clock_); s.hasClock = hasClock_ && !archived;
     // VPS / WSS (voted in voteCodes), shown while they come

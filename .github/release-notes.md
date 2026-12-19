@@ -1,5 +1,15 @@
-**Windows 10/11:** `TeletextRescue-Setup-v1.7.8.exe` (64-bit) or `TeletextRescue-Setup-v1.7.8-x86.exe` (32-bit). Portable builds are available in `TeletextRescue-windows-x64.zip` and `TeletextRescue-windows-x86.zip`.
+**Windows 10/11:** `TeletextRescue-Setup-v1.7.9.exe` (64-bit) or `TeletextRescue-Setup-v1.7.9-x86.exe` (32-bit). Portable builds are available in `TeletextRescue-windows-x64.zip` and `TeletextRescue-windows-x86.zip`.
 **Linux** (x86_64, ARM64, x86) and **macOS** (Apple Silicon and Intel in one app): the program with windows (`TeletextRescue`, `Teletext Rescue.app`) and `trcli`. On macOS the first time: right click → Open, or `xattr -dr com.apple.quarantine "Teletext Rescue.app" trcli`.
+
+### What is new in 1.7.9
+
+- **Channel 4 / Broadcast IDENT Support (`identview.cpp`, `printdocs.cpp`, `t42replay.h`)**:
+  - Full **`.t42` live playback** (`T42Replay`) with automatic broadcast-clock slot-rate detection in Live mode (`TeletextRescue`, `TeletextRescueX`, `trcli --replay`) and `trcli --ident <stream.t42> <dir>` CLI export.
+  - **Formatted IDENT view** directly inside both **Live** and the **Teletext** editor window (`IDENT view` toggle, enabled automatically for IDENT projects): clean `DIRECTORY` (`FULL INDEX`, section indexes), programme `LISTINGS`, `ALLOCATION` summaries, `PRINT TEXT` documents, and `DATA` reception maps, with readable titles in the page list.
+  - Automatic `IDENT/` export (decoded `print/*.txt` documents, `101.txt`/`SCHED*.TXT` schedule snapshots, and raw `data/*.bin` + `rows.csv`) during both Live `Save pages` and standard decoding/export.
+- **View VBI Lines — Per-Line Enable / Disable Checkboxes & Strict Filtering**:
+  - Added 1-click `[✓]` / `[ ]` checkboxes next to every VBI line in **View VBI lines**, visual dimming/strikethrough for disabled lines, live enabled-line count on the **Decode** button, and quick menu actions (`Read ONLY this line`, `Disable all lines`, `Enable all lines`).
+  - Fixed `liveTeletext` (`liveReadTeletext`), WSS 525 / CGMS-A, and Extra VBI passes so lines disabled in **View VBI lines** (`LineForce::None`) are strictly skipped by every decoder.
 
 ### What is new in 1.7.8
 
