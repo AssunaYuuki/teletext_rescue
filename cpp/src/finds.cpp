@@ -650,7 +650,9 @@ std::vector<Find> findsCompute(const DecodeResult& r, const FindStatus& status)
                 return 0;
             return 1;
         };
-        BtCatalog c = btCatalogOf(t42, trust(t42));
+        // 525 lines (USA): the European and Russian file services were never sent there, what looks like one is chance
+        const bool usa = ends_with_i(r.path, ".t34") || r.teletext.system.rfind("525-line", 0) == 0;
+        BtCatalog c = usa ? BtCatalog() : btCatalogOf(t42, trust(t42));
         // the same transmission in other recordings next to this one (the tape played again): their copies of
         // the blocks fill the rows this one lost. A recording's live packets (.raw.t42) and the decoder's stream
         // are read both
@@ -684,11 +686,11 @@ std::vector<Find> findsCompute(const DecodeResult& r, const FindStatus& status)
                 w += (w.empty() ? "lines " : ", ") + fmt("%d", li.lineNo) + (li.field == 2 ? "/f2" : "");
         // the files: next to the teletext folder of the results
         std::string dir = !r.teletext.project.empty() ? path_join(dirname(r.teletext.project), "biznestext_files") : stem + "_biznestext_files";
-        addBtFinds(out, c, (w.empty() ? "teletext lines" : w) + (merged.empty() ? "" : "; with " + merged), dir, status);
+        if (!usa) addBtFinds(out, c, (w.empty() ? "teletext lines" : w) + (merged.empty() ? "" : "; with " + merged), dir, status);
         addTtDataFinds(out, ttDataPagesOf(t42), w.empty() ? "teletext lines" : w);
         std::string tddir = !r.teletext.project.empty() ? path_join(dirname(r.teletext.project), "teledata_files") : stem + "_teledata_files";
-        addTeledataFinds(out, teledataPagesOf(t42), w.empty() ? "teletext lines" : w, tddir);
-        {   // European WST & X/31 services (3DA Web-Push, RAI Telesoftware/878/Borsa, Skydata, EuroNews Reuters, ...)
+        if (!usa) addTeledataFinds(out, teledataPagesOf(t42), w.empty() ? "teletext lines" : w, tddir);
+        if (!usa) {   // European WST & X/31 services (3DA Web-Push, RAI Telesoftware/878/Borsa, Skydata, EuroNews Reuters, ...)
             EuroDataCollector ed = euroDataOf(t42);
             if (!r.teletext.project.empty()) {
                 std::string decStream = path_join(r.teletext.project, "stream.t42");
@@ -702,13 +704,13 @@ std::vector<Find> findsCompute(const DecodeResult& r, const FindStatus& status)
                 addEuroDataFinds(out, ed, w.empty() ? "teletext lines" : w, eddir, true);
             }
         }
-        {   // BBC Ceefax telesoftware: BBC BASIC programs, run in the BBC Micro window
+        if (!usa) {   // BBC Ceefax telesoftware: BBC BASIC programs, run in the BBC Micro window
             std::string tdir = !r.teletext.project.empty() ? path_join(dirname(r.teletext.project), "telesoftware") : stem + "_telesoftware";
             auto progs = telesoftOf(t42);
             if (!progs.empty()) addTelesoftFinds(out, progs, w.empty() ? "teletext lines" : w, tdir);
         }
-        ItsIdl its = itsIdlOf(t42);
-        if (!r.teletext.project.empty()) {
+        ItsIdl its = usa ? ItsIdl() : itsIdlOf(t42);
+        if (!usa && !r.teletext.project.empty()) {
             std::string decodedPath = path_join(r.teletext.project, "stream.t42");
             if (decodedPath != t42 && exists(decodedPath)) {
                 ItsIdl decoded = itsIdlOf(decodedPath);
