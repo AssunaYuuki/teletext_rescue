@@ -3,6 +3,7 @@
 #include "nabts/teletext.h"
 #include "stargate.h"
 #include "ui/util.h"
+#include "wirecopy.h"
 #include <algorithm>
 #include <cstring>
 #include <set>
@@ -362,6 +363,11 @@ void addWstDataFinds(std::vector<Find>& out, const WstDataPages& s, const std::s
         x.name = fmt("text, page %03X", page);
         x.type = "text";
         x.service = "data service, not identified";
+        const std::string credits = wireCredits(t);
+        if (credits.empty()) return;
+        x.name = fmt("wire copy, page %03X", page);
+        x.type = "text, wire copy";
+        x.service = "wire service, provider not identified; copy credited to " + credits;
     };
     for (auto& c : s.channels()) {
         const std::string at = where + fmt(", data channel %03X", c.page) + (c.sub > 0 ? fmt("/%d", c.sub) : "");
@@ -369,16 +375,22 @@ void addWstDataFinds(std::vector<Find>& out, const WstDataPages& s, const std::s
         const Counts n(c.data);
         if (idle(c.data, n)) continue;
         const bool drawing = n.shifted * 20 >= n.all && n.commands * 10 >= n.shifted * 7;
-        const bool printed = !drawing && n.printed * 100 >= n.all * 90;
+        const bool teleprinter = isTeleprinter(c.data);
+        const bool printed = teleprinter || (!drawing && n.printed * 100 >= n.all * 90);
         Find x;
         std::string d = c.data;
         if (printed) {
-            d = wstPlain(n.screen && n.ends * 100 < n.all ? screens(d) : d);
+            d = wstPlain(teleprinter ? teleprinterText(d) : n.screen && n.ends * 100 < n.all ? screens(d) : d);
             if (c.type != 15) {   // these packets have no number: what is missing between them is not seen
                 while (!d.empty() && d.back() == '\n') d.pop_back();
                 d += '\n';
             }
             text(x, c.page, d);
+            if (teleprinter) {
+                x.name = fmt("wire copy, page %03X", c.page);
+                x.type = "text, wire copy, 5-bit teleprinter code";
+                if (x.service == "data service, not identified") x.service = "wire service, provider not identified";
+            }
         }
         else {
             x.kind = Find::File;
