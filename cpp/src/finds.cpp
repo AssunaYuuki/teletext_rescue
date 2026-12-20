@@ -2,6 +2,7 @@
 #include "arjcheck.h"
 #include "ttdata.h"
 #include "teledata.h"
+#include "wstdata.h"
 #include "eurodata.h"
 #include "biznestext.h"
 #include "decoder.h"
@@ -634,6 +635,19 @@ std::vector<Find> findsCompute(const DecodeResult& r, const FindStatus& status)
     }
     // «Бизнес-Текст»: the packets of a live capture (binary rows too), else the teletext engine's stream
     std::string stem = r.path.substr(0, r.path.rfind('.'));
+    {   // 525 lines: data that is not for a screen (wstdata.h), of several services. From the packets as received: the pages are
+        // made of a .t42 without them
+        std::string t34 = ends_with_i(r.path, ".t34") ? r.path : r.teletext.project.empty() ? "" : path_join(r.teletext.project, basename(stem_path(r.path)) + ".t34");
+        if (!t34.empty() && exists(t34)) {
+            try {
+                const std::string up = r.teletext.project.empty() ? "" : dirname(r.teletext.project);
+                auto folder = [&](const std::string& name) { return ends_with_i(up, "_vbi") ? path_join(up, name) : stem + "_" + name; };
+                const WstDataPages data = wstDataOf(t34);
+                if (status && !data.empty()) status("Teletext: reading the data services");
+                addWstDataFinds(out, data, "WST lines", folder);
+            } catch (const std::exception&) {}
+        }
+    }
     std::string t42 = ends_with_i(r.path, ".t42") ? r.path : exists(stem + ".raw.t42") ? stem + ".raw.t42" : "";
     if (t42.empty() && !r.teletext.project.empty() && exists(path_join(r.teletext.project, "stream.t42"))) t42 = path_join(r.teletext.project, "stream.t42");
     // pages built from the live decoder's stream (decoder.cpp liveTeletext): the stream has the recording's name

@@ -210,6 +210,73 @@ int t34_to_t42(const std::string &src, const std::string &dst, Progress &pr) {
     // 0-3, 4-7 .. 20-23 of magazine m-4); noise gives it a few stray headers and rows
     std::set<int> carrier;
     for (int m = 4; m < 8; m++) if (blk[m] >= 6 && blk[m] > 5 * (hdr[m] + other[m])) carrier.insert(m);
+    // A magazine of data pages (wstdata.h) is not for a screen: the 16 bytes after the
+    // page header are a 4 x 4 grid whose rows and columns XOR to 7F
+    std::set<int> data;
+    {
+        int heads[8] = {0}, grids[8] = {0};
+        for (size_t i = 0; i < n; i++) {
+            const u8 *p = &d[i * 34]; int m, r;
+            if (!addr(p, m, r) || r) continue;
+            int bad = 0;
+            for (int k = 0; k < 4; k++) {
+                u8 x = 0x7F, y = 0x7F;
+                for (int j = 0; j < 4; j++) { x ^= p[10 + k * 4 + j] & 0x7F; y ^= p[10 + j * 4 + k] & 0x7F; }
+                bad += (x != 0) + (y != 0);
+            }
+            heads[m]++; grids[m] += bad <= 2;
+        }
+        for (int m = 0; m < 8; m++) if (grids[m] >= 4 && grids[m] * 4 >= heads[m] * 3) data.insert(m);
+    }
+    // Magazine 8 carries data in headers that no rows follow: their first character is a Hamming 8/4 type of packet
+    // (0, 1, F). Pages for the screen may be in the same magazine
+    std::vector<char> dataHead(n, 0);
+    int dataHeads = 0;
+    {
+        std::vector<size_t> alone;
+        std::map<int, int> typed;           // by page
+        int sure = 0;
+        long last = -1;
+        auto of_type = [&](size_t i) { int t = d[i * 34 + 10] & 0x7F; return t == 0x15 || t == 0x02 || t == 0x6A; };
+        auto page_of = [&](size_t i) { int u = H(d[i * 34 + 2]), t = H(d[i * 34 + 3]); return u < 0 || t < 0 ? -1 : t << 4 | u; };
+        auto keep = [&] {
+            if (last < 0) return;
+            alone.push_back((size_t)last);
+            if (of_type((size_t)last)) {
+                typed[page_of((size_t)last)]++;
+                sure += (d[last * 34 + 10] & 0x7F) != 0x02;   // 02 alone may be the colour of an ordinary header
+            }
+            last = -1;
+        };
+        for (size_t i = 0; i < n; i++) {
+            const u8 *p = &d[i * 34];
+            int a = ham::fix[p[0]], b = ham::fix[p[1]];
+            if (a < 0 || b < 0 || (a & 7)) continue;
+            if ((a >> 3) | (b << 1)) { last = -1; continue; }
+            keep();
+            last = (long)i;
+        }
+        keep();
+        if (sure >= 40 && !data.count(0)) {
+            for (size_t i : alone) {
+                auto t = typed.find(page_of(i));
+                if (of_type(i) || (t != typed.end() && (t->first < 0 || t->second >= 10))) dataHead[i] = 1;
+            }
+            // on a page of data a row after a header is noise: it goes with the header
+            bool drop = false;
+            for (size_t i = 0; i < n; i++) {
+                const u8 *p = &d[i * 34];
+                int a = ham::fix[p[0]], b = ham::fix[p[1]];
+                if (a < 0 || b < 0 || (a & 7)) continue;
+                if (!((a >> 3) | (b << 1))) {
+                    auto t = typed.find(page_of(i));
+                    drop = dataHead[i] || (of_type(i) && t != typed.end() && t->second >= 10);
+                    dataHeads += drop;
+                }
+                if (drop) dataHead[i] = 1;
+            }
+        }
+    }
     // Magazine 4 on the tapes of WTBS (test pages, the AP news of page 499 of Electra) divides its pages 30 + 10, not 32 + 8, and
     // keeps the gearing packets in its own magazine. A row 1-19 is a check byte, 30 characters and a check byte; a
     // header has 22 characters so. Row 20 comes six times a page: Hamming 8/4 number of its first row (0, 3 .. 15),
@@ -305,8 +372,14 @@ int t34_to_t42(const std::string &src, const std::string &dst, Progress &pr) {
     int ext = 0;
     for (size_t i = 0; i < n; i++) {
         const u8 *p = &d[i * 34]; int m, r;
+        if (dataHead[i]) continue;
         Packet42 q; q.fill(0x20); memcpy(q.data(), p, 34);
-        if (!addr(p, m, r)) { emit(q, -1); continue; }
+        if (!addr(p, m, r)) {
+            int a = ham::fix[p[0]], b = ham::fix[p[1]];   // the builder corrects one bit of the address
+            if (a < 0 || b < 0 || !data.count(a & 7)) emit(q, -1);
+            continue;
+        }
+        if (data.count(m)) continue;
         if (carrier.count(m)) {
             auto it = page.find(m & 3);
             if (it == page.end()) continue;
@@ -363,6 +436,8 @@ int t34_to_t42(const std::string &src, const std::string &dst, Progress &pr) {
     std::string cs;
     for (int m : carrier) cs += (cs.empty() ? "" : ", ") + std::to_string(m);
     pr.log(fmt("row-continuation carriers: magazines %s; continuations %d", carrier.empty() ? "none" : ("[" + cs + "]").c_str(), ext));
+    for (int m : data) pr.log(fmt("magazine %d: data pages, not meant for display; what they carry is among the found files and texts", m ? m : 8));
+    if (dataHeads) pr.log(fmt("magazine 8: %d headers are packets of data channels, not meant for display; what they carry is among the found files and texts", dataHeads));
     if (ends) pr.log(fmt("rows of which only the last characters came: %d", ends));
     for (int m = 4; m < 8; m++) {
         if (split[m]) pr.log(fmt("magazine %d: rows divided 30 + 10, the last 10 characters in its rows 20 and 21", m));

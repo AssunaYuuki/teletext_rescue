@@ -1,4 +1,5 @@
 #include "decoder.h"
+#include "wstdata.h"
 #include "pal18.h"
 #include "lab.h"
 #include "videocrypt.h"
@@ -251,9 +252,12 @@ static bool decodeStream(const std::string& path, const DecodeOptions& opt, Deco
         if (opt.progress) opt.progress(0, "Building the teletext pages");
         if (!ttBuild(st, is525, ttPagesDir(path), path, res.teletext, note, err)) {
             // A clock, audio or IDL stream is valid without a single display page.
-            if (is525 || st.size()%42 || st.empty()) return false;
             bool idl=false;
-            for(size_t i=0; i+42<=st.size(); i+=42)
+            if (is525) {   // or data that is not for a screen alone
+                try { idl = !wstDataOf(path).empty(); } catch (const std::exception&) {}
+                if (!idl) return false;
+            } else if (st.size()%42 || st.empty()) return false;
+            for(size_t i=0; !is525 && i+42<=st.size(); i+=42)
                 if (st[i+1]==0xEA && (st[i]==0x15 || st[i]==0x64 || st[i]==0xA1 || st[i]==0x9B || st[i]==0x8C || st[i]==0xD0)) { idl=true; break; }
             if (!idl) return false;
             note("Data-only teletext stream: no display pages");
