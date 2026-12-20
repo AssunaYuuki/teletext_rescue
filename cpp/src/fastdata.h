@@ -72,6 +72,10 @@ std::vector<FastPacket> fdSecondPass(VbiFile& vf, const std::vector<FastLineJob>
                                      std::vector<std::pair<int, int>>* rejected = nullptr, // (line, field) found not to be the kind
                                      bool gpu = false);   // the Viterbi of the original engine on the GPU (MlseBatch)
 
+// Is a 525-line line (stored index) teletext after all? Its framing code differs from that of NABTS in two bits, and a worn
+// run-in makes the first reading take one for the other: most packets have two good address bytes then.
+bool fdIsWst(VbiFile& vf, int index);
+
 struct FastReport {
     std::vector<std::string> lines;  // human readable summary
     std::vector<std::string> text;   // recovered text messages

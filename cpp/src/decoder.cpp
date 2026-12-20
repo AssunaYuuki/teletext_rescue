@@ -2220,6 +2220,9 @@ bool decodeFile(const std::string& path, const DecodeOptions& opt, DecodeResult&
             // sliced at 5.73 Mbit/s is 1010.., so its "payload" is half AA/55 (CBS 1997 line 18, WVIZ 1995 lines
             // 19/20: the same waveform); real 2D data has ~0.3 such bytes a packet, WST/NABTS bytes with odd parity none
             if (all && (double)fill2d[kv.first] / all >= 8) best = 'T';
+            if (best == 'E' || best == '?')
+                for (auto& li : res.lines)
+                    if (li.mode == MODE_FAST && li.lineNo == kv.first.first && li.field == kv.first.second && fdIsWst(vf, li.index)) { best = 'W'; break; }
             char b[220];
             snprintf(b, sizeof b, "5.7 Mbit/s line %d field %d: NABTS %d, WST %d, 2D %d packets; NABTS prefix valid in %.0f%%, AA/55 bytes %.1f a packet -> %c",
                      kv.first.first, kv.first.second, nN, nW, nX, h.second ? 100.0 * h.first / h.second : 0.0, all ? (double)fill2d[kv.first] / all : 0.0, best);
