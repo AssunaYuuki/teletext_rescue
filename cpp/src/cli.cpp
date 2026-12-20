@@ -716,11 +716,11 @@ int main(int argc, char** argv)
         else if (a == "--export") exportDir = next();
         else if (a == "--import") importJson = next();
         else if (a == "--dump") opt.dumpDir = next();
-        else if (a == "--line") {   // --line <stored line index>=<cc|sr|amol|gemstar|tvi1|tvi2|fast|wst|vitc|test|norpak|none>
+        else if (a == "--line") {   // --line <stored line index>=<cc|sr|amol|gemstar|tvi1|tvi2|tvi3|fast|nabts|wst525|wst|vitc|test|norpak|none>
             std::string v = next();
             size_t e = v.find('=');
             LineForce f = e == std::string::npos ? LineForce::Count : lineForceFromKey(v.substr(e + 1));
-            if (f == LineForce::Count) { fprintf(stderr, "--line wants <index>=<auto|none|cc|sr|amol|gemstar|tvi1|tvi2|fast|wst|vitc|test|norpak>\n"); return 1; }
+            if (f == LineForce::Count) { fprintf(stderr, "--line wants <index>=<auto|none|cc|sr|amol|gemstar|tvi1|tvi2|tvi3|fast|nabts|wst525|wst|vitc|test|norpak>\n"); return 1; }
             opt.lineForce[atoi(v.substr(0, e).c_str())] = f;
             opt.again = true;
         }

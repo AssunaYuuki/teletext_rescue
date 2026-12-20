@@ -2,6 +2,8 @@
 // frame as a raster (grey, false colour or the colour as on a TV); right: the selected line as a
 // waveform (drag to zoom, right click for the whole line), spectrum, eye diagram or SECAM FM, and the
 // same line over the following frames. Frame slider, Play, mouse wheel and arrow keys.
+// Opens without decoding too (File > View VBI lines): the signal of a line can be set by hand ("Line
+// signal", right click on the raster, the checkbox of a line) and the recording decoded with those types.
 #include "draw.h"
 #include "linecolour.h"
 #include "png.h"
@@ -34,6 +36,59 @@ struct LinesWin : Win {
     float dragFrom = -1, dragTo = -1;
     Tex rastTex, histTex, eyeTex;
     std::string infoText;
+    std::map<int, LineForce> force;    // line index -> signal set by hand
+
+    bool decoded() const { return !R->slicerName.empty(); }
+    LineForce force_of(int l) const { auto it = force.find(l); return it == force.end() ? LineForce::Auto : it->second; }
+    void toggle_line(int l)
+    {
+        if (force_of(l) == LineForce::None) force.erase(l);
+        else force[l] = LineForce::None;
+        load();
+    }
+    std::string force_label() const
+    {
+        LineForce f = force_of(sel);
+        return (f == LineForce::Auto ? std::string("Line signal: automatic") : std::string("Line signal: ") + lineForceKey(f)) + " \xE2\x96\xBE";
+    }
+    std::string decode_label() const
+    {
+        int off = 0, typed = 0;
+        for (auto &kv : force) { if (kv.second == LineForce::None) off++; else if (kv.second != LineForce::Auto) typed++; }
+        if (force.empty()) return decoded() ? "Decode again" : "Decode";
+        if (off && !typed) return fmt("Decode (%d/%d lines)", std::max(0, g.linesPerFrame - off), g.linesPerFrame);
+        return fmt("Decode (%d/%d lines, %d set)", std::max(0, g.linesPerFrame - off), g.linesPerFrame, typed);
+    }
+    // the menu of signals for the selected line (opened by "Line signal" or a right click on the raster)
+    void force_menu()
+    {
+        if (!ImGui::BeginPopup("##force")) return;
+        ImGui::PushStyleColor(ImGuiCol_Text, MUTED);
+        ImGui::TextUnformatted(("line " + line_label(sel)).c_str());
+        ImGui::PopStyleColor();
+        ImGui::Separator();
+        bool changed = false;
+        for (LineForce f : kLineForceMenu) {
+            if (!lineForceOffered(f, g.pal)) continue;
+            if (ImGui::MenuItem(lineForceName(f), nullptr, force_of(sel) == f)) {
+                if (f == LineForce::Auto) force.erase(sel); else force[sel] = f;
+                changed = true;
+            }
+            if (f == LineForce::None) ImGui::Separator();
+        }
+        ImGui::Separator();
+        if (ImGui::MenuItem("Read ONLY this line (disable all others)")) {
+            for (int i = 0; i < g.linesPerFrame; i++) {
+                if (i == sel) { if (force_of(i) == LineForce::None) force.erase(i); }
+                else force[i] = LineForce::None;
+            }
+            changed = true;
+        }
+        if (ImGui::MenuItem("Disable all lines")) { for (int i = 0; i < g.linesPerFrame; i++) force[i] = LineForce::None; changed = true; }
+        if (ImGui::MenuItem("Enable all lines (automatic)", nullptr, false, !force.empty())) { force.clear(); changed = true; }
+        ImGui::EndPopup();
+        if (changed) load();
+    }
 
     float sample(const uint8_t *line, int i) const { return g.fmt == 1 ? (line[2 * i] | (line[2 * i + 1] << 8)) / 256.0f : line[i]; }
     const uint8_t *line_of(const std::vector<uint8_t> &buf, int f, int l) const { return &buf[(size_t)f * g.frameBytes() + (size_t)l * g.lineBytes]; }
@@ -69,6 +124,8 @@ struct LinesWin : Win {
         for (auto &li : R->lines) tests |= li.mode == MODE_TEST;
         colour = R->colour == "SECAM" || tests;
         for (auto &li : R->lines) if (li.mode != MODE_TEST) { sel = li.index; break; }
+        force = R->lineForce;
+        for (auto it = force.begin(); it != force.end();) it = it->second == LineForce::Auto ? force.erase(it) : std::next(it);
         load();
     }
     void load()
@@ -85,6 +142,8 @@ struct LinesWin : Win {
         double fr = ui::frame_rate(*R);
         infoText = fmt("frame %lld of %lld  \xC2\xB7  %s  \xC2\xB7  line %s", (long long)frame + 1, (long long)g.frames, ui::rec_time(frame / fr).c_str(), line_label(sel).c_str());
         if (li) infoText += "  \xC2\xB7  " + li->kind + fmt(" (signal %.0f%%)", li->detectRate * 100);
+        else if (!decoded()) infoText += "  \xC2\xB7  not decoded";
+        if (force_of(sel) != LineForce::Auto) infoText += std::string("  \xC2\xB7  set by hand: ") + lineForceName(force_of(sel));
         double ck = clock_of(sel);
         if (ck > 0) infoText += fmt("  \xC2\xB7  clock %.4f MHz = %.2f samples/bit", ck / 1e6, fs() / ck);
         infoText += fmt("  \xC2\xB7  %.2f MHz sampling", fs() / 1e6);
@@ -424,15 +483,18 @@ struct LinesWin : Win {
             if (frame + 1 >= g.frames) playing = false;
             else { go(frame + 1); nextFrameAt = SDL_GetTicks() / 1000.0 + 1.0 / std::max(1.0, fr); }
         }
-        header("VBI lines", ui::file_name(*R) + " \xC2\xB7 " + formatName(R->geom.format));
+        header("VBI lines", ui::file_name(*R) + " \xC2\xB7 " + formatName(R->geom.format) + (decoded() ? "" : " \xC2\xB7 not decoded"));
         int64_t sec = (int64_t)std::lround(fr);
-        int b = header_buttons({playing ? "Pause" : "Play", "\xE2\x97\x80\xE2\x97\x80 1 s", "\xE2\x97\x80 frame", "frame \xE2\x96\xB6", "1 s \xE2\x96\xB6\xE2\x96\xB6", "Save PNG\xE2\x80\xA6"}, {80, 70, 76, 76, 70, 96});
-        if (b == 0) { playing = !playing; nextFrameAt = 0; }
-        if (b == 1) go(frame - sec);
-        if (b == 2) go(frame - 1);
-        if (b == 3) go(frame + 1);
-        if (b == 4) go(frame + sec);
-        if (b == 5) {
+        int b = header_buttons({force_label(), decode_label(), playing ? "Pause" : "Play", "\xE2\x97\x80\xE2\x97\x80 1 s", "\xE2\x97\x80 frame", "frame \xE2\x96\xB6", "1 s \xE2\x96\xB6\xE2\x96\xB6", "Save PNG\xE2\x80\xA6"},
+                               {190, 170, 80, 70, 76, 76, 70, 96});
+        if (b == 0) ImGui::OpenPopup("##force");
+        if (b == 1) decode_lines(R->source.empty() ? R->path : R->source, R->geom.format, force);
+        if (b == 2) { playing = !playing; nextFrameAt = 0; }
+        if (b == 3) go(frame - sec);
+        if (b == 4) go(frame - 1);
+        if (b == 5) go(frame + 1);
+        if (b == 6) go(frame + sec);
+        if (b == 7) {
             Image im = frame_image();
             std::string name = stem_path(ui::file_name(*R)) + fmt("_frame%lld.png", (long long)frame);
             open_folder_dialog("Folder for the PNG", dirname(R->path), [im, name](std::string d) { write_file(path_join(d, name), png_encode(im)); });
@@ -471,23 +533,47 @@ struct LinesWin : Win {
         float sh = (rast.b - y) * 0.55f;
         Rc scope{rx, y, p0.x + av.x, y + sh}, hist{rx, scope.b + px(10), p0.x + av.x, rast.b};
         Rc plot{scope.l + px(view == FM ? 110 : 44), scope.t + px(26), scope.r - px(10), scope.b - px(22)};
-        // raster with labels and service marks
+        // raster with an enable checkbox, a label and a service mark per line
         fillr(rast, PANEL);
-        float lab = px(64), mark = px(6);
-        Rc img{rast.l + lab + mark + px(4), rast.t + px(6), rast.r - px(6), rast.b - px(6)};
+        float chkW = px(20), lab = px(64), mark = px(6);
+        Rc img{rast.l + chkW + lab + mark + px(4), rast.t + px(6), rast.r - px(6), rast.b - px(6)};
         DL()->AddImage(rastTex.id(), ImVec2(img.l, img.t), ImVec2(img.r, img.b));
         int L = g.linesPerFrame;
         float rh = img.h() / L;
+        // the colour of a line whose signal is set by hand: that of the service it is set to
+        static const char *const kForceKind[] = {"", "empty", "CC", "Silent Radio", "AMOL", "Gemstar", "TV-Inform", "TV-Inform", "NABTS", "WST", "VITC", "test", "TV-Inform packets (Norpak, 55 55 E7)", "TV-Inform", "NABTS", "WST"};
+        static_assert(sizeof kForceKind / sizeof *kForceKind == (size_t)LineForce::Count, "a colour for every LineForce");
         for (int l = 0; l < L; l++) {
             float y0 = img.t + l * rh, y1 = img.t + (l + 1) * rh;
             const LineInfo *li = info_of(l);
-            fillr({rast.l + lab, y0 + 1, rast.l + lab + mark, std::max(y0 + 2, y1 - 1)}, li ? service_colour(li->kind) : service_colour("empty"));
-            if (rh >= px(11)) text(rast.l + px(6), y0 + (rh - px(13)) / 2, line_label(l), l == sel ? ACCENT : MUTED, NORM, 8);
+            const LineForce fl = force_of(l);
+            const bool off = fl == LineForce::None;
+            float box = std::max(px(9), std::min(px(13), rh - px(3)));
+            Rc cb{rast.l + px(5), y0 + (rh - box) / 2, rast.l + px(5) + box, y0 + (rh - box) / 2 + box};
+            fillr(cb, off ? rgb(0x22, 0x24, 0x2a) : ACCENT);
+            DL()->AddRect(ImVec2(cb.l, cb.t), ImVec2(cb.r, cb.b), off ? rgb(0x55, 0x5b, 0x66) : ACCENT);
+            if (!off) {
+                ImVec2 tick[3] = {ImVec2(cb.l + box * 0.2f, cb.t + box * 0.5f), ImVec2(cb.l + box * 0.45f, cb.t + box * 0.78f), ImVec2(cb.l + box * 0.82f, cb.t + box * 0.25f)};
+                DL()->AddPolyline(tick, 3, rgb(0x10, 0x12, 0x16), 0, std::max(1.0f, px(2)));
+            }
+            fillr({rast.l + chkW + lab, y0 + 1, rast.l + chkW + lab + mark, std::max(y0 + 2, y1 - 1)},
+                  fl != LineForce::Auto ? service_colour(kForceKind[(int)fl]) : li ? service_colour(li->kind) : service_colour("empty"));
+            if (rh >= px(11))
+                text(rast.l + chkW + px(4), y0 + (rh - px(13)) / 2, line_label(l) + (fl != LineForce::Auto && !off ? " *" : ""),
+                     off ? rgb(0x5a, 0x60, 0x6a) : l == sel ? ACCENT : fl != LineForce::Auto ? ACCENT2 : MUTED, NORM, 8);
+            if (off) dline(img.l, (y0 + y1) / 2, img.r, (y0 + y1) / 2, rgb(0x80, 0x38, 0x38));
             if (l == sel) DL()->AddRect(ImVec2(img.l - 1, y0), ImVec2(img.r + 1, std::max(y0 + 3, y1)), ACCENT, 0, 0, px(2));
         }
         ImVec2 m = ImGui::GetMousePos();
         bool hov = ImGui::IsWindowHovered();
-        if (hov && ImGui::IsMouseClicked(0) && rast.in(m) && img.h() > 0) { sel = std::max(0, std::min(L - 1, (int)((m.y - img.t) * L / img.h()))); z0 = 0; z1 = 1; load(); }
+        if (hov && rast.in(m) && img.h() > 0 && (ImGui::IsMouseClicked(0) || ImGui::IsMouseClicked(1))) {
+            int hit = std::max(0, std::min(L - 1, (int)((m.y - img.t) * L / img.h())));
+            sel = hit; z0 = 0; z1 = 1;
+            if (ImGui::IsMouseClicked(1)) { load(); ImGui::OpenPopup("##force"); }   // right click on a line: its signal
+            else if (m.x < rast.l + px(24)) toggle_line(hit);                       // its checkbox: read or skip the line
+            else load();
+        }
+        force_menu();
         // the selected line
         fillr(scope, rgb(0x10, 0x11, 0x13));
         if (view == WAVE) wave(scope, plot);

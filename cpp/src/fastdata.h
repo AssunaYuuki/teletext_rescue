@@ -48,15 +48,16 @@ struct FastPacket {
 std::vector<std::string> fd2dCrc(std::vector<FastPacket>& pk);
 
 // Calibrates the channel model on sample lines (pointers to raw line data).
-// forceRate > 0 fixes the bit rate (multiples of fH) instead of searching.
-FastCalib fdCalibrate(const std::vector<const uint8_t*>& lines, const VbiGeometry& g, double forceRate = 0);
+// forceRate > 0 fixes the bit rate (multiples of fH) instead of searching. only: 'N' / 'W' when the line's
+// kind was set by hand: only that sync counts, and the calibration takes that kind.
+FastCalib fdCalibrate(const std::vector<const uint8_t*>& lines, const VbiGeometry& g, double forceRate = 0, char only = 0);
 
 // The bit rate of a 525-line line by its transitions: 364, or 353 for the slower form of teletext (slowwst.h);
 // 0 = neither shows.
 double fdLineRate(const std::vector<const uint8_t*>& lines, const VbiGeometry& g);
 
-// Finds the sync in decoded bits; returns false if none.
-bool fdFindSync(const uint8_t* bits, int nb, char& kind, int& pos, int& err);
+// Finds the sync in decoded bits; returns false if none. only: look for that kind's sync alone (0: any).
+bool fdFindSync(const uint8_t* bits, int nb, char& kind, int& pos, int& err, char only = 0);
 FastPacket fdMakePacket(const uint8_t* bits, int nb, char kind, int pos, int err);
 
 int hamming84(uint8_t b); // -1 if uncorrectable
@@ -69,6 +70,7 @@ struct FastLineJob {
     std::vector<int> services; // 2D: service bytes seen on the line
     double rate = 0;           // bits a line, when not the usual rate of the capture's standard
     bool cycle8 = false;       // 2D: the counter byte runs the 8-step cycle 8B 9C 4D C6 17 E8 39 5A
+    bool byHand = false;       // the kind was set by hand: never dropped as "not this kind after all"
 };
 // Reads the lines again with the per-line channel MLSE (fastmlse.cpp);
 // packets in time order. Lines it cannot learn are left out.

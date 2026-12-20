@@ -20,11 +20,17 @@
 #include <string>
 #include <vector>
 
-// a line's signal set by hand before decoding (VBI lines window); Auto = let the decoder find it
-enum class LineForce : uint8_t { Auto = 0, None, Captions, SilentRadio, Amol, Gemstar, TviT1, TviT2, Fast, Teletext625, Vitc, Test, Norpak, TviT3, Count };
+// a line's signal set by hand before decoding (VBI lines window); Auto = let the decoder find it.
+// Saved in results.trc as numbers: new values go at the end. Fast lets the decoder tell the 5.7 Mbit/s kind
+// (NABTS / WST 525 / framing 2D); Nabts and Wst525 fix it (a line too often taken for an encrypted datacast)
+enum class LineForce : uint8_t { Auto = 0, None, Captions, SilentRadio, Amol, Gemstar, TviT1, TviT2, Fast, Teletext625, Vitc, Test, Norpak, TviT3, Nabts, Wst525, Count };
 const char* lineForceName(LineForce f);   // "Captions / XDS / StarSight (32 x fH)" ...
 const char* lineForceKey(LineForce f);    // "cc", "sr", ... (trcli --line 21f1=cc)
 LineForce lineForceFromKey(const std::string& k);   // Count if unknown
+// every LineForce in the order the menus show them (related signals together)
+extern const LineForce kLineForceMenu[(int)LineForce::Count];
+// whether a menu of line signals offers f for a recording of 625 (pal) or 525 lines
+bool lineForceOffered(LineForce f, bool pal);
 
 struct JtesRecRead;
 

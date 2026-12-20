@@ -383,7 +383,8 @@ void LiveDecoder::setLineForce(int index, int force)
 {
     if (index < 0 || index >= 64) return;
     lineForce_[index] = force;
-    lineMode_[index] = force == (int)LineForce::None ? kLiveLineOff : force == (int)LineForce::Teletext625 ? kLiveLineTeletext : kLiveLineAuto;
+    lineMode_[index] = force == (int)LineForce::None ? kLiveLineOff
+                     : force == (int)LineForce::Teletext625 || force == (int)LineForce::Wst525 ? kLiveLineTeletext : kLiveLineAuto;
 }
 
 void LiveDecoder::joinProbe()
@@ -1304,7 +1305,7 @@ LiveDecoder::LineOut LiveDecoder::line(int index, const uint8_t* p)
     if (index < 64 && lineMode_[index] == kLiveLineOff) return res;   // switched off by hand
     const int fc = index < 64 ? lineForce_[index].load() : 0;
     const bool forceCC = fc == (int)LineForce::Captions;
-    const bool noTT = fc != 0 && fc != (int)LineForce::Teletext625;   // set by hand to another signal
+    const bool noTT = fc != 0 && fc != (int)LineForce::Teletext625 && fc != (int)LineForce::Wst525;   // set by hand to another signal
     if (manual_ && !fc) return res;   // only the lines chosen by hand
     int n = g_.validSamples;
     double fs = g_.lineSamples * g_.lineRate;
@@ -3417,7 +3418,7 @@ void LiveDecoder::findFiles(const std::string& vbiPath, const std::string& fmt, 
     std::set<int> pkLines;   // 625 lines: 55 55 E7 packets on any line are ТВ-информ (NABTS never ran on 625-line TV)
     std::set<int> pkHand;    // set by hand to Norpak packets
     for (int l = 0; l < g.linesPerFrame && l < 64; l++)
-        if (probeForce_[l] == (int)LineForce::Norpak || probeForce_[l] == (int)LineForce::Fast) { pkHand.insert(tvOf(l)); pkLines.insert(tvOf(l)); norpak = true; }
+        if (probeForce_[l] == (int)LineForce::Norpak || probeForce_[l] == (int)LineForce::Fast || probeForce_[l] == (int)LineForce::Nabts) { pkHand.insert(tvOf(l)); pkLines.insert(tvOf(l)); norpak = true; }
     for (auto& kv : kinds) {
         if (manual_) break;   // only the lines set by hand
         bool nabts = kv.second.find("NABTS") != std::string::npos || kv.second.find("55 55 E7") != std::string::npos;
@@ -3615,6 +3616,12 @@ void LiveDecoder::find525(const std::string& vbiPath, int64_t frames, int64_t fi
     o.jtesHow = jtesHow_.slots.empty() ? nullptr : &jtesHow_;
     o.jtesFound = &found;
     o.jtesProbe = jtesTries_ < 3;
+    // 5.7 Mbit/s lines set by hand (and lines switched off) are read so in the chunk too: a NABTS line not
+    // taken for an encrypted datacast, a WST 525 line not read as NABTS
+    for (int l = 0; l < 64; l++) {
+        LineForce f = (LineForce)probeForce_[l];
+        if (f == LineForce::Fast || f == LineForce::Nabts || f == LineForce::Wst525 || f == LineForce::None) o.lineForce[l] = f;
+    }
     DecodeResult r;
     std::string err;
     bool ok = decodeFile(vbiPath, o, r, err);
