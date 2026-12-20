@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstring>
 #include <set>
+#include <tuple>
 
 namespace {
 // "47#" = 47 3/8, "0/22" = 22/32, "219946" of an index = 2199.46; at: after it
@@ -120,5 +121,105 @@ bool stockPrices(const std::vector<WstDataPage>& recs, PriceTable& t)
                   q.volume + "," + (q.trade ? std::string(1, q.trade) : "") + fmt(",%d,%d,\"", times, best->second.times) + sent + "\"\n";
         t.rows++;
     }
+    return true;
+}
+
+// what a symbol of the futures table is, and what its whole numbers are divided by (8 and 32: eighths and 32nds)
+static const struct Contract { const char* symbol; const char* name; int divisor; const char* unit; } kContracts[] = {
+    {"C", "Corn", 8, "cents a bushel"}, {"O", "Oats", 8, "cents a bushel"}, {"S", "Soybeans", 8, "cents a bushel"},
+    {"W", "Wheat (Chicago)", 8, "cents a bushel"}, {"WK", "Wheat (Kansas City)", 8, "cents a bushel"},
+    {"SM", "Soybean meal", 10, "dollars a ton"}, {"BO", "Soybean oil", 100, "cents a pound"},
+    {"LC", "Live cattle", 100, "cents a pound"}, {"FC", "Feeder cattle", 100, "cents a pound"}, {"LH", "Live hogs", 100, "cents a pound"},
+    {"PB", "Pork bellies", 100, "cents a pound"}, {"BR", "Broilers", 100, "cents a pound"},
+    {"CC", "Cocoa", 1, "dollars a tonne"}, {"CF", "Coffee", 100, "cents a pound"}, {"SU", "Sugar", 100, "cents a pound"},
+    {"OJ", "Orange juice", 100, "cents a pound"}, {"CT", "Cotton", 100, "cents a pound"}, {"PT", "Potatoes", 100, "dollars a hundredweight"},
+    {"LB", "Lumber", 100, "dollars a 1000 board feet"}, {"PW", "Plywood", 10, "dollars a 1000 square feet"},
+    {"HO", "Heating oil", 100, "cents a gallon"}, {"HR", "Gasoline", 100, "cents a gallon"}, {"CU", "Copper", 100, "cents a pound"},
+    {"GDC", "Gold (New York)", 10, "dollars an ounce"}, {"GDI", "Gold (Chicago)", 10, "dollars an ounce"},
+    {"SIC", "Silver (New York)", 10, "cents an ounce"}, {"SIB", "Silver (Chicago)", 10, "cents an ounce"}, {"SNB", "Silver (Chicago)", 10, "cents an ounce"},
+    {"PL", "Platinum", 10, "dollars an ounce"}, {"PA", "Palladium", 100, "dollars an ounce"},
+    {"BP", "British pound", 10000, "dollars"}, {"CD", "Canadian dollar", 10000, "dollars"}, {"DM", "German mark", 10000, "dollars"},
+    {"SF", "Swiss franc", 10000, "dollars"}, {"FF", "French franc", 100000, "dollars"}, {"MP", "Mexican peso", 100000, "dollars"},
+    {"JY", "Japanese yen", 1000000, "dollars"},
+    {"TB", "Treasury bills", 100, "points"}, {"ED", "Eurodollars", 100, "points"}, {"DCB", "Certificates of deposit", 100, "points"},
+    {"DCI", "Certificates of deposit", 100, "points"}, {"US", "Treasury bonds", 32, "points"}, {"TY", "Treasury notes", 32, "points"},
+    {"GN", "GNMA certificates", 32, "points"}, {"SP", "S&P 500 futures", 100, "points"}, {"IN", "S&P 500 index", 100, "points"},
+};
+
+// the futures prices of 1982 as a table: the last received record of every contract
+bool futuresPrices(const std::string& s, PriceTable& t)
+{
+    struct Row { std::string symbol; int month = 0, year = 0, v[5] = {0}, count = 0; std::string clock; };
+    std::map<int, Row> rows;
+    std::string clock;
+    int good = 0, marks = 0, decade = 1980, thisYear = 0;
+    auto check = [&](size_t at, size_t n) {
+        int x = 0;
+        for (size_t i = at; i < at + n; i++) { if (s[i] == kWstLost) return false; x ^= s[i]; }
+        return x == 0;
+    };
+    for (size_t i = 0; i + 12 <= s.size(); i++) {
+        if (i >= 3 && s[i - 1] == 0x7F && s[i - 2] == 0x7F && s[i - 3] == 0x7F && s[i] != 0x7F) marks++;
+        if (s[i] == 'p' && check(i, 12) && std::all_of(&s[i + 1], &s[i + 11], [](char c) { return c >= '0' && c <= '9'; })) {
+            const int month = atoi(s.substr(i + 1, 2).c_str()), year = 1900 + atoi(s.substr(i + 5, 2).c_str());
+            if (month < 1 || month > 12) continue;
+            clock = fmt("%d-", year) + s.substr(i + 1, 2) + "-" + s.substr(i + 3, 2) + " " + s.substr(i + 7, 2) + ":" + s.substr(i + 9, 2);
+            if (t.from.empty()) t.from = clock;
+            t.to = clock;
+            decade = year / 10 * 10;
+            thisYear = year;
+            good++;
+            i += 11;
+            continue;
+        }
+        if (i + 20 > s.size() || (s[i] & 0x72) != 0x40 || !check(i, 20)) continue;
+        const uint8_t* b = (const uint8_t*)&s[i];
+        auto value = [&](int at, int top) { return b[at] << 8 | b[at + 1] | (top ? 0x80 : 0); };
+        Row r;
+        r.v[0] = value(2, b[0] & 1);
+        r.v[1] = value(4, b[12] & 0x40);
+        if (r.v[1] & 0x4000) r.v[1] -= 0x8000;
+        r.v[2] = value(6, b[12] & 0x10);
+        r.v[3] = value(8, b[12] & 4);
+        r.v[4] = value(10, b[12] & 1);
+        r.month = b[16] & 15;
+        r.year = b[17] & 15;
+        bool name = b[15] != ' ';
+        for (int k = 13; k < 16; k++) {
+            if (b[k] != ' ') r.symbol += (char)b[k];
+            name &= (b[k] >= 'A' && b[k] <= 'Z') || (b[k] == ' ' && r.symbol.empty());
+        }
+        if (!name || r.month < 1 || r.month > 12 || r.year > 9) continue;
+        good++;
+        i += 19;
+        if (r.symbol == "ZZZ" || r.v[3] > r.v[0] || r.v[0] > r.v[2]) continue;
+        Row& to = rows[(b[0] >> 2 & 3) << 7 | b[1]];
+        r.count = to.count + 1;
+        r.clock = clock;
+        to = r;
+    }
+    if (rows.size() < 20) return false;
+    std::vector<const Row*> order;
+    for (auto& x : rows) order.push_back(&x.second);
+    auto year = [&](const Row& r) { int y = decade + r.year; return y < thisYear ? y + 10 : y; };
+    std::stable_sort(order.begin(), order.end(), [&](const Row* a, const Row* b) {
+        return std::make_tuple(a->symbol, year(*a), a->month) < std::make_tuple(b->symbol, year(*b), b->month);
+    });
+    t.data = "symbol,name,delivery,last,change,high,low,open,unit,times_received,clock\n";
+    for (const Row* r : order) {
+        const Contract* c = nullptr;
+        for (auto& x : kContracts) if (r->symbol == x.symbol) c = &x;
+        const int d = c ? c->divisor : 1;
+        int digits = d == 8 ? 3 : d == 32 ? 5 : 0;
+        if (!digits) for (int k = d; k > 1; k /= 10) digits++;
+        t.data += r->symbol + "," + (c ? c->name : "") + "," + (r->symbol == "IN" ? std::string() : fmt("%d-%02d", year(*r), r->month));
+        for (int v : r->v) t.data += fmt(",%.*f", digits, (double)v / d);
+        t.data += std::string(",") + (c ? c->unit : "as sent") + fmt(",%d,", r->count) + r->clock + "\n";
+    }
+    t.rows = (int)rows.size();
+    t.damaged = std::max(0, marks - good);
+    t.type = "table (CSV), commodity and financial futures";
+    t.unit = "contracts";
+    t.stem = "futures";
     return true;
 }

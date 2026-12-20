@@ -449,6 +449,8 @@ void addWstDataFinds(std::vector<Find>& out, const WstDataPages& s, const std::s
     for (auto& c : s.channels()) {
         const std::string at = where + fmt(", data channel %03X", c.page) + (c.sub > 0 ? fmt("/%d", c.sub) : "");
         if (isStargate(c)) continue;
+        PriceTable futures;
+        if (c.type == 15 && futuresPrices(c.data, futures)) { prices(futures, "futures prices", c.page, c.sub, at); continue; }
         const Counts n(c.data);
         if (idle(c.data, n, s.noisy())) continue;
         const bool drawing = n.shifted * 20 >= n.all && n.commands * 10 >= n.shifted * 7;
