@@ -2,6 +2,7 @@
 #include "finds.h"
 #include "nabts/teletext.h"
 #include "pricedata.h"
+#include "slowwst.h"
 #include "stargate.h"
 #include "ui/util.h"
 #include "wirecopy.h"
@@ -168,7 +169,7 @@ void WstDataPages::finish()
         size_t typed = 0;
         std::map<int, int> alone;            // headers that no rows follow, by page
         for (auto& x : h) { int c = x.b[0] & 0x7F; bool d = x.alone && (c == 0x15 || c == 0x6A); typed += d; alone[x.page] += d; }   // types 0, F
-        if (m == 0 && typed >= 40) {   // magazine 8
+        if (m == dataMag_ && typed >= 40) {   // magazine 8, or 2 of the slower signal
             struct Last { int seq = -1, n = 0; std::string d; };
             std::map<std::pair<int, int>, Last> last;
             std::map<std::pair<int, int>, std::string> lines;   // page; type and subchannel -> data
@@ -262,6 +263,60 @@ WstDataPages wstDataOf(const std::string& t34)
     return s;
 }
 
+// the part of a whose runs of four characters also occur in b
+static bool isCopy(const std::string& a, const std::string& b)
+{
+    if (a.size() < 8 || b.size() < 8) return true;
+    std::set<std::string> runs;
+    for (size_t i = 0; i + 4 <= b.size(); i++) runs.insert(b.substr(i, 4));
+    size_t found = 0;
+    for (size_t i = 0; i + 4 <= a.size(); i++) found += runs.count(a.substr(i, 4));
+    return found * 4 > a.size();
+}
+
+bool WstDataPages::has(int page) const
+{
+    return std::any_of(channels_.begin(), channels_.end(), [&](const WstChannel& c) { return c.page == page; });
+}
+
+void WstDataPages::drop(int page)
+{
+    channels_.erase(std::remove_if(channels_.begin(), channels_.end(), [&](const WstChannel& c) { return c.page == page; }), channels_.end());
+}
+
+// in a noisy signal digits of the page number, the type and the subchannel are read wrong: a little of a strong channel turns
+// up beside it, under a number that differs in one digit. A weak channel with a text of its own stays.
+void WstDataPages::dropMisread()
+{
+    std::vector<WstChannel> good;
+    for (auto& l : channels_) {
+        const size_t n = l.data.size();
+        bool weak = (l.page & 15) > 9 || (l.page >> 4 & 15) > 9;
+        for (auto& o : channels_) {
+            const int d = o.page ^ l.page;
+            if (weak || &o == &l || (d >= 16 && (d & 15))) continue;
+            const size_t m = o.data.size();
+            if (n * 6 < m) weak = n < 1000 || n * 20 < m || isCopy(l.data, o.data);
+            else if (!d && n < m) weak = isCopy(l.data, o.data);
+        }
+        if (!weak) good.push_back(l);
+    }
+    channels_.swap(good);
+}
+
+WstDataPages wstSlowDataOf(const std::string& t34, const WstDataPages& ordinary)
+{
+    WstDataPages s;
+    const SlowWst w = slowWst(read_file(t34));
+    if (w.data.empty()) return s;
+    s.onlyData(2);
+    for (size_t i = 0; i + 34 <= w.data.size(); i += 34) s.packet(&w.data[i]);
+    s.finish();
+    s.dropMisread();
+    for (int p = 0; p < 256; p++) if (ordinary.has(0x800 | p)) s.drop(0x200 | p);
+    return s;
+}
+
 void WstFindFiles::write(Find& x, const std::string& stem, const std::string& ext, const std::string& data)
 {
     std::string name;
@@ -319,7 +374,7 @@ std::string screens(const std::string& s)
 
 struct Counts {               // the characters of a channel
     size_t often[256] = {0};
-    size_t all = 0, up = 0, printed = 0, ends = 0, screen = 0, shifted = 0, commands = 0;
+    size_t all = 0, up = 0, printed = 0, ends = 0, screen = 0, shifted = 0, commands = 0, near = 0;
     explicit Counts(const std::string& s)
     {
         for (size_t i = 0; i < s.size(); i++) {
@@ -328,6 +383,7 @@ struct Counts {               // the characters of a channel
             all++;
             often[(unsigned char)c]++;
             up += i && c == (s[i - 1] + 1);
+            near += i && c != s[i - 1] && s[i - 1] != kWstLost && ((c ^ s[i - 1]) & 0xFF) < 8;
             if (c == 14 && i + 1 < s.size() && s[i + 1] != kWstLost) { shifted++; commands += s[i + 1] >= 32 && s[i + 1] < 64; }
             ends += c == '\n';
             screen += c == 2;
@@ -337,8 +393,17 @@ struct Counts {               // the characters of a channel
 };
 
 // the character set in its order (a test) or a channel at rest
-bool idle(const std::string& s, const Counts& n)
+bool idle(const std::string& s, const Counts& n, bool noisy)
 {
+    if (noisy) {   // also the table of codes ("7F 7F 7F 7F h065  AA"), two characters in turn, the codes in another order
+                   // (only a few low bits change at a time)
+        size_t first = 0, second = 0;
+        for (int c = 33; c < 127; c++) { size_t v = n.often[c]; if (v > first) { second = first; first = v; } else if (v > second) second = v; }
+        std::set<std::string> runs;                          // few different ones: one line over and over
+        for (size_t i = 0; i + 3 <= s.size(); i++) runs.insert(s.substr(i, 3));
+        const bool isTable = n.often[0x7F] * 12 > n.all && n.often[(int)'h'] * 60 > n.all;
+        if (n.up * 5 > n.all || isTable || n.near * 7 > n.all * 2 || (runs.size() < 1500 && runs.size() * 8 < s.size()) || (first + second) * 2 > n.all) return true;
+    }
     return !n.all || n.up * 2 > n.all || n.often[0] * 10 > n.all * 7 || (n.often[0] + n.often[0x1A]) * 10 > n.all * 9 ||
            std::set<char>(s.begin(), s.end()).size() < 8;
 }
@@ -385,10 +450,10 @@ void addWstDataFinds(std::vector<Find>& out, const WstDataPages& s, const std::s
         const std::string at = where + fmt(", data channel %03X", c.page) + (c.sub > 0 ? fmt("/%d", c.sub) : "");
         if (isStargate(c)) continue;
         const Counts n(c.data);
-        if (idle(c.data, n)) continue;
+        if (idle(c.data, n, s.noisy())) continue;
         const bool drawing = n.shifted * 20 >= n.all && n.commands * 10 >= n.shifted * 7;
-        const bool teleprinter = isTeleprinter(c.data);
-        const bool printed = teleprinter || (!drawing && n.printed * 100 >= n.all * 90);
+        const bool teleprinter = isTeleprinter(c.data, s.noisy());
+        const bool printed = teleprinter || (!drawing && n.printed * 100 >= n.all * (s.noisy() ? 75 : 90));
         Find x;
         std::string d = c.data;
         if (printed) {

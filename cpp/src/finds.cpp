@@ -638,13 +638,18 @@ std::vector<Find> findsCompute(const DecodeResult& r, const FindStatus& status)
     {   // 525 lines: data that is not for a screen (wstdata.h), of several services. From the packets as received: the pages are
         // made of a .t42 without them
         std::string t34 = ends_with_i(r.path, ".t34") ? r.path : r.teletext.project.empty() ? "" : path_join(r.teletext.project, basename(stem_path(r.path)) + ".t34");
+        if (!t34.empty() && !ends_with_i(r.path, ".t34")) {
+            const std::string whole = t34.substr(0, t34.size() - 4) + ttAsReceived();
+            if (exists(whole)) t34 = whole;
+        }
         if (!t34.empty() && exists(t34)) {
             try {
                 const std::string up = r.teletext.project.empty() ? "" : dirname(r.teletext.project);
                 auto folder = [&](const std::string& name) { return ends_with_i(up, "_vbi") ? path_join(up, name) : stem + "_" + name; };
-                const WstDataPages data = wstDataOf(t34);
-                if (status && !data.empty()) status("Teletext: reading the data services");
+                const WstDataPages data = wstDataOf(t34), slow = wstSlowDataOf(t34, data);
+                if (status && (!data.empty() || !slow.empty())) status("Teletext: reading the data services");
                 addWstDataFinds(out, data, "WST lines", folder);
+                addWstDataFinds(out, slow, "WST lines, 5.55 Mbit/s signal", folder);
             } catch (const std::exception&) {}
         }
     }

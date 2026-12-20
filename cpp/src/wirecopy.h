@@ -5,6 +5,7 @@
 // story, "REUTERS NEWS" above it, "COPYRIGHT (C) THE SPORTS NETWORK" - and that is told as it is: a credit, which is not the name of the service.
 #include <string>
 
-bool isTeleprinter(const std::string& s);   // is the data in the 5-bit code
+// is the data in the 5-bit code; noisy: from a signal with many wrong characters (slowwst.h)
+bool isTeleprinter(const std::string& s, bool noisy = false);
 std::string teleprinterText(const std::string& s);   // the code of American machines -> ASCII
 std::string wireCredits(const std::string& text);    // "AP", "AP, Dow Jones"; "" = no agency is credited

@@ -17,6 +17,7 @@
 // the screen may be in the same magazine. The 24 bytes after the 8 Hamming ones, odd parity:
 //   type (Hamming 8/4, as the number of the subchannel and of the packet), data, a byte that says nothing
 //   type F: subchannel, number of the packet 0-7, 20 characters; sent twice. Types 0 and 1: 22 bytes with no number
+// The slower form of 525-line teletext (slowwst.h) has such channels in magazine 2.
 #include <array>
 #include <cstdint>
 #include <functional>
@@ -48,6 +49,11 @@ public:
     const std::map<int, std::vector<WstDataPage>>& pages() const { return pages_; }   // by page number (0x314)
     const std::vector<WstChannel>& channels() const { return channels_; }
     bool empty() const { return pages_.empty() && channels_.empty(); }
+    void onlyData(int mag) { dataMag_ = mag; }   // the magazine of the channels, when not 8
+    bool noisy() const { return dataMag_ != 0; }   // from the slower signal: many characters are wrong
+    void dropMisread();
+    void drop(int page);
+    bool has(int page) const;
 private:
     struct Tx { int64_t at = 0; int page = -1; std::vector<uint8_t> b; std::vector<char> known; int rows = 0, last = 0; };   // 760 bytes
     struct Head { int page; std::array<uint8_t, 24> b; bool alone; };
@@ -60,11 +66,14 @@ private:
     bool headOpen_[8] = {false};
     std::vector<WstChannel> channels_;
     int64_t n_ = 0;
+    int dataMag_ = 0;
 };
 
 // a row 0 of 525-line teletext that begins a data page (34 bytes)
 bool wstDataHeader(const uint8_t* p);
 WstDataPages wstDataOf(const std::string& t34);
+// the channels of the slower signal (slowwst.h); those that the ordinary one has in magazine 8 as well are left out
+WstDataPages wstSlowDataOf(const std::string& t34, const WstDataPages& ordinary);
 
 // the data of pages in a row, kWstLost where one is missing in between
 std::string wstStream(const std::vector<WstDataPage>& pages);

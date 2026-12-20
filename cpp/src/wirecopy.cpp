@@ -28,7 +28,7 @@ static bool teletyped(const std::string& s)
     return letters >= 200 && vowels * 100 >= letters * 28 && vowels * 100 <= letters * 48 && gaps * 12 >= letters && letters > rest;
 }
 
-bool isTeleprinter(const std::string& s)
+bool isTeleprinter(const std::string& s, bool noisy)
 {
     size_t all = 0, five = 0, six = 0, shifts = 0;
     for (char c : s) {
@@ -40,7 +40,7 @@ bool isTeleprinter(const std::string& s)
     }
     if (shifts * 100 < all) return false;
     // noise sets a bit that the code does not use now and then, so not every character is below 32
-    return five * 50 >= all * 49 || (five * 100 >= all * 88 && six * 100 >= all * 94 && teletyped(s));
+    return five * 50 >= all * 49 || (five * 100 >= all * (noisy ? 70 : 88) && six * 100 >= all * (noisy ? 80 : 94) && teletyped(s));
 }
 
 std::string wireCredits(const std::string& text)
