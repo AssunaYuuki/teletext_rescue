@@ -1825,8 +1825,9 @@ bool decodeFile(const std::string& path, const DecodeOptions& opt, DecodeResult&
                 }
                 std::vector<const uint8_t*> ptr;
                 for (int f = 0; f < got; f++) ptr.push_back(&cbuf[(size_t)f * g.frameBytes() + (size_t)l * g.lineBytes]);
-                if (forced(l) == LineForce::Auto && !g.pal && fdLineRate(ptr, g) == 353) {
+                if (!g.pal && fdLineRate(ptr, g) == 353) {
                     // teletext packets at the slower rate (slowwst.h): read once, with a channel model for every line
+                    // (a line set by hand to 5.7 Mbit/s too: that names the signal, not its exact rate)
                     FastLineJob j;
                     j.index = l;
                     j.lineNo = lno;
