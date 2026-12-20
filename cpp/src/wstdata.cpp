@@ -1,6 +1,7 @@
 #include "wstdata.h"
 #include "finds.h"
 #include "nabts/teletext.h"
+#include "stargate.h"
 #include "ui/util.h"
 #include <algorithm>
 #include <cstring>
@@ -346,6 +347,8 @@ void addWstDataFinds(std::vector<Find>& out, const WstDataPages& s, const std::s
 {
     WstFindFiles files;
     files.dir = folder("teletext_data_files");
+    StargateFinds stargate(folder("stargate_files"));
+    stargate.add(out, s, where);
     auto add = [&](Find& x, const std::string& kind, int page, int sub, const std::string& at, const std::string& ext, const std::string& data) {
         x.where = at;
         x.size = data.size();
@@ -362,6 +365,7 @@ void addWstDataFinds(std::vector<Find>& out, const WstDataPages& s, const std::s
     };
     for (auto& c : s.channels()) {
         const std::string at = where + fmt(", data channel %03X", c.page) + (c.sub > 0 ? fmt("/%d", c.sub) : "");
+        if (isStargate(c)) continue;
         const Counts n(c.data);
         if (idle(c.data, n)) continue;
         const bool drawing = n.shifted * 20 >= n.all && n.commands * 10 >= n.shifted * 7;
@@ -384,11 +388,13 @@ void addWstDataFinds(std::vector<Find>& out, const WstDataPages& s, const std::s
             x.service = title.empty() ? "data service, not identified" : "data service; its pictures show the title \"" + title + "\"";
         }
         x.status = fmt("%d packets of data, %zu bytes", c.packets(), d.size());
+        if (printed && stargate.addText(out, x, at, c.page, d)) continue;
         add(x, "page", c.page, c.sub, at, printed ? ".txt" : ".bin", d);
     }
     for (auto& kv : s.pages()) {
         if (kv.second.empty()) continue;
         const std::string at = where + fmt(", data page %03X", kv.first);
+        if (isStargate(kv.second)) continue;
         std::string d = wstStream(kv.second);
         size_t printed = 0, all = 0;
         for (char c : d) if (c && c != kWstLost) { all++; printed += (c >= 32 && c < 127) || c == '\r' || c == '\n'; }
@@ -403,6 +409,7 @@ void addWstDataFinds(std::vector<Find>& out, const WstDataPages& s, const std::s
             x.service = "data service, not identified";
         }
         x.status = fmt("%zu pages of data, %zu bytes", kv.second.size(), d.size());
+        if (isText && stargate.addText(out, x, at, kv.first, d)) continue;
         add(x, "page", kv.first, 0, at, isText ? ".txt" : ".bin", d);
     }
 }

@@ -33,6 +33,7 @@ Drop a raw VBI recording, a FLAC-compressed capture, a 16-bit `.tbc`, a packet s
 | **WSS & CGMS-A** | **625-line WSS** (EN 300 294) and **525-line WSS / CGMS-A** (IEC 61880 / EIA-J CPR-1204) aspect ratio & copy-protection decoding |
 | **DVB Transport Streams** | **EN 300 472** Teletext, **EN 301 775** DVB VBI (**VPS `0xC3`**, **WSS `0xC4`**, **Closed Captions `0xC5`**, **Inverted Teletext `0xC0`**), **EN 300 743** DVB Subtitles (PNG export), and full PSI/SI table inspection (PAT/PMT/SDT/NIT/EIT/TDT) |
 | **EN 300 708 Teletext Datacasts** | Generic **IDL Format A & B** (`X/30`–`X/31`), **Page Format Clear (PFC)** including **NexTView EPG**, plus dedicated decoders for **3DA Web-Push** (with inline Web Audio MIDI playback), **RAI Telesoftware / ITALCOM / Borsa / Skydata**, **EuroNews Reuters**, **Бизнес-Текст**, **TeletextData / ТхТ**, **IBS/ITS**, and **InterTVNet** |
+| **Stargate (USA)** | Usenet news sent by satellite in the teletext of WTBS Atlanta, 1984–88. Articles are put together from their packets, repaired by the error correction sent with them, and checked by their checksums (the 1984–85 format has none) |
 | **TV-Inform (Russia)** | **GOST R 50822-95** (fT1/fT2/fT3, Hamming multi-line streams) and **Norpak 5.73 Mbit/s** GF(256) product-code streams & document decoding |
 | **Other Broadcast Services** | **Nielsen AMOL I** (source ID & broadcast clock), **VITC** timecode & user bits, **ORT line-6 timecode**, **Interactive Network** (framing `2D`, CRC-32), **VideoCrypt I/II**, **Nagravision Syster** ECM/EMM, and **VITS** test signals |
 
