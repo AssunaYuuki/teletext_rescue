@@ -1,6 +1,7 @@
 #include "wstdata.h"
 #include "finds.h"
 #include "nabts/teletext.h"
+#include "pricedata.h"
 #include "stargate.h"
 #include "ui/util.h"
 #include "wirecopy.h"
@@ -369,6 +370,17 @@ void addWstDataFinds(std::vector<Find>& out, const WstDataPages& s, const std::s
         x.type = "text, wire copy";
         x.service = "wire service, provider not identified; copy credited to " + credits;
     };
+    auto prices = [&](const PriceTable& t, const char* what, int page, int sub, const std::string& at) {
+        Find x;
+        x.kind = Find::Text;
+        x.text = wstLines(t.data);
+        x.name = fmt("%s, page %03X", what, page);
+        x.type = t.type;
+        x.service = std::string(what) + ", provider not identified";
+        x.status = fmt("%d %s; %d damaged records left out", t.rows, t.unit, t.damaged);
+        if (!t.from.empty()) x.when = "clock in the data " + t.from + (t.to == t.from ? "" : " to " + t.to);
+        add(x, t.stem, page, sub, at, ".csv", t.data);
+    };
     for (auto& c : s.channels()) {
         const std::string at = where + fmt(", data channel %03X", c.page) + (c.sub > 0 ? fmt("/%d", c.sub) : "");
         if (isStargate(c)) continue;
@@ -407,6 +419,8 @@ void addWstDataFinds(std::vector<Find>& out, const WstDataPages& s, const std::s
         if (kv.second.empty()) continue;
         const std::string at = where + fmt(", data page %03X", kv.first);
         if (isStargate(kv.second)) continue;
+        PriceTable stocks;
+        if (stockPrices(kv.second, stocks)) { prices(stocks, "stock prices", kv.first, 0, at); continue; }
         std::string d = wstStream(kv.second);
         size_t printed = 0, all = 0;
         for (char c : d) if (c && c != kWstLost) { all++; printed += (c >= 32 && c < 127) || c == '\r' || c == '\n'; }
