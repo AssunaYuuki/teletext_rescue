@@ -32,7 +32,7 @@ std::string ttPagesDir(const std::string& recording)
 }
 
 bool ttBuild(const Bytes& stream, bool is525, const std::string& dir0, const std::string& sourceName, TtResult& out,
-             const std::function<void(const std::string&)>& log, std::string& err)
+             const std::function<void(const std::string&)>& log, std::string& err, const Bytes& slowPackets)
 {
     out = TtResult{};
     // во временную папку не пишем никогда: страницы строятся рядом с записью (иначе человек их не находит)
@@ -58,7 +58,10 @@ bool ttBuild(const Bytes& stream, bool is525, const std::string& dir0, const std
         const std::string whole = path_join(dir, basename(stem_path(sourceName)) + ttAsReceived());
         std::error_code gone;
         fs::remove(P(whole), gone);
-        const SlowWst slow = is525 ? slowWst(stream) : SlowWst();
+        const std::string aside = path_join(dir, basename(stem_path(sourceName)) + ttSlowPackets());
+        fs::remove(P(aside), gone);
+        if (!slowPackets.empty()) write_file(aside, slowPackets);
+        const SlowWst slow = is525 ? slowWst(stream, slowPackets) : SlowWst();
         if (slow.packets) {   // the pages of the slower signal go to the builder put together; the packets as they came stay aside
             Bytes both = slow.rest;
             both.insert(both.end(), slow.shown.begin(), slow.shown.end());

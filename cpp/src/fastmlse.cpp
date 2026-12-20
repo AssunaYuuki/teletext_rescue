@@ -44,6 +44,7 @@ mlse::Model modelFor(const FastLineJob& j, double spb)
         m.code = [](const uint8_t*, int i) { return i < 5 ? 1 : 0; };
         break;
     case 'W':
+    case 'S':
         m.pre[2] = 0x27;
         m.nbytes = 34;
         m.good = [](const uint8_t* p) { return mlse::hamExact(p[0]) >= 0 && mlse::hamExact(p[1]) >= 0; };
@@ -278,14 +279,14 @@ std::vector<FastPacket> fdSecondPass(VbiFile& vf, const std::vector<FastLineJob>
     std::vector<uint8_t> buf;
     for (size_t jn = 0; jn < jobs.size(); jn++) {
         const FastLineJob& j = jobs[jn];
-        const double spb = g.lineSamples / g.fastRate;
+        const double spb = g.lineSamples / (j.rate > 0 ? j.rate : g.fastRate);
         char b[240];
         size_t lines = 0, good = 0, kept = 0;
         std::vector<FastPacket> pk;
         bool onGpu = false, noPrior = false;
         // Japanese teletext (E) stays on the processor: its channel follows the tape line by line there, the GPU
         // batch only between thousands of lines (NHK 1996 4fsc: 1418 pages on the processor, 1370 on the GPU)
-        if (gpu && j.kind != 'E') onGpu = secondPassGpu(vf, j, spb, cancel, progress, jn, jobs.size(), pk, lines, good, kept, noPrior);
+        if (gpu && j.kind != 'E' && j.rate <= 0) onGpu = secondPassGpu(vf, j, spb, cancel, progress, jn, jobs.size(), pk, lines, good, kept, noPrior);
         if (cancel && *cancel) return {};
         if (onGpu && j.kind == 'W' && !g.pal && (noPrior || good * 10 < lines * 8)) {
             // the processor can look for the line by its framing code
@@ -302,7 +303,7 @@ std::vector<FastPacket> fdSecondPass(VbiFile& vf, const std::vector<FastLineJob>
         if (!onGpu) {
         const mlse::Model model = modelFor(j, spb);
         Framing framing(model.pre[2], spb);
-        bool byFraming = false;
+        bool byFraming = j.rate > 0;
         auto take = [&](const uint8_t* p, LineSig& s) {
             getLine(p, g, s);
             if (s.ok && byFraming) s.ok = framing.place(s, (int)g.lineSamples);
@@ -332,7 +333,7 @@ std::vector<FastPacket> fdSecondPass(VbiFile& vf, const std::vector<FastLineJob>
                     if (r.good) { rel.push_back(r.off - s.edge); mets.push_back(r.met); edges.push_back(s.edge); }
                 }
             }
-            if (g.pal || j.kind != 'W') break;
+            if (g.pal || j.kind != 'W') break;   // S: only by the framing code
             const double now = tried ? (double)rel.size() / tried : 0;
             if (byFraming ? now >= share : now > .93 || share >= 0) break;
             share = byFraming ? 2 : now;         // the run-in is little help on this tape: which of the two finds more?

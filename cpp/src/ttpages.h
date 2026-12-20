@@ -19,9 +19,11 @@ struct TtResult {
 // stream: .t34 bytes (34 per packet) when is525, otherwise .t42 bytes (42 per packet).
 // dir: where the project goes. log receives the builder's messages.
 bool ttBuild(const Bytes& stream, bool is525, const std::string& dir, const std::string& sourceName, TtResult& out,
-             const std::function<void(const std::string&)>& log, std::string& err);
+             const std::function<void(const std::string&)>& log, std::string& err, const Bytes& slowPackets = Bytes());
 // a .t34 stream with the slower signal in it (slowwst.h) is kept as received under the recording's name + this
 inline const char* ttAsReceived() { return ".received.t34"; }
+// slowPackets: those of the slower signal when a raw capture was read at its rate; kept under the name + this
+inline const char* ttSlowPackets() { return ".slow.t34"; }
 // working folder for a recording's teletext project: %TEMP%\TeletextRescue\<name>_teletext
 std::string ttWorkDir(const std::string& recording);
 // where the pages of a recording are built: <recording folder>\<name>_teletext — next to the file itself,

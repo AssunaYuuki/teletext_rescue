@@ -304,10 +304,10 @@ void WstDataPages::dropMisread()
     channels_.swap(good);
 }
 
-WstDataPages wstSlowDataOf(const std::string& t34, const WstDataPages& ordinary)
+WstDataPages wstSlowDataOf(const std::string& t34, const WstDataPages& ordinary, const std::string& clean)
 {
     WstDataPages s;
-    const SlowWst w = slowWst(read_file(t34));
+    const SlowWst w = slowWst(read_file(t34), clean.empty() ? Bytes() : read_file(clean));
     if (w.data.empty()) return s;
     s.onlyData(2);
     for (size_t i = 0; i + 34 <= w.data.size(); i += 34) s.packet(&w.data[i]);

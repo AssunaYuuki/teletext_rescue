@@ -7,6 +7,7 @@
 // A slicer running at the ordinary rate still finds the framing code and takes 34 bytes, in which a bit is read twice every
 // 32: this undoes it as far as it goes (the program that made the stream may have turned bits for odd parity of bytes that
 // are none).
+// In a raw capture the lines of the signal are found by their bit rate and read at it, and nothing is lost.
 // What is in it here: in 1982-83 a teletext magazine (101-173: demonstration pages of Satellite Syndicated Systems, which
 // name themselves Cabletext; 300-373: test pages), and in all of them data channels in magazine 2 (wstdata.h).
 // Its pages are divided 30 + 10 as those of magazine 4 on later WTBS tapes: a row is a check byte and 30 characters, the last
@@ -21,4 +22,6 @@ struct SlowWst {
     Bytes shown;             // its pages, every text of a page once, put together from all its copies: .t34, 32 + 8
     Bytes data;              // the packets of its data channels, .t34, a packet sent several times once
 };
-SlowWst slowWst(const Bytes& t34);
+// clean: packets of the slower signal read from the lines of a raw capture at their own rate (decoder.cpp), 34 bytes each;
+// the stream t34 is then without them
+SlowWst slowWst(const Bytes& t34, const Bytes& clean = Bytes());

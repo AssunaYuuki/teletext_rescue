@@ -148,7 +148,7 @@ void put(Bytes& out, int mag, int row, const uint8_t* t32)
 }
 }  // namespace
 
-SlowWst slowWst(const Bytes& d)
+SlowWst slowWst(const Bytes& d, const Bytes& clean)
 {
     SlowWst r;
     const size_t n = d.size() / 34;
@@ -158,7 +158,7 @@ SlowWst slowWst(const Bytes& d)
         const int c = retime(&d[i * 34], s);
         return c <= 18 && c + 6 < c0;
     };
-    {   // is there such a signal at all? Noise passes for it in less than one packet of a hundred
+    if (clean.empty()) {   // is there such a signal at all? Noise passes for it in less than one packet of a hundred
         size_t seen = 0, found = 0;
         Soft s;
         for (size_t i = 0, step = std::max<size_t>(1, n / 20000); i < n; i += step) { seen++; found += slow(i, s); }
@@ -167,9 +167,15 @@ SlowWst slowWst(const Bytes& d)
     struct Packet { int mag, row; Soft s; };
     std::vector<Packet> all;
     r.rest.reserve(d.size());
-    for (size_t i = 0; i < n; i++) {
+    const size_t whole = clean.size() / 34;
+    if (whole) r.rest = d;
+    for (size_t i = 0; i < (whole ? whole : n); i++) {
         Packet p;
-        if (slow(i, p.s)) {
+        if (whole) {
+            for (int k = 0; k < kBits; k++) p.s.v[k] = clean[i * 34 + k / 8] >> (k & 7) & 1 ? 1.f : -1.f;
+            p.s.n = 1;
+        }
+        if (whole || slow(i, p.s)) {
             const int a = p.s.hamming(0);
             p.mag = a & 7;
             p.row = a >> 3 | p.s.hamming(1) << 1;

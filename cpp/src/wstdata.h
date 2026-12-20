@@ -73,7 +73,8 @@ private:
 bool wstDataHeader(const uint8_t* p);
 WstDataPages wstDataOf(const std::string& t34);
 // the channels of the slower signal (slowwst.h); those that the ordinary one has in magazine 8 as well are left out
-WstDataPages wstSlowDataOf(const std::string& t34, const WstDataPages& ordinary);
+// clean: file of its packets read from a raw capture at their own rate, if there is one
+WstDataPages wstSlowDataOf(const std::string& t34, const WstDataPages& ordinary, const std::string& clean = "");
 
 // the data of pages in a row, kWstLost where one is missing in between
 std::string wstStream(const std::vector<WstDataPage>& pages);

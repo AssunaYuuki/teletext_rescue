@@ -51,6 +51,10 @@ std::vector<std::string> fd2dCrc(std::vector<FastPacket>& pk);
 // forceRate > 0 fixes the bit rate (multiples of fH) instead of searching.
 FastCalib fdCalibrate(const std::vector<const uint8_t*>& lines, const VbiGeometry& g, double forceRate = 0);
 
+// The bit rate of a 525-line line by its transitions: 364, or 353 for the slower form of teletext (slowwst.h);
+// 0 = neither shows.
+double fdLineRate(const std::vector<const uint8_t*>& lines, const VbiGeometry& g);
+
 // Finds the sync in decoded bits; returns false if none.
 bool fdFindSync(const uint8_t* bits, int nb, char& kind, int& pos, int& err);
 FastPacket fdMakePacket(const uint8_t* bits, int nb, char kind, int pos, int err);
@@ -58,11 +62,12 @@ FastPacket fdMakePacket(const uint8_t* bits, int nb, char kind, int pos, int err
 int hamming84(uint8_t b); // -1 if uncorrectable
 
 // One 5.7 Mbit/s line whose kind is known (N NABTS, W WST, X framing 2D,
-// E NABTS sync without a NABTS header).
+// E NABTS sync without a NABTS header, S WST at the slower rate: slowwst.h).
 struct FastLineJob {
     int index = 0, lineNo = 0, field = 1;
     char kind = 0;
     std::vector<int> services; // 2D: service bytes seen on the line
+    double rate = 0;           // bits a line, when not the usual rate of the capture's standard
     bool cycle8 = false;       // 2D: the counter byte runs the 8-step cycle 8B 9C 4D C6 17 E8 39 5A
 };
 // Reads the lines again with the per-line channel MLSE (fastmlse.cpp);
