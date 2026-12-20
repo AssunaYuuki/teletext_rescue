@@ -257,7 +257,10 @@ int t34_to_t42(const std::string &src, const std::string &dst, Progress &pr) {
     // Magazine 4 on the tapes of WTBS (test pages, the AP news of page 499 of Electra) divides its pages 30 + 10, not 32 + 8, and
     // keeps the gearing packets in its own magazine. A row 1-19 is a check byte, 30 characters and a check byte; a
     // header has 22 characters so. Row 20 comes six times a page: Hamming 8/4 number of its first row (0, 3 .. 15),
-    // then the last 10 characters of three rows. Row 21 does the same for rows 18 and 19, its number is 2
+    // then the last 10 characters of three rows. Row 21 does the same for rows 18 and 19, its number is 2.
+    // The 30 + 10 division of rows follows the example in "Possible application to 525/60 Systems", an appendix to the
+    // UK Broadcast Teletext Specification (September 1976, published jointly by the BBC, the IBA and BREMA). The recordings
+    // use the same idea, but the packets are addressed differently in practice.
     bool split[8] = {false}, blended[8] = {false};
     {
         int r20[8] = {0}, r20num[8] = {0}, r21[8] = {0}, r21num[8] = {0}, placed[8] = {0}, agree[8] = {0}, last[8];

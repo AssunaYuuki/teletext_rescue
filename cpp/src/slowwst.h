@@ -12,6 +12,9 @@
 // name themselves Cabletext; 300-373: test pages), and in all of them data channels in magazine 2 (wstdata.h).
 // Its pages are divided 30 + 10 as those of magazine 4 on later WTBS tapes: a row is a check byte and 30 characters, the last
 // 10 characters of three rows are in a row 20 (its first byte: number of the first one), those of rows 18 and 19 in row 21.
+// The 30 + 10 division of rows follows the example in "Possible application to 525/60 Systems", an appendix to the
+// UK Broadcast Teletext Specification (September 1976, published jointly by the BBC, the IBA and BREMA). The recordings
+// use the same idea, but the packets are addressed differently in practice.
 #include "ui/util.h"
 #include <string>
 
