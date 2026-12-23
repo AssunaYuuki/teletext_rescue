@@ -285,6 +285,11 @@ std::vector<FastPacket> fdSecondPass(VbiFile& vf, const std::vector<FastLineJob>
             note(b);
             continue;
         }
+        if (j.byHand && good * 4 < lines) {   // set by hand: the user knows better than the check, nothing dropped
+            snprintf(b, sizeof b, "  line %d field %d: set by hand to %c, the check fails here, first reading kept", j.lineNo, j.field, j.kind);
+            note(b);
+            continue;
+        }
         if (j.kind != 'E' && good * 4 < lines) {
             snprintf(b, sizeof b, "  line %d field %d: not %c after all (%zu of %zu checked), dropped", j.lineNo, j.field, j.kind, good, lines);
             note(b);

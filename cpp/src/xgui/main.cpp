@@ -365,15 +365,17 @@ static void pick_device(bool force, std::function<void(bool)> then)
            });
 }
 
-static void decode(const std::string &f, bool reunpack, bool again)
+// lf: line types set by hand (VBI lines window); fmForce: the layout the lines were viewed in
+static void decode(const std::string &f, bool reunpack, bool again, const std::map<int, LineForce> &lf = {}, VbiFormat fmForce = VbiFormat::Unknown)
 {
-    pick_device(false, [f, reunpack, again](bool gpu) {
+    pick_device(false, [f, reunpack, again, lf, fmForce](bool gpu) {
         auto res = std::make_shared<DecodeResult>();
-        VbiFormat fm = g_format;
+        VbiFormat fm = fmForce != VbiFormat::Unknown ? fmForce : g_format;
         bool unv = g_unverified;
-        run_task("Opening " + basename(f), [f, res, gpu, fm, unv, reunpack, again](Task &t) {
+        run_task("Opening " + basename(f), [f, res, gpu, fm, unv, reunpack, again, lf](Task &t) {
             DecodeOptions opt;
             opt.gpu = gpu; opt.force = fm; opt.keepUnverified = unv; opt.cancel = &t.cancel; opt.reunpack = reunpack; opt.again = again;
+            opt.lineForce = lf;
             opt.progress = [&](double, const std::string &s) { std::lock_guard<std::mutex> l(t.mu); t.step = s; };
             opt.log = [&](const std::string &s) { std::lock_guard<std::mutex> l(t.mu); t.log.push_back(s); };
             opt.count = [&](int64_t a, int64_t b) { std::lock_guard<std::mutex> l(t.mu); t.done = a; t.all = b; };
@@ -412,6 +414,35 @@ static void open_recording(const std::string &f)
         return;
     }
     decode(f, false, false);
+}
+
+// the recording decoded again with the line types set by hand in the VBI lines window
+void decode_lines(const std::string &f, VbiFormat fm, const std::map<int, LineForce> &lf)
+{
+    if (!exists(f)) { message("Could not open", "The file does not exist:\n" + f); return; }
+    decode(f, false, true, lf, fm);
+}
+
+// the raw lines of a recording, nothing decoded: line types can be set by hand there and the
+// recording decoded with them
+static void view_lines_dialog()
+{
+    open_file_dialog("VBI recording", "vbi;tbc;flac", [](std::string f) {
+        if (f.empty()) return;
+        auto res = std::make_shared<DecodeResult>();
+        VbiFormat fm = g_format;
+        run_task("Opening " + basename(f), [f, res, fm](Task &t) {
+            DecodeOptions opt;
+            opt.probeOnly = true; opt.force = fm; opt.cancel = &t.cancel;
+            opt.progress = [&](double, const std::string &s) { std::lock_guard<std::mutex> l(t.mu); t.step = s; };
+            opt.log = [&](const std::string &s) { std::lock_guard<std::mutex> l(t.mu); t.log.push_back(s); };
+            std::string err;
+            if (!decodeFile(f, opt, *res, err)) {
+                if (t.cancel) throw Cancelled();
+                throw std::runtime_error(err);
+            }
+        }, [res](bool ok) { if (ok) lines_window(res); });
+    });
 }
 
 void open_results(const ResultPtr &r)
@@ -532,6 +563,7 @@ static void main_window()
             if (ImGui::MenuItem("Open .vbi recording\xE2\x80\xA6")) open_vbi_dialog();
             if (ImGui::MenuItem("Open teletext / NABTS packets (.t42, .t34, .t33)\xE2\x80\xA6")) open_packets_dialog();
             if (ImGui::MenuItem("Live VBI capture (TV card / .vbi)\xE2\x80\xA6")) capture_window();
+            if (ImGui::MenuItem("View VBI lines (no decoding), set line types by hand\xE2\x80\xA6")) view_lines_dialog();
             if (ImGui::BeginMenu("Recent")) {
                 Json &rec = state()["recent"];
                 if (rec.size() == 0) ImGui::MenuItem("(empty)", nullptr, false, false);
@@ -600,6 +632,10 @@ static void main_window()
     wrapped(MUTED, "A recording is examined automatically: the capture chip and format (bt8x8, cx88, saa713x, cx23885, ivtv/cx18, em28xx, 4fsc .tbc) "
                    "and every VBI line are identified and everything readable is decoded and opened.");
     ImGui::PopTextWrapPos();
+    ImGui::PushStyleColor(ImGuiCol_Button, 0);
+    ImGui::PushStyleColor(ImGuiCol_Text, ACCENT2);
+    if (ImGui::Button("View VBI lines (no decoding), set line types by hand\xE2\x80\xA6")) view_lines_dialog();
+    ImGui::PopStyleColor(2);
     ImGui::Dummy(ImVec2(0, 12));
     float cw = (ImGui::GetContentRegionAvail().x - 12) / 2, ch = ImGui::GetContentRegionAvail().y - 16;
     card("##recent", ImVec2(cw, ch), [] {

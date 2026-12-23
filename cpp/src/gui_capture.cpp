@@ -684,9 +684,9 @@ struct CaptureWin : Window {
         HMENU m = CreatePopupMenu();
         int cur = dec.lineForce(index);
         bool pal = snap.geom.pal;
-        for (int i = 0; i < (int)LineForce::Count; i++) {
-            LineForce f = (LineForce)i;
-            if (pal ? f == LineForce::SilentRadio : (f == LineForce::Teletext625 || f == LineForce::Norpak || f == LineForce::TviT1 || f == LineForce::TviT2 || f == LineForce::TviT3)) continue;
+        for (LineForce f : kLineForceMenu) {
+            const int i = (int)f;
+            if (!lineForceOffered(f, pal) || (!pal && (f == LineForce::TviT1 || f == LineForce::TviT2 || f == LineForce::TviT3))) continue;
             std::string name = lineForceName(f);
             if (f == LineForce::Teletext625) name = "Teletext WST 625";
             if (f == LineForce::Auto) name = "Automatic (the program decides)";

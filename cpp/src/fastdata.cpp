@@ -97,11 +97,12 @@ int hamming84(uint8_t b)
     return -1;
 }
 
-bool fdFindSync(const uint8_t* bits, int nb, char& kind, int& pos, int& err)
+bool fdFindSync(const uint8_t* bits, int nb, char& kind, int& pos, int& err, char only)
 {
     err = 99;
     for (int p = 0; p + 40 < nb && p < 72; p++)
         for (auto& sp : kSync) {
+            if (only && sp.kind != only) continue;
             int e = 0;
             for (int i = 0; i < 8; i++) e += bits[p + 8 + i] != (i % 2 == 0);
             for (int i = 0; i < 8 && e <= err; i++) e += bits[p + 16 + i] != ((sp.framing >> i) & 1);
@@ -124,7 +125,7 @@ FastPacket fdMakePacket(const uint8_t* bits, int nb, char kind, int pos, int err
     return pk;
 }
 
-FastCalib fdCalibrate(const std::vector<const uint8_t*>& raw, const VbiGeometry& g, double forceRate)
+FastCalib fdCalibrate(const std::vector<const uint8_t*>& raw, const VbiGeometry& g, double forceRate, char only)
 {
     FastCalib best;
     std::vector<Line> ls;
@@ -146,7 +147,7 @@ FastCalib fdCalibrate(const std::vector<const uint8_t*>& raw, const VbiGeometry&
                        bits[i].data());
             char kind;
             int pos, err;
-            if (fdFindSync(bits[i].data(), kFastBits, kind, pos, err)) {
+            if (fdFindSync(bits[i].data(), kFastBits, kind, pos, err, only)) {
                 good.push_back((int)i);
                 kinds[kind == 'N' ? 0 : kind == 'W' ? 1 : 2]++;
             }
@@ -199,13 +200,13 @@ FastCalib fdCalibrate(const std::vector<const uint8_t*>& raw, const VbiGeometry&
     best.rate = bestRate;
     best.syncRate = (double)good.size() / ls.size();
     int k = std::max_element(kinds, kinds + 3) - kinds;
-    best.kind = "NWX"[k];
+    best.kind = only ? only : "NWX"[k];
     if (best.kind == 'N') {
         int ok = 0, tot = 0;
         for (int i : good) {
             char kind;
             int pos, err;
-            fdFindSync(bits[i].data(), kFastBits, kind, pos, err);
+            fdFindSync(bits[i].data(), kFastBits, kind, pos, err, only);
             FastPacket pk = fdMakePacket(bits[i].data(), kFastBits, kind, pos, err);
             for (int b = 3; b < 8 && b < (int)pk.bytes.size(); b++, tot++) ok += hamming84(pk.bytes[b]) >= 0;
         }
