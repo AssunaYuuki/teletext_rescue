@@ -627,7 +627,7 @@ Json extract_extras(const std::vector<Packet42> &st, Progress &pr) {
                 tr[i] = ham::h2418(p[3 + 3 * i], p[4 + 3 * i], p[5 + 3 * i]);
                 if (tr[i] < 0) ok = false; else good_cnt++;
             }
-            bool accept = (dc == 2) ? (good_cnt >= 10 && tr[0] == 0) : (good_cnt > 0);
+            bool accept = (dc == 2) ? (good_cnt >= 10 && tr[0] == 0) : (good_cnt >= 10);
             if (accept) {
                 if (row == 29) {
                     auto &tv = l25_m29[mag][dc];
@@ -815,21 +815,23 @@ Json extract_extras(const std::vector<Packet42> &st, Progress &pr) {
                     int ptr_row = 1 + ((N9 >> 7) & 3);
                     int ptr_slot = (N9 >> 5) & 3;
                     int ptr_half = (N9 >> 4) & 1;
-                    // EN 300 706 §10.5.1: pointer table has 4 pointers per type (Active: triplets 1..2, Adaptive: 3..4, Passive: 5..6, or triplet 0..12)
+                    // EN 300 706 §10.5.1.1: pointer table packet has triplet 0 (fallback) followed by 4 groups of 3
+                    // triplets (Active, Adaptive, Passive), each triplet holding 2 x 9-bit pointers.
                     auto rit = rmap->find(ptr_row);
                     if (rit == rmap->end()) return false;
-                    int ti = std::min(12, (type - 1) * 4 + ptr_slot);
+                    int ti = 1 + ptr_slot * 3 + (type - 1);
+                    if (ti < 1 || ti > 12) return false;
                     const u8 *rb = rit->second.data();
                     int pt = ham::h2418(rb[1 + 3 * ti], rb[2 + 3 * ti], rb[3 + 3 * ti]);
                     if (pt < 0) return false;
                     int t_off = ptr_half ? ((pt >> 9) & 0x1FF) : (pt & 0x1FF);
                     if (t_off == 0x1FF) return false;
-                    // Collect triplet stream from rows 1..25 (13 triplets per row starting at row 1, byte 1)
+                    // EN 300 706 §10.5.1.2: object definitions start at packet 3, triplet 0 (13 triplets per packet)
                     out_def.type = type;
                     out_def.triplets.clear();
                     int cur_t = t_off;
                     for (int guard = 0; guard < 120; guard++, cur_t++) {
-                        int rr = 1 + cur_t / 13, kk = cur_t % 13;
+                        int rr = 3 + cur_t / 13, kk = cur_t % 13;
                         auto it_r = rmap->find(rr);
                         if (it_r == rmap->end()) break;
                         const u8 *b = it_r->second.data();
@@ -837,7 +839,10 @@ Json extract_extras(const std::vector<Packet42> &st, Progress &pr) {
                         if (v < 0) break;
                         int addr = v & 0x3F, mode = (v >> 6) & 0x1F;
                         if (addr >= 40 && mode == 0x1F) break;
-                        if (guard == 0 && addr >= 40 && mode >= 0x15 && mode <= 0x17) continue;   // object definition header
+                        if (addr >= 40 && mode >= 0x15 && mode <= 0x17) {
+                            if (guard == 0) continue;   // this object's own definition header
+                            break;                      // start of the next object definition
+                        }
                         out_def.triplets.push_back(v);
                     }
                     return !out_def.triplets.empty();
@@ -897,19 +902,29 @@ Json extract_extras(const std::vector<Packet42> &st, Progress &pr) {
                     }
                     return true;
                 };
-                // Check MOT (xFE) row 19 default object/DRCS page links for this magazine (EN 300 706 §10.6)
+                // Check MOT (xFE) row 19 (GPOP/POP) and row 21 (GDRCS/DRCS) default links for this magazine (EN 300 706 §10.6.1.3)
                 std::string mot_links[4];   // 0=GPOP, 1=POP, 2=GDRCS, 3=DRCS
                 if (pmag > 0) {
                     std::string mot_pid = fmt("%dFE", pmag);
                     auto mi = hex_rows.find(mot_pid);
                     if (mi != hex_rows.end() && !mi->second.empty()) {
-                        auto r19 = mi->second.begin()->second.find(19);
-                        if (r19 != mi->second.begin()->second.end()) {
+                        const auto &mrows = mi->second.begin()->second;
+                        auto r19 = mrows.find(19);
+                        if (r19 != mrows.end()) {
                             const u8 *b = r19->second.data();
-                            for (int li = 0; li < 4; li++) {
+                            for (int li = 0; li < 2; li++) {
                                 int m_ = H(b[li * 10]), pt_ = H(b[li * 10 + 1]), pu_ = H(b[li * 10 + 2]);
                                 if (m_ >= 0 && pt_ >= 0 && pu_ >= 0 && !(pt_ == 15 && pu_ == 15))
                                     mot_links[li] = fmt("%d%X%X", (m_ & 7) ? (m_ & 7) : 8, pt_, pu_);
+                            }
+                        }
+                        auto r21 = mrows.find(21);
+                        if (r21 != mrows.end()) {
+                            const u8 *b = r21->second.data();
+                            for (int li = 0; li < 2; li++) {
+                                int m_ = H(b[li * 4]), pt_ = H(b[li * 4 + 1]), pu_ = H(b[li * 4 + 2]);
+                                if (m_ >= 0 && pt_ >= 0 && pu_ >= 0 && !(pt_ == 15 && pu_ == 15))
+                                    mot_links[2 + li] = fmt("%d%X%X", (m_ & 7) ? (m_ & 7) : 8, pt_, pu_);
                             }
                         }
                     }
@@ -958,9 +973,32 @@ Json extract_extras(const std::vector<Packet42> &st, Progress &pr) {
                             if (itl != l25_links[pid][sk].end() && !itl->second.empty()) lnk[li] = itl->second.top().first;
                         }
                     }
-                    // Scan sub_x26 for invoked POP/GPOP objects & DRCS chars and resolve them
+                    // Scan sub_x26 (and resolved POP/GPOP objects) for invoked objects & DRCS chars and resolve them
                     Json oo = Json::object(), dd = Json::object();
                     std::set<int> done_obj, done_drcs;
+                    auto add_drcs_triplet = [&](int v) {
+                        if (v < 0) return;
+                        int addr = v & 0x3F, mode = (v >> 6) & 0x1F, data = (v >> 11) & 0x7F;
+                        if (addr < 40 && mode == 0x0D) {
+                            int norm = (data >> 6) & 1;   // 0=GDRCS, 1=DRCS
+                            int cidx = data & 0x3F;
+                            int dkey = (norm << 6) | cidx;
+                            if (cidx < 48 && !done_drcs.count(dkey)) {
+                                done_drcs.insert(dkey);
+                                const std::string &target = norm ? lnk[3] : lnk[2];
+                                L25DrcsChar ch;
+                                if (!target.empty() && resolve_drcs_char(target, cidx, ch)) {
+                                    Json a = Json::array();
+                                    a.push(ch.mode);
+                                    std::string hex; hex.reserve(120);
+                                    static const char HEX[] = "0123456789ABCDEF";
+                                    for (uint8_t pxv : ch.px) hex.push_back(HEX[pxv & 15]);
+                                    a.push(hex);
+                                    dd[std::to_string(dkey)] = a;
+                                }
+                            }
+                        }
+                    };
                     for (auto &dk : sub_x26) {
                         for (int v : dk.second) {
                             if (v < 0) continue;
@@ -977,28 +1015,15 @@ Json extract_extras(const std::vector<Packet42> &st, Progress &pr) {
                                     if (!target.empty() && resolve_pop_obj(target, otype, N9, def)) {
                                         Json a = Json::array();
                                         a.push(def.type);
-                                        for (int tv : def.triplets) a.push(tv);
+                                        for (int tv : def.triplets) {
+                                            a.push(tv);
+                                            add_drcs_triplet(tv);
+                                        }
                                         oo[std::to_string(key)] = a;
                                     }
                                 }
-                            } else if (addr < 40 && mode == 0x0D) {
-                                int norm = (data >> 6) & 1;   // 0=GDRCS, 1=DRCS
-                                int cidx = data & 0x3F;
-                                int dkey = (norm << 6) | cidx;
-                                if (cidx < 48 && !done_drcs.count(dkey)) {
-                                    done_drcs.insert(dkey);
-                                    const std::string &target = norm ? lnk[3] : lnk[2];
-                                    L25DrcsChar ch;
-                                    if (!target.empty() && resolve_drcs_char(target, cidx, ch)) {
-                                        Json a = Json::array();
-                                        a.push(ch.mode);
-                                        std::string hex; hex.reserve(120);
-                                        static const char HEX[] = "0123456789ABCDEF";
-                                        for (uint8_t pxv : ch.px) hex.push_back(HEX[pxv & 15]);
-                                        a.push(hex);
-                                        dd[std::to_string(dkey)] = a;
-                                    }
-                                }
+                            } else {
+                                add_drcs_triplet(v);
                             }
                         }
                     }

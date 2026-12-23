@@ -848,7 +848,11 @@ Json vbi_probe(const std::string &path, Progress &pr, int units, const std::stri
             for (int u : uu) if (u + 2 < R.n) Y2.push_back(R.line(u + (par >= 0 ? 2 : 1), r));
             if (Y2.empty()) Y2.push_back(R.line(uu[0], r));
             std::vector<double> act_lvl; std::vector<char> act;
-            for (auto &y : Y) { std::vector<double> s(y.begin() + lo, y.begin() + hi); act_lvl.push_back(stdev(s)); act.push_back(act_lvl.back() > thr); }
+            // Exclude left/right blanking edges when testing whether a line has active signal so plain white lines
+            // (flat white in the interior, falling back to blanking near the end) are not counted as active signal.
+            int lo_a = std::max(lo, (int)(R.ns * 0.13)), hi_a = std::min(hi, (int)(R.ns * 0.91));
+            if (hi_a - lo_a < 64) { lo_a = lo; hi_a = hi; }
+            for (auto &y : Y) { std::vector<double> s(y.begin() + lo_a, y.begin() + hi_a); act_lvl.push_back(stdev(s)); act.push_back(act_lvl.back() > thr); }
             double sig = 0; for (char a : act) sig += a; sig /= std::max<size_t>(1, act.size());
             std::vector<double> cc;
             for (size_t i = 0; i < Y2.size() && i < Y.size(); i++) {

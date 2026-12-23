@@ -14,7 +14,19 @@ float line_std(const u8 *y, int n) {
 // Almost-empty WST rows (e.g. background-only, all spaces 0x20, or a few characters) have mostly 0-bits in the
 // 40-byte payload, so their full-line std can drop below 20 (often 14-19) even on clean captures. The 24-bit
 // clock run-in + framing code (55 55 27) and MRAG still swing 50/50 regardless of payload content.
+// Plain white lines (e.g. TVN / Canal+ Polska VBI) have high full-line std (~28) solely from the blanking edges
+// while their interior [mid_a..mid_b] is completely flat (std ~2, 1-bit lag diff ~2); reject those first.
 static bool has_wst_signal(const u8 *y, int n, double win_lo = -1, double win_hi = -1) {
+    int mid_a = (win_hi >= 0) ? std::clamp((int)(win_hi + 26.0 * tpl::SPB), 240, n - 1) : std::min(260, n);
+    int mid_b = (win_lo >= 0) ? std::clamp((int)(win_lo + 340.0 * tpl::SPB), mid_a, std::max(mid_a, n - 120))
+                              : std::max(mid_a, std::min(n - 180, 1860));
+    if (mid_b - mid_a >= 256) {
+        if (line_std(y + mid_a, mid_b - mid_a) < 6.0f) return false;
+        double hf = 0;
+        const int lag = 5; // ~1 WST bit at 35.47 MHz
+        for (int i = mid_a; i + lag < mid_b; i++) hf += abs((int)y[i + lag] - (int)y[i]);
+        if (hf / (mid_b - mid_a - lag) < 3.0) return false;
+    }
     if (line_std(y, n) > 20.0f) return true;
     if (win_lo >= 0 && win_hi >= win_lo) {
         int a = std::clamp((int)win_lo, 0, n);

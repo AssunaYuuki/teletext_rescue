@@ -165,7 +165,7 @@ static void draw_g3(Image &im, int x, int y, int w, int h, int ch, uint32_t fg) 
                 case 0x35: on = (v <= 0.5 && u >= 0.5 && v <= u - 0.5); break;
                 case 0x36: on = (v <= 0.5 && v <= 0.5 * u); break;
                 case 0x37: on = (u >= 0.5 && v <= 2.0 * (u - 0.5)); break;
-                case 0x38: on = (v <= u); break;
+                case 0x38: on = (v >= u); break;
                 case 0x39: on = (v <= 0.5 + 0.5 * u); break;
                 case 0x3A: on = (v <= 0.5); break;
                 case 0x3B: on = (v >= 0.5 && u >= 0.5); break;
@@ -173,7 +173,9 @@ static void draw_g3(Image &im, int x, int y, int w, int h, int ch, uint32_t fg) 
                 case 0x3D: on = (v <= 0.5 && u <= 0.5); break;
                 case 0x3E: on = (v <= 0.5 && u >= 0.5); break;
                 case 0x3F: on = true; break;
-                default:   on = (ch >= 0x60) ? ((ch & 1) ? (v >= u) : (v >= 1.0 - u)) : false; break;
+                case 0x60: on = (v <= u); break;
+                case 0x70: on = (v <= 1.0 - u); break;
+                default:   on = (ch >= 0x60) ? ((ch & 1) ? (v <= u) : (v <= 1.0 - u)) : false; break;
             }
             if (on) im.set(x + xx, y + yy, fg);
         }

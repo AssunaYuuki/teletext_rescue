@@ -398,7 +398,7 @@ Json vbi_auto(const std::string &src_in, bool again, Progress &pr) {
                     auto q = wst_packets_read(R, (int)(*L)["row"].integer(), (*L)["parity"].is_null() ? -1 : (int)(*L)["parity"].integer(), learn);
                     pr.log(fmt("  row %d: WST signal %.0f%%, packets read in %.0f%% of the sampled frames, %d different", (int)(*L)["row"].integer(),
                                (*L)["signal"].num(0) * 100, q.first * 100, q.second));
-                    return q.first >= 0.03 && q.second >= 3;
+                    return q.second >= 2;
                 };
                 for (auto *L : wl)
                     if ((*L)["signal"].num(0) >= 0.5 * ms || g_force_rows.count((int)(*L)["row"].integer()) || reads(L)) keep.push_back(L);

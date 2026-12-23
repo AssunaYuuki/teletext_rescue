@@ -1,5 +1,21 @@
-**Windows 10/11:** `TeletextRescue-Setup-v1.7.9.exe` (64-bit) or `TeletextRescue-Setup-v1.7.9-x86.exe` (32-bit). Portable builds are available in `TeletextRescue-windows-x64.zip` and `TeletextRescue-windows-x86.zip`.
+**Windows 10/11:** `TeletextRescue-Setup-v1.8.exe` (64-bit) or `TeletextRescue-Setup-v1.8-x86.exe` (32-bit). Portable builds are available in `TeletextRescue-windows-x64.zip` and `TeletextRescue-windows-x86.zip`.
 **Linux** (x86_64, ARM64, x86) and **macOS** (Apple Silicon and Intel in one app): the program with windows (`TeletextRescue`, `Teletext Rescue.app`) and `trcli`. On macOS the first time: right click → Open, or `xattr -dr com.apple.quarantine "Teletext Rescue.app" trcli`.
+
+### What is new in 1.8
+
+- **525-line WST Enhancements & Data Services (PR #14, thanks @caiser01)**:
+  - Improved 525-line WST decoding (Keyfax / Electra on WTBS): framing-code packet recovery on worn run-ins, preservation of incomplete row tails, `30 + 10` row joining (Electra magazine 4 & 1976 UK 525/60 spec), and skipping false European data service scans on 525-line recordings.
+  - Added decoders for **525-line teletext data pages & header channels** (`teletext_data_files`), **Stargate** Usenet articles (WTBS 1984–88, `stargate_files`), **wire copy** (AP, UPI, Reuters, Dow Jones, SportsTicker — plain text & 5-bit teleprinter), **stock & futures price tables** (CSV export), and the **5.55 Mbit/s (`353 × fH`)** early 525-line WST variant from raw captures and `.t34` streams.
+- **Line Signal Selection on Linux/macOS & Distinct NABTS / WST 525 Line Types (PR #12, thanks @caiser01)**:
+  - Added manual per-line signal selection (`View VBI lines`) to the Linux and macOS apps.
+  - Added explicit `NABTS` (`nabts`) and `WST 525` (`wst525`) line types in GUI and `trcli --line`.
+- **Teletext Level 2.5 Fixes (Issue #11)**:
+  - Fixed MOT (`xFE`) row 21 parsing for GDRCS/DRCS links (EN 300 706 §10.6.1.3), POP/GPOP pointer table indexing (§10.5.1.1), packet 3 object definition base offset (§10.5.1.2), and DRCS glyph resolution inside POP/GPOP objects (fixes ZDF page 100 logo & graphics).
+  - Fixed G3 smooth mosaic corner diagonals (`0x38`, `0x60`, `0x70`) in `png.cpp`.
+  - Required `>= 10/13` valid Hamming 24/18 triplets for `X/28` and `M/29` packets so noisy VHS bit errors do not trigger false Level 3.5 or corrupt palettes.
+- **Variable Teletext Lines & Plain White Line Rejection (Issue #13)**:
+  - Rejected flat plain-white VBI lines in `has_wst_signal` and narrowed the active-line probe window in `vbi_probe` to exclude blanking edges, preventing garbage packets on pages 500/800.
+  - Relaxed the intermittent WST line threshold in `vbi_auto` so lines carrying teletext only in a small fraction of frames are kept.
 
 ### What is new in 1.7.9
 
