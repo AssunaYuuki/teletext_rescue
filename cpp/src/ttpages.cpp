@@ -1,5 +1,6 @@
 #include "ttpages.h"
 #include "ttsquash.h"
+#include "slowwst.h"
 #include "json.h"
 #include "teletext.h"
 #include <filesystem>
@@ -31,7 +32,7 @@ std::string ttPagesDir(const std::string& recording)
 }
 
 bool ttBuild(const Bytes& stream, bool is525, const std::string& dir0, const std::string& sourceName, TtResult& out,
-             const std::function<void(const std::string&)>& log, std::string& err)
+             const std::function<void(const std::string&)>& log, std::string& err, const Bytes& slowPackets)
 {
     out = TtResult{};
     // во временную папку не пишем никогда: страницы строятся рядом с записью (иначе человек их не находит)
@@ -54,7 +55,22 @@ bool ttBuild(const Bytes& stream, bool is525, const std::string& dir0, const std
         }
         // the builder takes a file; the name keeps the recording's name for the pages
         std::string f = path_join(dir, basename(stem_path(sourceName)) + (is525 ? ".t34" : ".t42"));
-        write_file(f, stream);
+        const std::string whole = path_join(dir, basename(stem_path(sourceName)) + ttAsReceived());
+        std::error_code gone;
+        fs::remove(P(whole), gone);
+        const std::string aside = path_join(dir, basename(stem_path(sourceName)) + ttSlowPackets());
+        fs::remove(P(aside), gone);
+        if (!slowPackets.empty()) write_file(aside, slowPackets);
+        const SlowWst slow = is525 ? slowWst(stream, slowPackets) : SlowWst();
+        if (slow.packets) {   // the pages of the slower signal go to the builder put together; the packets as they came stay aside
+            Bytes both = slow.rest;
+            both.insert(both.end(), slow.shown.begin(), slow.shown.end());
+            write_file(f, both);
+            write_file(whole, stream);
+            if (log) log(fmt("teletext: 525-line WST at 5.55 Mbit/s, not 5.73: %zu packets, %d pages with %d texts, %zu packets of data",
+                             slow.packets, slow.pages, slow.texts, slow.data.size() / 34));
+        }
+        else write_file(f, stream);
         Progress pr;
         pr.on_log = [&](const std::string& m) { if (log) log("teletext: " + m); };
         pr.on_step = [&](const std::string& m) { if (log) log("teletext: " + m); };

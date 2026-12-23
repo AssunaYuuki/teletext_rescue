@@ -1,4 +1,5 @@
 #include "decoder.h"
+#include "wstdata.h"
 #include "pal18.h"
 #include "lab.h"
 #include "videocrypt.h"
@@ -263,9 +264,12 @@ static bool decodeStream(const std::string& path, const DecodeOptions& opt, Deco
         if (opt.progress) opt.progress(0, "Building the teletext pages");
         if (!ttBuild(st, is525, ttPagesDir(path), path, res.teletext, note, err)) {
             // A clock, audio or IDL stream is valid without a single display page.
-            if (is525 || st.size()%42 || st.empty()) return false;
             bool idl=false;
-            for(size_t i=0; i+42<=st.size(); i+=42)
+            if (is525) {   // or data that is not for a screen alone
+                try { idl = !wstDataOf(path).empty(); } catch (const std::exception&) {}
+                if (!idl) return false;
+            } else if (st.size()%42 || st.empty()) return false;
+            for(size_t i=0; !is525 && i+42<=st.size(); i+=42)
                 if (st[i+1]==0xEA && (st[i]==0x15 || st[i]==0x64 || st[i]==0xA1 || st[i]==0x9B || st[i]==0x8C || st[i]==0xD0)) { idl=true; break; }
             if (!idl) return false;
             note("Data-only teletext stream: no display pages");
@@ -1787,6 +1791,7 @@ bool decodeFile(const std::string& path, const DecodeOptions& opt, DecodeResult&
         note(b);
     }
     // --- 5.7 Mbit/s lines: anything else with a signal is a candidate ------
+    std::vector<FastLineJob> slowJobs;   // lines with teletext at the slower rate (slowwst.h)
     std::vector<FastJob> fastJobs;
     std::vector<size_t> fastLine; // index into res.lines
     std::vector<int> testLines;   // line indices that carry test signals
@@ -1837,6 +1842,27 @@ bool decodeFile(const std::string& path, const DecodeOptions& opt, DecodeResult&
                 std::vector<const uint8_t*> ptr;
                 for (int f = 0; f < got; f++) ptr.push_back(&cbuf[(size_t)f * g.frameBytes() + (size_t)l * g.lineBytes]);
                 const char hk = handKind(l);
+                if (hk != 'N' && !g.pal && fdLineRate(ptr, g) == 353) {
+                    // teletext packets at the slower rate (slowwst.h): read once, with a channel model for every line
+                    // (a line set by hand to 5.7 Mbit/s or WST 525 too: that names the signal, not its exact rate)
+                    FastLineJob j;
+                    j.index = l;
+                    j.lineNo = lno;
+                    j.field = fl;
+                    j.kind = 'S';
+                    j.rate = 353;
+                    slowJobs.push_back(j);
+                    LineInfo li;
+                    li.index = l;
+                    li.lineNo = lno;
+                    li.field = fl;
+                    li.mode = MODE_FAST;
+                    li.detectRate = 1;
+                    li.kind = "WST teletext";
+                    res.lines.push_back(li);
+                    note(fmt("line %d field %d: teletext at the slower rate, 353 x fH (%.3f Mbit/s)", lno, fl, 353 * g.lineRate / 1e6));
+                    continue;
+                }
                 FastCalib c = fdCalibrate(ptr, g, 0, hk);
                 if (!c.ok || (c.syncRate < 0.35 && !fastByHand(l))) {
                     char b[128];
@@ -2241,6 +2267,9 @@ bool decodeFile(const std::string& path, const DecodeOptions& opt, DecodeResult&
             // sliced at 5.73 Mbit/s is 1010.., so its "payload" is half AA/55 (CBS 1997 line 18, WVIZ 1995 lines
             // 19/20: the same waveform); real 2D data has ~0.3 such bytes a packet, WST/NABTS bytes with odd parity none
             if (all && (double)fill2d[kv.first] / all >= 8) best = 'T';
+            if (best == 'E' || best == '?')
+                for (auto& li : res.lines)
+                    if (li.mode == MODE_FAST && li.lineNo == kv.first.first && li.field == kv.first.second && fdIsWst(vf, li.index)) { best = 'W'; break; }
             auto hand = handLine.find(kv.first);
             if (hand != handLine.end()) best = hand->second;   // set by hand: no vote
             char b[220];
@@ -2300,8 +2329,8 @@ bool decodeFile(const std::string& path, const DecodeOptions& opt, DecodeResult&
             }
     }
     // --- 5.7 Mbit/s: second reading with a channel model fitted to every line
-    if (!lineKind.empty() && !getenv("TR_FIRST_MLSE")) {
-        std::vector<FastLineJob> sj;
+    if ((!lineKind.empty() && !getenv("TR_FIRST_MLSE")) || !slowJobs.empty()) {
+        std::vector<FastLineJob> sj = slowJobs;
         for (auto& fj : fastJobs) {
             FastLineJob j;
             j.index = fj.line;
@@ -2463,10 +2492,13 @@ bool decodeFile(const std::string& path, const DecodeOptions& opt, DecodeResult&
         Bytes t34;
         for (auto& pk : res.fastPackets)
             if (pk.kind == 'W' && pk.bytes.size() >= 37) t34.insert(t34.end(), pk.bytes.begin() + 3, pk.bytes.begin() + 37);
-        if (t34.size() >= 34 * 50) {
+        Bytes slow;
+        for (auto& pk : res.fastPackets)
+            if (pk.kind == 'S' && pk.bytes.size() >= 37) slow.insert(slow.end(), pk.bytes.begin() + 3, pk.bytes.begin() + 37);
+        if (t34.size() + slow.size() >= 34 * 50) {
             progress(1.0, "WST teletext: building pages");
             std::string terr;
-            if (ttBuild(t34, true, ttPagesDir(path), path, res.teletext, note, terr))
+            if (ttBuild(t34, true, ttPagesDir(path), path, res.teletext, note, terr, slow))
                 note("WST teletext: " + std::to_string(res.teletext.pages) + " pages, " + std::to_string(res.teletext.subpages) + " versions" +
                      (res.teletext.service.empty() ? "" : " (" + res.teletext.service + ")"));
             else
@@ -3118,7 +3150,7 @@ std::string summarize(const DecodeResult& r)
     for (auto& li : r.lines) {
         if (isDvb(r)) break;
         snprintf(b, sizeof b, "  line %2d field %d  %-13s %3.0f%%  %s\r\n", li.lineNo, li.field,
-                 li.mode == MODE_CC ? "32xfH (608)" : li.mode == MODE_FAST ? (r.geom.pal ? "444xfH (MLSE)" : "364xfH (MLSE)")
+                 li.mode == MODE_CC ? "32xfH (608)" : li.mode == MODE_FAST ? (r.geom.pal ? "444xfH (MLSE)" : std::any_of(r.fastPackets.begin(), r.fastPackets.end(), [&](const FastPacket& p) { return p.kind == 'S' && p.lineNo == li.lineNo && p.field == li.field; }) ? "353xfH (MLSE)" : "364xfH (MLSE)")
                  : li.mode == MODE_AMOL ? (li.kind.rfind("AMOL II", 0) == 0 ? "127xfH (AMOL2)" : "64xfH (AMOL)") : li.mode == MODE_GEMSTAR ? "64/32xfH" : li.mode == MODE_TVINFORM ? (li.tviRate == 0 ? "111xfH" : li.tviRate == 1 ? "222xfH" : "444xfH (fТ3)")
                  : li.mode == MODE_TEST ? "-" : li.mode == MODE_VITC ? (r.geom.pal ? "116xfH (VITC)" : "115xfH (VITC)")
                  : li.kind.rfind("TV-Inform packets", 0) == 0 ? "366xfH (5.73)"

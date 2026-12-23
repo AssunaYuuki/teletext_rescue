@@ -215,6 +215,40 @@ FastCalib fdCalibrate(const std::vector<const uint8_t*>& raw, const VbiGeometry&
     return best;
 }
 
+double fdLineRate(const std::vector<const uint8_t*>& lines, const VbiGeometry& g)
+{
+    // the transitions of one line fall on a grid of its bits: the sum of their phases at the right rate is large
+    double usual = 0, slower = 0;
+    int n = 0;
+    std::vector<double> x;
+    for (const uint8_t* p : lines) {
+        float info[4];
+        fd_prepare(p, g.fmt, g.validSamples, g.lineSamples, info);
+        if (info[3] <= 0) continue;
+        x.clear();
+        for (int i = (int)info[0] + 10; i < (int)(g.validSamples * .97); i++) {
+            const double a = fd_get(p, g.fmt, i - 1) - info[1], b = fd_get(p, g.fmt, i) - info[1];
+            if ((a < 0) != (b < 0)) x.push_back(i - 1 + a / (a - b));
+        }
+        if (x.size() < 20) continue;
+        auto at = [&](double rate) {
+            double best = 0;
+            for (double r = rate - .6; r < rate + .65; r += .2) {   // the tape runs a little fast or slow
+                double s = 0, c = 0;
+                for (double t : x) { const double w = 2 * 3.14159265358979 * r / g.lineSamples * t; s += std::sin(w); c += std::cos(w); }
+                best = std::max(best, std::sqrt(s * s + c * c) / x.size());
+            }
+            return best;
+        };
+        usual += at(364);
+        slower += at(353);
+        n++;
+    }
+    if (n < 20) return 0;
+    if (slower > usual * 1.25 && slower > n * .25) return 353;
+    return usual > slower * 1.25 && usual > n * .25 ? 364 : 0;
+}
+
 // --------------------------------------------------------------- report ---
 
 static bool printable(uint8_t c) { return c >= 0x20 && c < 0x7F; }
