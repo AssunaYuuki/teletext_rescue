@@ -41,6 +41,12 @@ mlse::Model modelFor(const FastLineJob& j, double spb)
                 if (mlse::hamExact(p[i]) < 0) return false;
             return true;
         };
+        // a worn tape leaves few prefixes without a wrong bit; by chance 1 line of 18 passes this
+        m.present = [](const uint8_t* p) {
+            for (int i = 0; i < 5; i++)
+                if (!mlse::hamNear(p[i])) return false;
+            return true;
+        };
         m.code = [](const uint8_t*, int i) { return i < 5 ? 1 : 0; };
         break;
     case 'W':
@@ -179,6 +185,7 @@ bool secondPassGpu(VbiFile& vf, const FastLineJob& j, double spb, std::atomic<bo
     for (int i = 0; i < 3; i++) lm.pre[i] = m.pre[i];
     lm.nbytes = m.nbytes; lm.L = m.L; lm.R = m.R; lm.ntop = m.ntop; lm.refits = std::max(1, m.refits);
     lm.good = m.good;
+    lm.present = m.present;
     lm.code = m.code;
     // start-up: the channel learnt on the first lines (as decodeLearn)
     legacy::MlseDecoder learn(lm);
@@ -223,8 +230,8 @@ bool secondPassGpu(VbiFile& vf, const FastLineJob& j, double spb, std::atomic<bo
             auto& r = rs[k];
             if (r.data.empty()) continue;
             lines++;
-            good += r.good;
-            if (r.met > gate && !r.good) continue;   // no packet on this line in this frame
+            good += r.present;
+            if (r.met > gate && !r.present) continue;   // no packet on this line in this frame
             FastPacket p;
             p.frame = f0 + idx[k];
             p.lineNo = j.lineNo;
@@ -234,7 +241,7 @@ bool secondPassGpu(VbiFile& vf, const FastLineJob& j, double spb, std::atomic<bo
             p.bytes.insert(p.bytes.end(), r.data.begin(), r.data.end());
             if (p.kind == 'X')
                 for (auto& v : p.bytes) v = rev8(v);
-            p.syncErr = r.good ? 0 : 1;
+            p.syncErr = r.present ? 0 : 1;
             pk.push_back(std::move(p));
             kept++;
         }
@@ -370,9 +377,9 @@ std::vector<FastPacket> fdSecondPass(VbiFile& vf, const std::vector<FastLineJob>
             for (int f = 0; f < got; f++) {
                 if (!ls[f].ok || rs[f].data.empty()) continue;
                 lines++;
-                good += rs[f].good;
+                good += rs[f].present;
                 eng.learn(rs[f]);
-                if (rs[f].met > gate && !rs[f].good) continue; // no packet on this line in this frame
+                if (rs[f].met > gate && !rs[f].present) continue; // no packet on this line in this frame
                 FastPacket p;
                 p.frame = f0 + f;
                 p.lineNo = j.lineNo;
@@ -382,7 +389,7 @@ std::vector<FastPacket> fdSecondPass(VbiFile& vf, const std::vector<FastLineJob>
                 p.bytes.insert(p.bytes.end(), rs[f].data.begin(), rs[f].data.end());
                 if (p.kind == 'X')
                     for (auto& v : p.bytes) v = rev8(v); // the 2D service is read MSB first
-                p.syncErr = rs[f].good ? 0 : 1;
+                p.syncErr = rs[f].present ? 0 : 1;
                 pk.push_back(std::move(p));
                 kept++;
             }

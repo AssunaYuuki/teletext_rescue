@@ -20,8 +20,9 @@ struct Model {
     int nbytes = 34;            // data bytes after the framing code
     int L = 3, R = 3;           // neighbour bits in the model
     int ntop = 2;               // start offsets tried per line
-    int refits = 1;             // refits of the model on the whole packet
+    int refits = 3;             // refits of the model on the whole packet (fewer when the bits stop changing)
     std::function<bool(const uint8_t*)> good;          // packet fit to train the model on
+    std::function<bool(const uint8_t*)> present;       // looser: a packet is there at all (not set: as good)
     std::function<int(const uint8_t*, int)> code;      // byte i: 0 any, 1 Hamming 8/4, 2 odd parity
     int NT() const { return 24 + nbytes * 8; }
     int NTAP() const { return L + R + 1; }
@@ -31,7 +32,7 @@ struct Model {
 struct Result {
     std::vector<uint8_t> data; // nbytes, LSB first
     double off = 0, met = 0;
-    bool good = false;
+    bool good = false, present = false;
     std::vector<double> C;     // fitted channel (NP x (NTAP+1))
 };
 
@@ -59,6 +60,8 @@ private:
 void normalize(const float* in, int n, float* out);
 // Hamming 8/4 codeword -> 0..15, -1 if not a codeword
 int hamExact(uint8_t b);
+// a codeword, or one wrong bit away from it
+bool hamNear(uint8_t b);
 bool oddParity(uint8_t b);
 // the rule of WST rows: address/header bytes Hamming, text odd parity
 int wstCode(const uint8_t* p, int i);

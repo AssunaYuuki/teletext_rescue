@@ -231,7 +231,8 @@ static void refineBytes(const Pre& P, const Model& M, const double* Y, const dou
                 double v = C[p * K1 + NTAP];
                 for (int k = 0; k < NTAP; k++) {
                     int j = i - L + k;
-                    if (j >= 0 && j < NT && (j < b0 || j >= b0 + NB)) v += pm[j] * C[p * K1 + k];
+                    if (j >= NT) v -= C[p * K1 + k];   // after the packet: zeros, as in the Viterbi
+                    else if (j >= 0 && (j < b0 || j >= b0 + NB)) v += pm[j] * C[p * K1 + k];
                 }
                 fixed[(i - lo) * NP + p] = Y[i * NP + p] - v;
             }
@@ -288,7 +289,7 @@ Result Engine::decodeLearn(const float* y, int len, double lo, double hi, double
     }
     std::sort(sc.begin(), sc.end());
     double best = 1e300, boff = 0;
-    std::vector<uint8_t> bbits(NT), bits(NT);
+    std::vector<uint8_t> bbits(NT), bits(NT), last;
     std::vector<double> bC, pm(NT);
     for (int t = 0; t < std::min<int>(M.ntop, (int)sc.size()); t++) {
         double off = sc[t].second;
@@ -298,7 +299,9 @@ Result Engine::decodeLearn(const float* y, int len, double lo, double hi, double
         for (int r = 0; r < M.refits; r++) {
             for (int i = 0; i < NT; i++) pm[i] = bits[i] * 2.0 - 1;
             fit(P, Y.data(), pm.data(), NT, M.L, NT - M.R, nullptr, 0, C);
+            last = bits;
             met = viterbi(P, Y.data(), C.data(), bits.data());
+            if (bits == last) break;   // the next fit would be the same
         }
         if (met < best) { best = met; boff = off; bbits = bits; bC = C; }
     }
@@ -308,6 +311,7 @@ Result Engine::decodeLearn(const float* y, int len, double lo, double hi, double
     res.off = boff;
     res.met = best / NT;
     res.good = M.good ? M.good(res.data.data()) : false;
+    res.present = res.good || (M.present && M.present(res.data.data()));
     res.C = bC;
     learn(res);
     if (M.code && !bC.empty()) { // after the check: the constraint makes any address "valid"
@@ -347,7 +351,7 @@ Result Engine::decode(const float* y, int len, double lo, double hi, double step
     const int KT = std::max(1, std::min<int>(M.ntop, (int)sc.size()));
     double best = 1e300;
     std::vector<double> Y(NT * NP), bY, C, bC, pm(NT);
-    std::vector<uint8_t> bits(NT), bbits;
+    std::vector<uint8_t> bits(NT), bbits, last;
     for (int c = 0; c < KT; c++) {
         double off = sc[c].second;
         sample(y, len, off, M.spb, NT, Y.data());
@@ -368,7 +372,9 @@ Result Engine::decode(const float* y, int len, double lo, double hi, double step
         for (int r = 0; r < std::max(1, M.refits); r++) {
             for (int i = 0; i < NT; i++) pm[i] = bits[i] * 2.0 - 1;
             fit(P, Y.data(), pm.data(), NT, M.L, NT - M.R, nullptr, 0, C);
+            last = bits;
             met = viterbi(P, Y.data(), C.data(), bits.data());
+            if (bits == last) break;   // the next fit would be the same
         }
         if (met < best) { best = met; res.off = off; bbits = bits; bC = C; bY = Y; }
     }
@@ -376,6 +382,7 @@ Result Engine::decode(const float* y, int len, double lo, double hi, double step
     bytesLsb(&bbits[24], M.nbytes, res.data.data());
     res.met = best / NT;
     res.good = M.good ? M.good(res.data.data()) : false;
+    res.present = res.good || (M.present && M.present(res.data.data()));
     res.C = bC;
     if (M.code) {
         refineBytes(P, M, bY.data(), bC.data(), bbits.data());
@@ -408,6 +415,13 @@ int hamExact(uint8_t b)
     for (int i = 0; i < 16; i++)
         if (kHam[i] == b) return i;
     return -1;
+}
+
+bool hamNear(uint8_t b)
+{
+    for (int i = 0; i < 16; i++)
+        if (__builtin_popcount(kHam[i] ^ b) <= 1) return true;
+    return false;
 }
 
 bool oddParity(uint8_t b) { return __builtin_popcount(b) & 1; }
