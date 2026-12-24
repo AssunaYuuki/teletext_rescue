@@ -2487,6 +2487,7 @@ bool decodeFile(const std::string& path, const DecodeOptions& opt, DecodeResult&
                 res.nabtsT33.insert(res.nabtsT33.end(), pk.bytes.begin() + 3, pk.bytes.begin() + 36);
                 res.nabtsField.push_back((int)(pk.frame * 2 + pk.field - 1));
                 res.nabtsLine.push_back(pk.lineNo); // a WaveTop bundle runs on one line through both fields
+                nabts::add_soft(res.nabtsSoft, pk.soft);
             }
         // WST: 34 bytes after 55 55 27 (address 2 + 32 characters) make the .t34 stream
         Bytes t34;
@@ -2507,7 +2508,7 @@ bool decodeFile(const std::string& path, const DecodeOptions& opt, DecodeResult&
         if (!res.nabtsT33.empty()) {
             progress(1.0, "NABTS: assembling groups and records, drawing NAPLPS pages");
             try {
-                res.nabtsRecords = nabts::read_packets(res.nabtsT33, res.nabtsSummary);
+                res.nabtsRecords = nabts::read_packets(res.nabtsT33, res.nabtsSummary, nullptr, &res.nabtsSoft);
                 nabts::interpret(res.nabtsRecords, 256, 200);
             } catch (std::exception& e) {
                 note(std::string("NABTS: ") + e.what());

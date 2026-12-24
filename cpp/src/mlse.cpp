@@ -314,6 +314,66 @@ static void refineBytes(const Pre& P, const Model& M, const double* Y, const dou
     }
 }
 
+// Result::soft for the bits as decided: the cost of every other value of a byte, its neighbours as they are
+static void softBytes(const Pre& P, const Model& M, const double* Y, const double* C, const uint8_t* bits, std::vector<uint8_t>& out)
+{
+    const int NT = P.NT, K1 = P.K1, L = P.L, R = P.R, NTAP = P.NTAP;
+    std::vector<double> pm(NT), res(P.NV * NP);
+    for (int i = 0; i < NT; i++) pm[i] = bits[i] * 2.0 - 1;
+    double var = 0;
+    for (int i = 0; i < P.NV; i++)
+        for (int p = 0; p < NP; p++) {
+            double v = C[p * K1 + NTAP];
+            for (int k = 0; k < NTAP; k++) {
+                const int j = i - L + k;
+                v += (j >= NT ? -1.0 : j >= 0 ? pm[j] : 0.0) * C[p * K1 + k];   // after the packet: zeros
+            }
+            const double d = res[i * NP + p] = Y[i * NP + p] - v;
+            if (i >= L && i < NT - R) var += d * d;
+        }
+    var = std::max(1e-9, var / ((NT - L - R) * NP));
+    out.assign(M.nbytes - M.soft, 0);
+    for (int b = M.soft; b < M.nbytes; b++) {
+        const int b0 = 24 + b * 8, lo = std::max(0, b0 - R), hi = std::min(P.NV, b0 + 8 + L);
+        // the cost of turning bits over is a sum over the bits and the pairs of them
+        double one[8] = {}, two[8][8] = {}, cost[256];
+        for (int i = lo; i < hi; i++)
+            for (int p = 0; p < NP; p++) {
+                double w[8];
+                for (int q = 0; q < 8; q++) {
+                    const int k = b0 + q - i + L;
+                    w[q] = k >= 0 && k < NTAP ? 2 * pm[b0 + q] * C[p * K1 + k] : 0.0;
+                }
+                for (int q = 0; q < 8; q++) {
+                    one[q] += 2 * res[i * NP + p] * w[q] + w[q] * w[q];
+                    for (int r = 0; r < q; r++) two[q][r] += 2 * w[q] * w[r];
+                }
+            }
+        cost[0] = 0;
+        int ones = 0;
+        for (int q = 0; q < 8; q++) {
+            ones += bits[b0 + q];
+            for (int m = 0; m < 1 << q; m++) {
+                double c = cost[m] + one[q];
+                for (int r = 0; r < q; r++)
+                    if (m >> r & 1) c += two[q][r];
+                cost[m | 1 << q] = c;
+            }
+        }
+        int take = 0, bit = 0;   // bits turned over: none, or one where the parity is wrong
+        if (!(ones & 1)) {
+            for (int q = 1; q < 8; q++)
+                if (cost[1 << q] < cost[1 << bit]) bit = q;
+            take = 1 << bit;
+        }
+        double next = 1e300;
+        for (int m = 0; m < 256; m++)
+            if (m != take && (__builtin_popcount(m) & 1) == (take != 0)) next = std::min(next, cost[m]);
+        const double gap = (next - cost[take]) / var;
+        out[b - M.soft] = (uint8_t)((int)std::clamp(gap / 2, 1.0, 31.0) << 3 | bit);
+    }
+}
+
 Engine::Engine(const Model& m) : M(m), pre_(makePre(m))
 {
     if (M.tail <= 0) return;
@@ -362,6 +422,7 @@ void Engine::settle(const float* y, int len, std::vector<uint8_t>& bits, const s
         refineBytes(wide_ ? *wide_ : *pre_, M, Y, wide_ ? CW.data() : C.data(), bits.data());
         bytesLsb(&bits[24], M.nbytes, r.data.data());
     }
+    if (M.soft >= 0) softBytes(wide_ ? *wide_ : *pre_, M, Y, wide_ ? CW.data() : C.data(), bits.data(), r.soft);
 }
 
 void Engine::finish(const float* y, int len, Result& r) const
@@ -371,7 +432,7 @@ void Engine::finish(const float* y, int len, Result& r) const
     std::vector<uint8_t> bits(NT);
     for (int i = 0; i < 24; i++) bits[i] = pre_->preb[i];
     for (int i = 24; i < NT; i++) bits[i] = (r.data[(i - 24) / 8] >> ((i - 24) % 8)) & 1;
-    if (!wide_ && M.code) {
+    if (!wide_ && (M.code || M.soft >= 0)) {
         std::vector<double> Y(NT * NP);
         sample(y, len, r.off, M.spb, NT, Y.data());
         for (int i = 0; i < NT; i++) pm[i] = bits[i] * 2.0 - 1;

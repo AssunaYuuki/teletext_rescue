@@ -39,6 +39,7 @@ mlse::Model modelFor(const FastLineJob& j, double spb)
         m.pre[2] = 0xE7;
         m.nbytes = 33;
         m.prefix = 5;
+        m.soft = 5;
         m.good = [](const uint8_t* p) {
             for (int i = 0; i < 5; i++)
                 if (mlse::hamExact(p[i]) < 0) return false;
@@ -291,6 +292,7 @@ bool secondPassGpu(VbiFile& vf, const FastLineJob& j, double spb, std::atomic<bo
             p.kind = j.kind;
             p.bytes.assign(m.pre, m.pre + 3);
             p.bytes.insert(p.bytes.end(), r.data.begin(), r.data.end());
+            p.soft = std::move(r.soft);
             if (p.kind == 'X')
                 for (auto& v : p.bytes) v = rev8(v);
             p.syncErr = r.present ? 0 : 1;
@@ -537,6 +539,7 @@ std::vector<FastPacket> fdSecondPass(VbiFile& vf, const std::vector<FastLineJob>
                 p.kind = j.kind; // E: NABTS sync, not NABTS data
                 p.bytes.assign(eng.M.pre, eng.M.pre + 3);
                 p.bytes.insert(p.bytes.end(), rs[f].data.begin(), rs[f].data.end());
+                p.soft = std::move(rs[f].soft);
                 if (p.kind == 'X')
                     for (auto& v : p.bytes) v = rev8(v); // the 2D service is read MSB first
                 p.syncErr = rs[f].present ? 0 : 1;

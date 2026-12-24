@@ -22,6 +22,7 @@ struct Model {
     int ntop = 2;               // start offsets tried per line
     int refits = 3;             // refits of the model on the whole packet (fewer when the bits stop changing)
     int tail = 4;               // still older bits whose ringing is taken off by each path's own past (0: not done)
+    int soft = -1;              // from this data byte on, say how sure each byte is (Result::soft); -1: not wanted
     int prefix = 0;             // first data bytes that are Hamming 8/4: they must not get worse by it
     std::function<bool(const uint8_t*)> good;          // packet fit to train the model on
     std::function<bool(const uint8_t*)> present;       // looser: a packet is there at all (not set: as good)
@@ -36,6 +37,10 @@ struct Result {
     double off = 0, met = 0;
     bool good = false, present = false;
     std::vector<double> C;     // fitted channel (NP x (NTAP+1))
+    // Model::soft: a byte for each data byte from there on, if they have odd parity. Upper 5 bits: how much better the
+    // value explains the line than any other of odd parity (1 .. 31, a step is 2 in units of the noise). The value is
+    // the byte itself, or, where that has wrong parity, the byte with the bit in the lower 3 bits turned over.
+    std::vector<uint8_t> soft;
 };
 
 struct Pre;

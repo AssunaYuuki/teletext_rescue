@@ -105,6 +105,7 @@ struct DecodeResult {
     std::vector<FastPacket> fastPackets;   // 5.7 Mbit/s lines (NABTS, WST, framing 2D)
     std::vector<std::string> fastReport, fastText;
     Bytes nabtsT33;                        // NABTS packets as a .t33 stream (33 bytes each, in order)
+    Bytes nabtsSoft;                       // how sure the data bytes of each are (28 a packet, 0: not known); may be empty
     std::vector<int> nabtsField, nabtsLine; // per packet: field count (frame * 2 + field - 1) and line
     std::vector<nabts::Record> nabtsRecords; // CEA-516 records, pages drawn by the NAPLPS interpreter
     nabts::Summary nabtsSummary;
