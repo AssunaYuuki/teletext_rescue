@@ -21,6 +21,8 @@ struct Model {
     int L = 3, R = 3;           // neighbour bits in the model
     int ntop = 2;               // start offsets tried per line
     int refits = 3;             // refits of the model on the whole packet (fewer when the bits stop changing)
+    int tail = 4;               // still older bits whose ringing is taken off by each path's own past (0: not done)
+    int prefix = 0;             // first data bytes that are Hamming 8/4: they must not get worse by it
     std::function<bool(const uint8_t*)> good;          // packet fit to train the model on
     std::function<bool(const uint8_t*)> present;       // looser: a packet is there at all (not set: as good)
     std::function<int(const uint8_t*, int)> code;      // byte i: 0 any, 1 Hamming 8/4, 2 odd parity
@@ -46,12 +48,16 @@ public:
     // One line against the current prior (thread safe; learn() afterwards).
     Result decode(const float* y, int n, double lo, double hi, double step) const;
     void learn(const Result& r);
+    // The last steps of decode() for a line read elsewhere (the graphics card): off and data of r are its free reading;
+    // data, good and present are made anew. The rest of r stays.
+    void finish(const float* y, int n, Result& r) const;
     bool hasPrior() const { return !prior.empty(); }
     int learned() const { return n_; }
     const Model M;
 
 private:
-    std::shared_ptr<Pre> pre_;
+    void settle(const float* y, int n, std::vector<uint8_t>& bits, const std::vector<double>& C, Result& r) const;
+    std::shared_ptr<Pre> pre_, wide_;   // wide_: the model with the tail
     std::vector<double> prior;
     int n_ = 0;
 };

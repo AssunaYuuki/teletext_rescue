@@ -38,6 +38,7 @@ mlse::Model modelFor(const FastLineJob& j, double spb)
     case 'N':
         m.pre[2] = 0xE7;
         m.nbytes = 33;
+        m.prefix = 5;
         m.good = [](const uint8_t* p) {
             for (int i = 0; i < 5; i++)
                 if (mlse::hamExact(p[i]) < 0) return false;
@@ -55,6 +56,7 @@ mlse::Model modelFor(const FastLineJob& j, double spb)
     case 'S':
         m.pre[2] = 0x27;
         m.nbytes = 34;
+        m.prefix = 2;
         m.good = [](const uint8_t* p) { return mlse::hamExact(p[0]) >= 0 && mlse::hamExact(p[1]) >= 0; };
         m.code = mlse::wstCode;
         break;
@@ -243,7 +245,10 @@ bool secondPassGpu(VbiFile& vf, const FastLineJob& j, double spb, std::atomic<bo
     if (!learn.has_prior() || rel.size() < 5) { noPrior = true; return true; }
     const double d0 = median(rel), gate = 4 * median(mets);
     legacy::Progress lp;
-    legacy::MlseBatch bd(lm, learn.prior, learn.n, true, lp);
+    legacy::MlseModel bare = lm;
+    bare.code = nullptr;            // the bytes are re-decided after the tail passes
+    const mlse::Engine last(m);     // the last steps, on the processor for both paths
+    legacy::MlseBatch bd(bare, learn.prior, learn.n, true, lp);
     if (!bd.on_gpu()) return false;
     const int n = g.validSamples;
     const double A = 2 * spb + 8;   // where every line's expected start is put
@@ -266,8 +271,15 @@ bool secondPassGpu(VbiFile& vf, const FastLineJob& j, double spb, std::atomic<bo
         }
         if (rp.empty()) continue;
         auto rs = bd.decode(rp, n, A - 1.5 * spb, A + 1.5 * spb + 1, nullptr, spb / 16);
-        for (size_t k = 0; k < rs.size() && k < idx.size(); k++) {
-            auto& r = rs[k];
+        std::vector<mlse::Result> fin(std::min(rs.size(), idx.size()));
+        parallelFor(fin.size(), threads, [&](size_t k) {
+            fin[k].off = rs[k].off;
+            fin[k].met = rs[k].met;
+            fin[k].data.assign(rs[k].data.begin(), rs[k].data.end());
+            if (!fin[k].data.empty()) last.finish(rp[k], n, fin[k]);
+        });
+        for (size_t k = 0; k < fin.size(); k++) {
+            auto& r = fin[k];
             if (r.data.empty()) continue;
             lines++;
             good += r.present;

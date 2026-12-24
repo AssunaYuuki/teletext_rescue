@@ -75,6 +75,7 @@ std::vector<double> offsets(double lo, double hi, double step)
 
 struct Pre {
     int NT, NTAP, NS, L, R, K1;
+    int NV;                      // NT and L places after the packet (zeros there): a late channel still tells its last bits
     std::vector<uint8_t> preb;
     std::vector<double> prepm;   // 24, +-1
     std::vector<double> PRE_X;   // 24 x K1
@@ -86,7 +87,7 @@ struct Pre {
 static std::shared_ptr<Pre> makePre(const Model& m)
 {
     auto p = std::make_shared<Pre>();
-    p->NT = m.NT(); p->NTAP = m.NTAP(); p->NS = m.NS(); p->L = m.L; p->R = m.R; p->K1 = p->NTAP + 1;
+    p->NT = m.NT(); p->NV = p->NT + m.L; p->NTAP = m.NTAP(); p->NS = m.NS(); p->L = m.L; p->R = m.R; p->K1 = p->NTAP + 1;
     for (int i = 0; i < 24; i++) p->preb.push_back((m.pre[i / 8] >> (i % 8)) & 1);
     for (int i = 0; i < 24; i++) p->prepm.push_back(p->preb[i] * 2.0 - 1);
     p->PRE_X.resize(24 * p->K1);
@@ -99,9 +100,9 @@ static std::shared_ptr<Pre> makePre(const Model& m)
         for (int a = 0; a < p->K1; a++)
             for (int b = 0; b < p->K1; b++) p->PRE_A[a * p->K1 + b] += p->PRE_XP[q * p->K1 + a] * p->PRE_XP[q * p->K1 + b];
     for (int a = 0; a < p->K1; a++) p->PRE_A[a * p->K1 + a] += 2.0;
-    p->km.assign(p->NT, 0);
-    p->kv.assign(p->NT, 0);
-    for (int i = 0; i < p->NT; i++)
+    p->km.assign(p->NV, 0);
+    p->kv.assign(p->NV, 0);
+    for (int i = 0; i < p->NV; i++)
         for (int d = -m.L; d <= m.R; d++) {
             int k = i + d;
             if (k < 24 || k >= p->NT) {
@@ -190,6 +191,62 @@ static double viterbi(const Pre& P, const double* Y, const double* C, uint8_t* b
     return best;
 }
 
+// Viterbi with a longer memory than its states: the T bits before those of the state are taken from the path that leads
+// to it (decision feedback), so the ringing of worn tape is modelled at the cost of the short model. C has the taps of
+// the wide model, oldest bit first.
+static void viterbiTail(const Pre& P, int T, const double* Y, const double* C, uint8_t* bits)
+{
+    const int NS = P.NS, NTAP = P.NTAP, NT = P.NT, NV = P.NV, R = P.R, K = P.K1 + T, hs = NS >> 1, NH = 1 << T;
+    std::vector<float> pred((size_t)NS * NP), tail((size_t)NH * NP), met(NS), nm(NS), left((size_t)NS * NP);
+    for (int p = 0; p < NP; p++) {
+        const double* c = C + p * K;
+        for (int s = 0; s < NS; s++) {
+            double v = c[K - 1];
+            for (int k = 0; k < NTAP; k++) v += (((s >> (NTAP - 1 - k)) & 1) ? 1.0 : -1.0) * c[T + k];
+            pred[s * NP + p] = (float)v;
+        }
+        for (int h = 0; h < NH; h++) {   // bit 0 of h: the newest of the T bits
+            double v = 0;
+            for (int k = 0; k < T; k++) v += (((h >> k) & 1) ? 1.0 : -1.0) * c[T - 1 - k];
+            tail[h * NP + p] = (float)v;
+        }
+    }
+    std::vector<uint8_t> hist(NS, 0), nh(NS), past(NS), back((size_t)NV * NS, 0);
+    for (int i = 0; i < NV; i++) {
+        const int km = P.km[i], kv = P.kv[i];
+        const double* y = Y + i * NP;
+        for (int q = 0; q < NS; q++) {   // what is left of the reads after the ringing of the path in state q
+            past[q] = i ? (uint8_t)(((hist[q] << 1) | (q >> (NTAP - 1))) & (NH - 1)) : 0;
+            for (int p = 0; p < NP; p++) left[q * NP + p] = (float)y[p] - tail[past[q] * NP + p];
+        }
+        for (int s = 0; s < NS; s++) {
+            if ((s & km) != kv) { nm[s] = 1e9f; nh[s] = 0; continue; }
+            const int q0 = s >> 1, q1 = q0 | hs;
+            const float* w = &pred[s * NP];
+            auto cost = [&](int q) {
+                const float* r = &left[q * NP];
+                const float a = r[0] - w[0], b = r[1] - w[1], c = r[2] - w[2];
+                return (i ? met[q] : 0.f) + (a * a + b * b + c * c);
+            };
+            const float m0 = cost(q0), m1 = i ? cost(q1) : 3e38f;
+            const bool ch = m1 < m0;
+            nm[s] = ch ? m1 : m0;
+            nh[s] = past[ch ? q1 : q0];
+            back[(size_t)i * NS + s] = ch;
+        }
+        met.swap(nm);
+        hist.swap(nh);
+    }
+    int s = (int)(std::min_element(met.begin(), met.end()) - met.begin());
+    std::vector<uint8_t> out(NV + R, 0);
+    for (int i = NV - 1; i > 0; i--) {
+        out[i + R] = s & 1;
+        s = (s >> 1) | (back[(size_t)i * NS + s] ? hs : 0);
+    }
+    for (int k = 0; k <= R; k++) out[k] = (s >> (R - k)) & 1;
+    memcpy(bits, out.data(), NT);
+}
+
 static void bytesLsb(const uint8_t* bits, int nbytes, uint8_t* out)
 {
     for (int i = 0; i < nbytes; i++) {
@@ -224,7 +281,7 @@ static void refineBytes(const Pre& P, const Model& M, const double* Y, const dou
         bool two = b == 0 && code == 1 && M.nbytes > 1 && M.code(data.data(), 1) == 1;
         int nb = two ? 2 : 1, NB = 8 * nb;
         const std::vector<int>* cand = two ? &PAIR : code == 1 ? &HAM : &PAR;
-        int b0 = 24 + b * 8, lo = std::max(0, b0 - R), hi = std::min(NT, b0 + NB + L);
+        int b0 = 24 + b * 8, lo = std::max(0, b0 - R), hi = std::min(P.NV, b0 + NB + L);
         fixed.assign((hi - lo) * NP, 0);
         for (int i = lo; i < hi; i++)
             for (int p = 0; p < NP; p++) {
@@ -257,7 +314,71 @@ static void refineBytes(const Pre& P, const Model& M, const double* Y, const dou
     }
 }
 
-Engine::Engine(const Model& m) : M(m), pre_(makePre(m)) {}
+Engine::Engine(const Model& m) : M(m), pre_(makePre(m))
+{
+    if (M.tail <= 0) return;
+    wide_ = std::make_shared<Pre>();   // only its sizes are used, by fit() and refineBytes()
+    wide_->NT = pre_->NT; wide_->NV = pre_->NV; wide_->L = pre_->L + M.tail; wide_->R = pre_->R; wide_->NTAP = pre_->NTAP + M.tail; wide_->K1 = pre_->K1 + M.tail;
+}
+
+// wrong bits in the Hamming bytes at the start of the packet; a byte that cannot be put right counts much more
+static int prefixDamage(const uint8_t* bits, int nbytes)
+{
+    int bad = 0;
+    for (int b = 0; b < nbytes; b++) {
+        uint8_t v;
+        bytesLsb(&bits[24 + b * 8], 1, &v);
+        bad += hamExact(v) >= 0 ? 0 : hamNear(v) ? 1 : 100;
+    }
+    return bad;
+}
+
+// The bits as read with channel C -> the packet: the tail passes, the checks, the bytes with a code re-decided.
+void Engine::settle(const float* y, int len, std::vector<uint8_t>& bits, const std::vector<double>& C, Result& r) const
+{
+    const int NT = pre_->NT;
+    std::vector<double> CW, pm(NT), Yv(pre_->NV * NP);
+    sample(y, len, r.off, M.spb, pre_->NV, Yv.data());
+    const double* Y = Yv.data();
+    if (wide_) {
+        std::vector<uint8_t> next(NT);
+        auto fitWide = [&] {
+            for (int i = 0; i < NT; i++) pm[i] = bits[i] * 2.0 - 1;
+            fit(*wide_, Y, pm.data(), NT, wide_->L, NT - wide_->R, nullptr, 0, CW);
+        };
+        fitWide();
+        for (int pass = 0; pass < 3; pass++) {
+            viterbiTail(*pre_, M.tail, Y, CW.data(), next.data());
+            if (next == bits || prefixDamage(next.data(), M.prefix) > prefixDamage(bits.data(), M.prefix)) break;
+            bits.swap(next);
+            fitWide();
+        }
+    }
+    r.data.resize(M.nbytes);
+    bytesLsb(&bits[24], M.nbytes, r.data.data());
+    r.good = M.good ? M.good(r.data.data()) : false;
+    r.present = r.good || (M.present && M.present(r.data.data()));
+    if (M.code) {   // after the checks: the constraint makes any address "valid"
+        refineBytes(wide_ ? *wide_ : *pre_, M, Y, wide_ ? CW.data() : C.data(), bits.data());
+        bytesLsb(&bits[24], M.nbytes, r.data.data());
+    }
+}
+
+void Engine::finish(const float* y, int len, Result& r) const
+{
+    const int NT = pre_->NT;
+    std::vector<double> C, pm(NT);
+    std::vector<uint8_t> bits(NT);
+    for (int i = 0; i < 24; i++) bits[i] = pre_->preb[i];
+    for (int i = 24; i < NT; i++) bits[i] = (r.data[(i - 24) / 8] >> ((i - 24) % 8)) & 1;
+    if (!wide_ && M.code) {
+        std::vector<double> Y(NT * NP);
+        sample(y, len, r.off, M.spb, NT, Y.data());
+        for (int i = 0; i < NT; i++) pm[i] = bits[i] * 2.0 - 1;
+        fit(*pre_, Y.data(), pm.data(), NT, M.L, NT - M.R, nullptr, 0, C);
+    }
+    settle(y, len, bits, C, r);
+}
 
 Result Engine::decodeLearn(const float* y, int len, double lo, double hi, double step)
 {
@@ -315,7 +436,8 @@ Result Engine::decodeLearn(const float* y, int len, double lo, double hi, double
     res.C = bC;
     learn(res);
     if (M.code && !bC.empty()) { // after the check: the constraint makes any address "valid"
-        sample(y, len, boff, M.spb, NT, Y.data());
+        Y.resize(P.NV * NP);
+        sample(y, len, boff, M.spb, P.NV, Y.data());
         refineBytes(P, M, Y.data(), bC.data(), bbits.data());
         bytesLsb(&bbits[24], M.nbytes, res.data.data());
     }
@@ -350,7 +472,7 @@ Result Engine::decode(const float* y, int len, double lo, double hi, double step
     if (sc.empty()) return res;                      // no start offset to try: sc[0] and bbits stay empty
     const int KT = std::max(1, std::min<int>(M.ntop, (int)sc.size()));
     double best = 1e300;
-    std::vector<double> Y(NT * NP), bY, C, bC, pm(NT);
+    std::vector<double> Y(NT * NP), C, bC, pm(NT);
     std::vector<uint8_t> bits(NT), bbits, last;
     for (int c = 0; c < KT; c++) {
         double off = sc[c].second;
@@ -376,18 +498,11 @@ Result Engine::decode(const float* y, int len, double lo, double hi, double step
             met = viterbi(P, Y.data(), C.data(), bits.data());
             if (bits == last) break;   // the next fit would be the same
         }
-        if (met < best) { best = met; res.off = off; bbits = bits; bC = C; bY = Y; }
+        if (met < best) { best = met; res.off = off; bbits = bits; bC = C; }
     }
-    res.data.resize(M.nbytes);
-    bytesLsb(&bbits[24], M.nbytes, res.data.data());
     res.met = best / NT;
-    res.good = M.good ? M.good(res.data.data()) : false;
-    res.present = res.good || (M.present && M.present(res.data.data()));
     res.C = bC;
-    if (M.code) {
-        refineBytes(P, M, bY.data(), bC.data(), bbits.data());
-        bytesLsb(&bbits[24], M.nbytes, res.data.data());
-    }
+    settle(y, len, bbits, bC, res);
     return res;
 }
 
