@@ -246,8 +246,13 @@ int Project::detected_level_code() const {
                     if (!p28->o.empty() && lvl < 25) lvl = 25;
                 }
                 if ((o.has("obj") && o["obj"].is_obj() && !o["obj"].o.empty()) ||
+                    (o.has("def") && o["def"].is_arr() && !o["def"].a.empty()) ||
                     (o.has("drcs") && o["drcs"].is_obj() && !o["drcs"].o.empty())) {
                     if (lvl < 25) lvl = 25;
+                }
+                if (const Json *dd = o.find("drcs"); dd && dd->is_obj()) {
+                    for (auto &dk : dd->o)
+                        if (dk.second.is_arr() && !dk.second.a.empty() && (int)dk.second.a[0].num() == 2) return 35;
                 }
                 if (const Json *p26 = o.find("26"); p26 && p26->is_obj()) {
                     for (auto &dk : p26->o) {
@@ -701,7 +706,7 @@ Bytes Project::to_t42(const Pages &pages, int &n) const {
                 if (any) { Bytes x = x27_packet(mag, pg.ex.flof); out.insert(out.end(), x.begin(), x.end()); n++; }
             }
             // Level 2.5 packets (X/28 & X/26) if present, else Level 1.5 X/26 text accents
-            if (const L25Packets *lp = l25(pg, &s0); lp && (!lp->x28.empty() || !lp->x26.empty())) {
+            if (const L25Packets *lp = l25(pg, &s0); lp && (!lp->x28.empty() || !lp->x26.empty() || !lp->def_objects.empty())) {
                 auto emit_triplets = [&](int row_no, const std::map<int, std::array<int, 13>> &mp) {
                     for (auto &dk : mp) {
                         put_mrag(out, mag, row_no);
@@ -747,7 +752,7 @@ static Json versions_for_html(const Project &P, const Page &pg) {
             for (auto &kv : x) xo[fmt("%d,%d", kv.first.first, kv.first.second)] = kv.second;
             v["x"] = xo;
         }
-        if (const L25Packets *lp = P.l25(pg, &s); lp && (!lp->x26.empty() || !lp->x28.empty())) {
+        if (const L25Packets *lp = P.l25(pg, &s); lp && (!lp->x26.empty() || !lp->x28.empty() || !lp->def_objects.empty())) {
             Json lj = Json::object();
             auto pack_t = [](const std::map<int, std::array<int, 13>> &m) {
                 Json o = Json::object();
@@ -764,6 +769,11 @@ static Json versions_for_html(const Project &P, const Page &pg) {
                     oo[std::to_string(ok.first)] = a;
                 }
                 lj["obj"] = oo;
+            }
+            if (!lp->def_objects.empty()) {
+                Json da = Json::array();
+                for (int k : lp->def_objects) da.push(k);
+                lj["def"] = da;
             }
             if (!lp->drcs.empty()) {
                 Json dd = Json::object();

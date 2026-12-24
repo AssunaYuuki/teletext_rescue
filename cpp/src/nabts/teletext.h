@@ -46,10 +46,12 @@ struct Cell {
     std::string text = " ";   // символ (для мозаики/G3/DRCS — пусто)
     int mosaic = 0; bool sep = false;
     int g3 = 0;               // G3 smoothed mosaic / line drawing (EN 300 706 §15.7.2, 0 = none)
-    int drcs = -1;            // DRCS character key: (normal<<6)|idx (0..47), -1 = none
+    int drcs = -1;            // DRCS character key: (sub<<7)|(normal<<6)|idx (sub 0..15, idx 0..47), -1 = none
     int fg = 7, bg = 0;       // 0..7 (Level 1) or 0..31 (Level 2.5 CLUT 0..3)
     bool flash = false, conceal = false;
+    int flash_mode = 0;       // 0=steady, 1=normal, 2=invert phase, 3=adjacent CLUT (fg^8)
     bool underline = false, invert = false;
+    bool bold = false, italic = false, prop = false;   // Level 3.5 Font Style (X/26 mode 0x0E)
     int w = 1, h = 1, bh = 1;
     bool box = false;
 };
@@ -58,14 +60,16 @@ struct L25ObjectDef {
     std::vector<int> triplets;    // raw 18-bit triplets of object body
 };
 struct L25DrcsChar {
-    int mode = 0;                 // 0=12x10x1b, 1=12x10x2b, 2=6x5x4b, 3=6x5x2b
+    int mode = 0;                 // 0=12x10x1b, 1=12x10x2b, 2=12x10x4b (L3.5), 3=6x5x4b
     std::array<uint8_t, 120> px{}; // 12x10 pixel colour indices (0..15)
 };
 struct L25Packets {
     std::map<int, std::array<int, 13>> x26, x28;
-    // Resolved POP/GPOP objects: key = (src<<12)|(sub<<8)|ptr_idx (src: 2=POP, 3=GPOP)
+    // Resolved POP/GPOP objects: key = (src<<12)|(otype<<9)|N9 (src: 2=POP, 3=GPOP)
     std::map<int, L25ObjectDef> objects;
-    // Resolved DRCS glyphs: key = (normal<<6)|char_idx (normal: 0=Global, 1=Normal; char_idx: 0..47)
+    // MOT Default Object keys to invoke automatically before page X/26 (EN 300 706 §13.8)
+    std::vector<int> def_objects;
+    // Resolved DRCS glyphs: key = (sub<<7)|(normal<<6)|char_idx (sub: 0..15, normal: 0=Global, 1=Normal; char_idx: 0..47)
     std::map<int, L25DrcsChar> drcs;
     // DCLUT4 & DCLUT16 tables (Global & Normal) from X/28/1 or M/29/1 (EN 300 706 §9.4.2.3)
     std::array<uint8_t, 4> dclut4_g = {0, 1, 2, 3}, dclut4_n = {0, 1, 2, 3};

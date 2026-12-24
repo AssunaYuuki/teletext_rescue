@@ -1,5 +1,14 @@
-**Windows 10/11:** `TeletextRescue-Setup-v1.8.exe` (64-bit) or `TeletextRescue-Setup-v1.8-x86.exe` (32-bit). Portable builds are available in `TeletextRescue-windows-x64.zip` and `TeletextRescue-windows-x86.zip`.
+**Windows 10/11:** `TeletextRescue-Setup-v1.8.1.exe` (64-bit) or `TeletextRescue-Setup-v1.8.1-x86.exe` (32-bit). Portable builds are available in `TeletextRescue-windows-x64.zip` and `TeletextRescue-windows-x86.zip`.
 **Linux** (x86_64, ARM64, x86) and **macOS** (Apple Silicon and Intel in one app): the program with windows (`TeletextRescue`, `Teletext Rescue.app`) and `trcli`. On macOS the first time: right click → Open, or `xattr -dr com.apple.quarantine "Teletext Rescue.app" trcli`.
+
+### What is new in 1.8.1
+
+- **Complete Teletext Level 1.5, 2.5 & 3.5 Support (ETSI EN 300 706)**:
+  - **Exact G3 Smooth Mosaics Table (§15.7.2 Table 48 / `U+1FB3C`–`U+1FB6F`)**: rewrote all 64 smooth mosaic shapes (`0x20`–`0x3F` and bitwise inverses `0x60`–`0x7F`) in both `png.cpp` (PNG / Windows GUI / XGUI) and `tt_render.js` (HTML export), matching VLC / `libzvbi` pixel-for-pixel (fixes corner spikes on ZDF page 100 logo).
+  - **Full MOT (`xFE`) & Object Support (§10.6.1, §13.8)**: parses all 8 GPOP/POP links (rows 19–20), 8 GDRCS/DRCS links (row 21), per-page associations (rows 1–5), **Default Objects 1 & 2** (`def_objects`), recursive nested POP/GPOP resolution (depth 4), and proper Adaptive vs Passive object attribute isolation.
+  - **DRCS Subtables & Level 3.5 4-bit DRCS (§14.1, Table 20)**: fixed DRCS Mode 2 (`12×10×4-bit`, 4 PTUs, Level 3.5) and Mode 3 (`6×5×4-bit`, 1 PTU) DCLUT16 decoding, plus row-triplet `mode 0x18` (DRCS Mode) subtable (`S1`) selection.
+  - **Level 3.5 Font Style (`X/26` `mode 0x0E`)**: Bold, Italic, and Proportional font styles (including multi-row extension) in PNG, GUI, and HTML renderers, with automatic `Level 3.5` detection.
+  - **Additional Level 1.5 / 2.5 Triplets**: Greek & Arabic national G2 tables (§15.6.3–15.6.4), `mode 0x08` (Modified G0/G2 character set mid-row), `mode 0x07` Flash modes (Normal, Invert phase, Adjacent CLUT `fg ^ 8`), and transparent CLUT #8 in TV overlay mode.
 
 ### What is new in 1.8
 

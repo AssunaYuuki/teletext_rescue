@@ -134,49 +134,55 @@ static void draw_g3(Image &im, int x, int y, int w, int h, int ch, uint32_t fg) 
         }
         return;
     }
-    // 0x20..0x3F and 0x60..0x7F: smoothed mosaics (diagonal / triangular shapes per EN 300 706 Table 48)
+    // 0x20..0x3F and 0x60..0x7F: smoothed mosaics (ETSI EN 300 706 §15.7.2 Table 48 / Unicode U+1FB3C..U+1FB6F)
+    // 0x60..0x7F are the exact bitwise inverses of 0x20..0x3F.
+    const bool inv = (ch >= 0x60 && ch <= 0x7F);
+    const int base = inv ? (ch - 0x40) : ch;
     for (int yy = 0; yy < h; yy++) {
         double v = (yy + 0.5) / h;   // 0..1 top to bottom
         for (int xx = 0; xx < w; xx++) {
             double u = (xx + 0.5) / w;   // 0..1 left to right
             bool on = false;
-            switch (ch) {
-                case 0x20: on = false; break;
-                case 0x21: on = (v >= 0.5 && u >= 0.5 && (v - 0.5) >= (1.0 - u)); break;
-                case 0x22: on = (v >= 0.5 && (v - 0.5) >= 0.5 * (1.0 - u)); break;
-                case 0x23: on = (v >= 0.5 && (v - 0.5) <= 0.5 * u); break;
-                case 0x24: on = (u >= 0.5 && v >= (1.0 - 2.0 * (u - 0.5))); break;
-                case 0x25: on = (u >= 0.5 || v >= 1.0 - u); break;
-                case 0x26: on = (v >= 1.0 - u); break;
-                case 0x27: on = (v >= 0.5 * (1.0 - u)); break;
-                case 0x28: on = (v >= 0.5 && u <= 0.5 && (v - 0.5) >= u); break;
-                case 0x29: on = (v >= 0.5 && (v - 0.5) >= 0.5 * u); break;
-                case 0x2A: on = (u <= 0.5 && v >= 2.0 * u); break;
-                case 0x2B: on = (v >= u); break;
-                case 0x2C: on = (v >= 0.5 * u); break;
-                case 0x2D: on = (v >= 0.5); break;
-                case 0x2E: on = (u >= 0.5); break;
-                case 0x2F: on = (u <= 0.5); break;
-                case 0x30: on = (v <= 0.5 && u <= 0.5 && v <= 0.5 - u); break;
-                case 0x31: on = (v <= 0.5 && v <= 0.5 * (1.0 - u)); break;
-                case 0x32: on = (u <= 0.5 && v <= 1.0 - 2.0 * u); break;
-                case 0x33: on = (v <= 1.0 - u); break;
-                case 0x34: on = (v <= 0.5 + 0.5 * (1.0 - u)); break;
-                case 0x35: on = (v <= 0.5 && u >= 0.5 && v <= u - 0.5); break;
-                case 0x36: on = (v <= 0.5 && v <= 0.5 * u); break;
-                case 0x37: on = (u >= 0.5 && v <= 2.0 * (u - 0.5)); break;
-                case 0x38: on = (v >= u); break;
-                case 0x39: on = (v <= 0.5 + 0.5 * u); break;
-                case 0x3A: on = (v <= 0.5); break;
-                case 0x3B: on = (v >= 0.5 && u >= 0.5); break;
-                case 0x3C: on = (v >= 0.5 && u <= 0.5); break;
-                case 0x3D: on = (v <= 0.5 && u <= 0.5); break;
-                case 0x3E: on = (v <= 0.5 && u >= 0.5); break;
-                case 0x3F: on = true; break;
-                case 0x60: on = (v <= u); break;
-                case 0x70: on = (v <= 1.0 - u); break;
-                default:   on = (ch >= 0x60) ? ((ch & 1) ? (v <= u) : (v <= 1.0 - u)) : false; break;
+            switch (base) {
+                // 0x20..0x25: Lower-left diagonals (U+1FB3C..U+1FB40, U+25E3)
+                case 0x20: on = (v >= (2.0 / 3.0) + (2.0 / 3.0) * u); break;          // (0,2/3)-(1/2,1)
+                case 0x21: on = (v >= (2.0 / 3.0) + (1.0 / 3.0) * u); break;          // (0,2/3)-(1,1)
+                case 0x22: on = (v >= (1.0 / 3.0) + (4.0 / 3.0) * u); break;          // (0,1/3)-(1/2,1)
+                case 0x23: on = (v >= (1.0 / 3.0) + (2.0 / 3.0) * u); break;          // (0,1/3)-(1,1)
+                case 0x24: on = (v >= 2.0 * u); break;                                // (0,0)-(1/2,1)
+                case 0x25: on = (v >= u); break;                                      // (0,0)-(1,1)
+                case 0x26: on = (u <= 0.5); break;                                    // left half
+                case 0x27: on = (v >= 0.5 && v >= u && v >= 1.0 - u); break;          // lower quarter triangle (U+1FB6F)
+                // 0x28..0x2D: Lower-right diagonals from left/top (U+1FB41..U+1FB46)
+                case 0x28: on = (v >= (1.0 / 3.0) - (2.0 / 3.0) * u); break;          // (0,1/3)-(1/2,0)
+                case 0x29: on = (v >= (1.0 / 3.0) - (1.0 / 3.0) * u); break;          // (0,1/3)-(1,0)
+                case 0x2A: on = (v >= (2.0 / 3.0) - (4.0 / 3.0) * u); break;          // (0,2/3)-(1/2,0)
+                case 0x2B: on = (v >= (2.0 / 3.0) - (2.0 / 3.0) * u); break;          // (0,2/3)-(1,0)
+                case 0x2C: on = (v >= 1.0 - 2.0 * u); break;                          // (0,1)-(1/2,0)
+                case 0x2D: on = (v >= (2.0 / 3.0) - (1.0 / 3.0) * u); break;          // (0,2/3)-(1,1/3)
+                case 0x2E: on = (u <= 0.5 && v >= u && v <= 1.0 - u); break;          // left quarter triangle (U+1FB6C)
+                case 0x2F: on = (v <= 0.5 && v <= u && v <= 1.0 - u); break;          // upper quarter triangle (U+1FB6D)
+                // 0x30..0x35: Lower-right diagonals from bottom/right (U+1FB47..U+1FB4B, U+25E2)
+                case 0x30: on = (v >= (4.0 / 3.0) - (2.0 / 3.0) * u); break;          // (1/2,1)-(1,2/3)
+                case 0x31: on = (v >= 1.0 - (1.0 / 3.0) * u); break;                  // (0,1)-(1,2/3)
+                case 0x32: on = (v >= (5.0 / 3.0) - (4.0 / 3.0) * u); break;          // (1/2,1)-(1,1/3)
+                case 0x33: on = (v >= 1.0 - (2.0 / 3.0) * u); break;                  // (0,1)-(1,1/3)
+                case 0x34: on = (v >= 2.0 - 2.0 * u); break;                          // (1/2,1)-(1,0)
+                case 0x35: on = (v >= 1.0 - u); break;                                // (0,1)-(1,0)
+                case 0x36: on = (v >= 0.5); break;                                    // lower half
+                case 0x37: on = (u >= 0.5); break;                                    // right half
+                // 0x38..0x3D: Lower-left diagonals from top/right (U+1FB4C..U+1FB51)
+                case 0x38: on = (v >= (2.0 / 3.0) * (u - 0.5)); break;                // (1/2,0)-(1,1/3)
+                case 0x39: on = (v >= (1.0 / 3.0) * u); break;                        // (0,0)-(1,1/3)
+                case 0x3A: on = (v >= (4.0 / 3.0) * (u - 0.5)); break;                // (1/2,0)-(1,2/3)
+                case 0x3B: on = (v >= (2.0 / 3.0) * u); break;                        // (0,0)-(1,2/3)
+                case 0x3C: on = (v >= 2.0 * (u - 0.5)); break;                        // (1/2,0)-(1,1)
+                case 0x3D: on = (v >= (1.0 / 3.0) + (1.0 / 3.0) * u); break;          // (0,1/3)-(1,2/3)
+                case 0x3E: on = (u >= 0.5 && v <= u && v >= 1.0 - u); break;          // right quarter triangle (U+1FB6E)
+                case 0x3F: on = true; break;                                          // full block (0x7F = empty)
+                default:   on = false; break;
             }
+            if (inv) on = !on;
             if (on) im.set(x + xx, y + yy, fg);
         }
     }
@@ -224,8 +230,14 @@ Image render_teletext(const Rows &rows, const Charset &t, const Charset *t2, con
         int w = cell.w * CW, h = cell.h * CH;
         uint32_t c_fg = pal.clut[cell.fg & 31];
         uint32_t c_bg = pal.clut[cell.bg & 31];
-        im.fill(x, y, std::max(w, CW), std::max(h, cell.bh * CH), c_bg);
-        if ((cell.conceal && !o.reveal) || (cell.flash && !o.flash_on)) continue;
+        // CLUT entry 8 = Transparent (EN 300 706 §12.4): in TV overlay mode leave backdrop visible
+        if (!(o.tv && pal.active && (cell.bg & 31) == 8))
+            im.fill(x, y, std::max(w, CW), std::max(h, cell.bh * CH), c_bg);
+        if (cell.conceal && !o.reveal) continue;
+        int fm = cell.flash_mode ? cell.flash_mode : (cell.flash ? 1 : 0);
+        if (fm == 1 && !o.flash_on) continue;
+        if (fm == 2 && o.flash_on) continue;
+        if (fm == 3 && !o.flash_on) c_fg = pal.clut[(cell.fg ^ 8) & 31];
         if (cell.drcs >= 0 && o.l25) {
             auto dit = o.l25->drcs.find(cell.drcs);
             if (dit != o.l25->drcs.end()) {
@@ -238,12 +250,12 @@ Image render_teletext(const Rows &rows, const Charset &t, const Charset *t2, con
                         uint8_t pv = dc.px[sy * 12 + sx];
                         if (dc.mode == 0) {
                             if (pv) im.set(x + xx, y + yy, c_fg);
-                        } else if (dc.mode == 1 || dc.mode == 3) {
+                        } else if (dc.mode == 1) {
                             int ci = is_norm ? pal.dclut4_n[pv & 3] : pal.dclut4_g[pv & 3];
-                            im.set(x + xx, y + yy, pal.clut[ci & 31]);
-                        } else if (dc.mode == 2) {
+                            if (!(o.tv && (ci & 31) == 8)) im.set(x + xx, y + yy, pal.clut[ci & 31]);
+                        } else if (dc.mode == 2 || dc.mode == 3) {
                             int ci = is_norm ? pal.dclut16_n[pv & 15] : pal.dclut16_g[pv & 15];
-                            im.set(x + xx, y + yy, pal.clut[ci & 31]);
+                            if (!(o.tv && (ci & 31) == 8)) im.set(x + xx, y + yy, pal.clut[ci & 31]);
                         }
                     }
                 }
@@ -265,7 +277,12 @@ Image render_teletext(const Rows &rows, const Charset &t, const Charset *t2, con
             if (g) {
                 for (int yy = 0; yy < h; yy++) {
                     int sy = yy * 20 / h;
-                    for (int xx = 0; xx < w; xx++) if ((*g)[sy][xx * 12 / w]) im.set(x + xx, y + yy, c_fg);
+                    int shear = cell.italic ? ((h - 1 - yy) * 2 / h) : 0;
+                    for (int xx = 0; xx < w; xx++) if ((*g)[sy][xx * 12 / w]) {
+                        int px = std::min(x + w - 1, x + xx + shear);
+                        im.set(px, y + yy, c_fg);
+                        if (cell.bold && px + 1 < x + w) im.set(px + 1, y + yy, c_fg);
+                    }
                 }
             } else {
                 // нет в знакогенераторе — рамка-заглушка

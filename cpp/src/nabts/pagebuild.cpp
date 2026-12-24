@@ -772,7 +772,73 @@ Json extract_extras(const std::vector<Packet42> &st, Progress &pr) {
         {
             int pmag = (!pid.empty() && pid[0] >= '1' && pid[0] <= '8') ? (pid[0] - '0') : 0;
             bool has_m29 = pmag > 0 && l25_m29.count(pmag) && !l25_m29[pmag].empty();
-            if (l25_x26.count(pid) || l25_x28.count(pid) || l25_links.count(pid) || has_m29) {
+            // Full MOT (xFE) parsing (EN 300 706 §10.6.1):
+            // - Rows 19-20: 8 Object links (0=GPOP, 1..7=POP), each 10 bytes with optional 2 Default Objects
+            // - Row 21 (and 22 for L3.5): 8 DRCS links (0=GDRCS, 1..7=DRCS), each 4 bytes
+            // - Rows 1-5: per-page associations for decimal pages M00..M99 (2 bytes per page)
+            struct MotObjLink {
+                std::string pid;
+                int def_type[2] = {0, 0};
+                int def_n9[2] = {0, 0};
+            };
+            MotObjLink mot_obj[8];
+            std::string mot_drcs[8];
+            int page_pop_idx = 1, page_drcs_idx = 1;
+            bool page_use_gpop = true, page_use_gdrcs = true;
+            if (pmag > 0) {
+                std::string mot_pid = fmt("%dFE", pmag);
+                auto mi = hex_rows.find(mot_pid);
+                if (mi != hex_rows.end() && !mi->second.empty()) {
+                    const auto &mrows = mi->second.begin()->second;
+                    for (int li = 0; li < 8; li++) {
+                        int mrow = 19 + li / 4, base = (li % 4) * 10;
+                        auto rit = mrows.find(mrow);
+                        if (rit == mrows.end()) continue;
+                        const u8 *b = rit->second.data();
+                        int m_ = H(b[base]), pt_ = H(b[base + 1]), pu_ = H(b[base + 2]);
+                        if (m_ >= 0 && pt_ >= 0 && pu_ >= 0 && !(pt_ == 15 && pu_ == 15)) {
+                            mot_obj[li].pid = fmt("%d%X%X", (m_ & 7) ? (m_ & 7) : 8, pt_, pu_);
+                            int fl = H(b[base + 5]);
+                            if (fl >= 0) {
+                                int t1 = fl & 3, t2 = (fl >> 2) & 3;
+                                int lo1 = H(b[base + 6]), hi1 = H(b[base + 7]);
+                                int lo2 = H(b[base + 8]), hi2 = H(b[base + 9]);
+                                if (t1 >= 1 && t1 <= 3 && lo1 >= 0 && hi1 >= 0) {
+                                    mot_obj[li].def_type[0] = t1;
+                                    mot_obj[li].def_n9[0] = (hi1 << 4) | lo1;
+                                }
+                                if (t2 >= 1 && t2 <= 3 && lo2 >= 0 && hi2 >= 0) {
+                                    mot_obj[li].def_type[1] = t2;
+                                    mot_obj[li].def_n9[1] = (hi2 << 4) | lo2;
+                                }
+                            }
+                        }
+                    }
+                    auto r21 = mrows.find(21);
+                    if (r21 != mrows.end()) {
+                        const u8 *b = r21->second.data();
+                        for (int li = 0; li < 8; li++) {
+                            int m_ = H(b[li * 4]), pt_ = H(b[li * 4 + 1]), pu_ = H(b[li * 4 + 2]);
+                            if (m_ >= 0 && pt_ >= 0 && pu_ >= 0 && !(pt_ == 15 && pu_ == 15))
+                                mot_drcs[li] = fmt("%d%X%X", (m_ & 7) ? (m_ & 7) : 8, pt_, pu_);
+                        }
+                    }
+                    // Per-page associations in MOT rows 1..5 for decimal pages M PT PU
+                    if (pid.size() == 3 && pid[1] >= '0' && pid[1] <= '9' && pid[2] >= '0' && pid[2] <= '9') {
+                        int idx = (pid[1] - '0') * 10 + (pid[2] - '0');
+                        int arow = 1 + idx / 20, aoff = (idx % 20) * 2;
+                        auto ra = mrows.find(arow);
+                        if (ra != mrows.end()) {
+                            int oa = H(ra->second[aoff]), da = H(ra->second[aoff + 1]);
+                            if (oa >= 0) { page_pop_idx = oa & 7; page_use_gpop = ((oa >> 3) & 1) != 0; }
+                            if (da >= 0) { page_drcs_idx = da & 7; page_use_gdrcs = ((da >> 3) & 1) != 0; }
+                        }
+                    }
+                }
+            }
+            bool has_mot_def = (page_use_gpop && !mot_obj[0].pid.empty() && (mot_obj[0].def_type[0] || mot_obj[0].def_type[1])) ||
+                               (page_pop_idx > 0 && !mot_obj[page_pop_idx].pid.empty() && (mot_obj[page_pop_idx].def_type[0] || mot_obj[page_pop_idx].def_type[1]));
+            if (l25_x26.count(pid) || l25_x28.count(pid) || l25_links.count(pid) || has_m29 || has_mot_def) {
                 std::set<std::string> subkeys;
                 if (l25_x26.count(pid)) for (auto &sk : l25_x26[pid]) subkeys.insert(sk.first);
                 if (l25_x28.count(pid)) for (auto &sk : l25_x28[pid]) subkeys.insert(sk.first);
@@ -847,23 +913,37 @@ Json extract_extras(const std::vector<Packet42> &st, Progress &pr) {
                     }
                     return !out_def.triplets.empty();
                 };
-                // Helper: decode DRCS glyph idx (0..47) from a DRCS downloading hex page (EN 300 706 §14.1)
-                auto resolve_drcs_char = [&](const std::string &drcs_pid, int cidx, L25DrcsChar &out_ch) -> bool {
+                // Helper: decode DRCS glyph idx (0..47) from a DRCS downloading hex page subtable S1 (EN 300 706 §14.1, Table 20)
+                auto resolve_drcs_char = [&](const std::string &drcs_pid, int sub_s1, int cidx, L25DrcsChar &out_ch) -> bool {
                     if (cidx < 0 || cidx >= 48) return false;
                     auto hip = hex_rows.find(drcs_pid);
                     if (hip == hex_rows.end() || hip->second.empty()) return false;
-                    const auto &rmap = hip->second.begin()->second;
+                    const std::map<int, std::array<u8, 40>> *rmap_ptr = nullptr;
+                    std::string matched_sub;
+                    for (auto &sv : hip->second) {
+                        if (sv.first.size() == 4) {
+                            int s1v = (sv.first[3] >= '0' && sv.first[3] <= '9') ? (sv.first[3] - '0') :
+                                      (sv.first[3] >= 'A' && sv.first[3] <= 'F') ? (sv.first[3] - 'A' + 10) : -1;
+                            if (s1v == sub_s1) { rmap_ptr = &sv.second; matched_sub = sv.first; break; }
+                        }
+                    }
+                    if (!rmap_ptr) { rmap_ptr = &hip->second.begin()->second; matched_sub = hip->second.begin()->first; }
+                    const auto &rmap = *rmap_ptr;
                     int ptu_mode = 0;
                     if (l25_x28.count(drcs_pid)) {
-                        const auto &subm = l25_x28[drcs_pid].begin()->second;
-                        auto it3 = subm.find(3);
-                        if (it3 != subm.end()) {
-                            auto tr3 = tv_to_arr(it3->second);
-                            ptu_mode = bits_of(tr3, 15 + cidx * 4, 18 + cidx * 4) & 0xF;
+                        const auto &submap = l25_x28[drcs_pid];
+                        auto smit = (!matched_sub.empty() && submap.count(matched_sub)) ? submap.find(matched_sub) : submap.begin();
+                        if (smit != submap.end()) {
+                            auto it3 = smit->second.find(3);
+                            if (it3 != smit->second.end()) {
+                                auto tr3 = tv_to_arr(it3->second);
+                                ptu_mode = bits_of(tr3, 15 + cidx * 4, 18 + cidx * 4) & 0xF;
+                            }
                         }
                     }
                     if (ptu_mode == 14 || ptu_mode == 15) return false;
                     auto get_ptu = [&](int ptu, uint8_t out20[20]) -> bool {
+                        if (ptu < 0 || ptu >= 48) return false;
                         int rr = 1 + ptu / 2;
                         auto it_r = rmap.find(rr);
                         if (it_r == rmap.end()) return false;
@@ -871,15 +951,15 @@ Json extract_extras(const std::vector<Packet42> &st, Progress &pr) {
                         for (int q = 0; q < 20; q++) out20[q] = b[q] & 0x3F;
                         return true;
                     };
-                    uint8_t p0[20], p1[20];
+                    uint8_t p0[20], p1[20], p2[20], p3[20];
                     if (!get_ptu(cidx, p0)) return false;
                     out_ch.mode = ptu_mode;
                     out_ch.px.fill(0);
-                    if (ptu_mode == 0) {   // 12x10 x 1-bit
+                    if (ptu_mode == 0) {   // Mode 0: 12x10 x 1-bit (1 PTU)
                         for (int y = 0; y < 10; y++)
                             for (int x = 0; x < 12; x++)
                                 out_ch.px[y * 12 + x] = (p0[y * 2 + x / 6] >> (5 - (x % 6))) & 1;
-                    } else if (ptu_mode == 1) {   // 12x10 x 2-bit (2 PTUs)
+                    } else if (ptu_mode == 1) {   // Mode 1: 12x10 x 2-bit (2 PTUs)
                         if (!get_ptu(cidx + 1, p1)) return false;
                         for (int y = 0; y < 10; y++)
                             for (int x = 0; x < 12; x++) {
@@ -887,48 +967,39 @@ Json extract_extras(const std::vector<Packet42> &st, Progress &pr) {
                                 int b1 = (p1[y * 2 + x / 6] >> (5 - (x % 6))) & 1;
                                 out_ch.px[y * 12 + x] = (uint8_t)(b0 | (b1 << 1));
                             }
-                    } else if (ptu_mode == 2 || ptu_mode == 3) {   // 6x5 x 4-bit or 2-bit -> scaled 2x to 12x10
-                        int planes = (ptu_mode == 2) ? 4 : 2;
+                    } else if (ptu_mode == 2) {   // Mode 2 (Level 3.5): 12x10 x 4-bit (4 PTUs)
+                        if (!get_ptu(cidx + 1, p1) || !get_ptu(cidx + 2, p2) || !get_ptu(cidx + 3, p3)) return false;
+                        for (int y = 0; y < 10; y++)
+                            for (int x = 0; x < 12; x++) {
+                                int b0 = (p0[y * 2 + x / 6] >> (5 - (x % 6))) & 1;
+                                int b1 = (p1[y * 2 + x / 6] >> (5 - (x % 6))) & 1;
+                                int b2 = (p2[y * 2 + x / 6] >> (5 - (x % 6))) & 1;
+                                int b3 = (p3[y * 2 + x / 6] >> (5 - (x % 6))) & 1;
+                                out_ch.px[y * 12 + x] = (uint8_t)(b0 | (b1 << 1) | (b2 << 2) | (b3 << 3));
+                            }
+                    } else if (ptu_mode == 3) {   // Mode 3: 6x5 x 4-bit (1 PTU) -> scaled 2x to 12x10
                         for (int y = 0; y < 5; y++)
                             for (int x = 0; x < 6; x++) {
                                 uint8_t v = 0;
-                                for (int pl = 0; pl < planes; pl++)
+                                for (int pl = 0; pl < 4; pl++)
                                     v |= (uint8_t)(((p0[pl * 5 + y] >> (5 - x)) & 1) << pl);
                                 out_ch.px[(y * 2) * 12 + x * 2] = v;
                                 out_ch.px[(y * 2) * 12 + x * 2 + 1] = v;
                                 out_ch.px[(y * 2 + 1) * 12 + x * 2] = v;
                                 out_ch.px[(y * 2 + 1) * 12 + x * 2 + 1] = v;
                             }
+                    } else {
+                        return false;
                     }
                     return true;
                 };
-                // Check MOT (xFE) row 19 (GPOP/POP) and row 21 (GDRCS/DRCS) default links for this magazine (EN 300 706 §10.6.1.3)
-                std::string mot_links[4];   // 0=GPOP, 1=POP, 2=GDRCS, 3=DRCS
-                if (pmag > 0) {
-                    std::string mot_pid = fmt("%dFE", pmag);
-                    auto mi = hex_rows.find(mot_pid);
-                    if (mi != hex_rows.end() && !mi->second.empty()) {
-                        const auto &mrows = mi->second.begin()->second;
-                        auto r19 = mrows.find(19);
-                        if (r19 != mrows.end()) {
-                            const u8 *b = r19->second.data();
-                            for (int li = 0; li < 2; li++) {
-                                int m_ = H(b[li * 10]), pt_ = H(b[li * 10 + 1]), pu_ = H(b[li * 10 + 2]);
-                                if (m_ >= 0 && pt_ >= 0 && pu_ >= 0 && !(pt_ == 15 && pu_ == 15))
-                                    mot_links[li] = fmt("%d%X%X", (m_ & 7) ? (m_ & 7) : 8, pt_, pu_);
-                            }
-                        }
-                        auto r21 = mrows.find(21);
-                        if (r21 != mrows.end()) {
-                            const u8 *b = r21->second.data();
-                            for (int li = 0; li < 2; li++) {
-                                int m_ = H(b[li * 4]), pt_ = H(b[li * 4 + 1]), pu_ = H(b[li * 4 + 2]);
-                                if (m_ >= 0 && pt_ >= 0 && pu_ >= 0 && !(pt_ == 15 && pu_ == 15))
-                                    mot_links[2 + li] = fmt("%d%X%X", (m_ & 7) ? (m_ & 7) : 8, pt_, pu_);
-                            }
-                        }
-                    }
-                }
+                // Per-page MOT links (GPOP=0, POP=page_pop_idx, GDRCS=0, DRCS=page_drcs_idx)
+                std::string mot_links[4] = {
+                    page_use_gpop ? mot_obj[0].pid : "",
+                    (page_pop_idx > 0 && page_pop_idx < 8) ? mot_obj[page_pop_idx].pid : "",
+                    page_use_gdrcs ? mot_drcs[0] : "",
+                    (page_drcs_idx > 0 && page_drcs_idx < 8) ? mot_drcs[page_drcs_idx] : ""
+                };
                 Json l25j = Json::object();
                 for (auto &sk : subkeys) {
                     Json o = Json::object();
@@ -973,61 +1044,87 @@ Json extract_extras(const std::vector<Packet42> &st, Progress &pr) {
                             if (itl != l25_links[pid][sk].end() && !itl->second.empty()) lnk[li] = itl->second.top().first;
                         }
                     }
-                    // Scan sub_x26 (and resolved POP/GPOP objects) for invoked objects & DRCS chars and resolve them
-                    Json oo = Json::object(), dd = Json::object();
+                    // Recursively scan triplets (MOT Default Objects + sub_x26 + nested POP/GPOP) and resolve DRCS (including subtable via mode 0x18)
+                    Json oo = Json::object(), dd = Json::object(), def_arr = Json::array();
                     std::set<int> done_obj, done_drcs;
-                    auto add_drcs_triplet = [&](int v) {
-                        if (v < 0) return;
-                        int addr = v & 0x3F, mode = (v >> 6) & 0x1F, data = (v >> 11) & 0x7F;
-                        if (addr < 40 && mode == 0x0D) {
-                            int norm = (data >> 6) & 1;   // 0=GDRCS, 1=DRCS
-                            int cidx = data & 0x3F;
-                            int dkey = (norm << 6) | cidx;
-                            if (cidx < 48 && !done_drcs.count(dkey)) {
-                                done_drcs.insert(dkey);
-                                const std::string &target = norm ? lnk[3] : lnk[2];
-                                L25DrcsChar ch;
-                                if (!target.empty() && resolve_drcs_char(target, cidx, ch)) {
-                                    Json a = Json::array();
-                                    a.push(ch.mode);
-                                    std::string hex; hex.reserve(120);
-                                    static const char HEX[] = "0123456789ABCDEF";
-                                    for (uint8_t pxv : ch.px) hex.push_back(HEX[pxv & 15]);
-                                    a.push(hex);
-                                    dd[std::to_string(dkey)] = a;
-                                }
-                            }
+                    auto add_drcs_char = [&](int norm, int sub_s1, int cidx) {
+                        if (cidx < 0 || cidx >= 48) return;
+                        int dkey = ((sub_s1 & 0xF) << 7) | ((norm & 1) << 6) | cidx;
+                        if (done_drcs.count(dkey)) return;
+                        done_drcs.insert(dkey);
+                        const std::string &target = norm ? lnk[3] : lnk[2];
+                        L25DrcsChar ch;
+                        if (!target.empty() && resolve_drcs_char(target, sub_s1 & 0xF, cidx, ch)) {
+                            Json a = Json::array();
+                            a.push(ch.mode);
+                            std::string hex; hex.reserve(120);
+                            static const char HEX[] = "0123456789ABCDEF";
+                            for (uint8_t pxv : ch.px) hex.push_back(HEX[pxv & 15]);
+                            a.push(hex);
+                            dd[std::to_string(dkey)] = a;
                         }
                     };
-                    for (auto &dk : sub_x26) {
-                        for (int v : dk.second) {
+                    std::function<void(const std::vector<int>&, int)> scan_triplets;
+                    auto resolve_and_scan_obj = [&](int src, int otype, int N9, int depth) -> bool {
+                        int key = (src << 12) | (otype << 9) | N9;
+                        if (done_obj.count(key)) return true;
+                        done_obj.insert(key);
+                        const std::string &target = (src == 3) ? lnk[0] : lnk[1];
+                        L25ObjectDef def;
+                        if (!target.empty() && resolve_pop_obj(target, otype, N9, def)) {
+                            Json a = Json::array();
+                            a.push(def.type);
+                            for (int tv : def.triplets) a.push(tv);
+                            oo[std::to_string(key)] = a;
+                            scan_triplets(def.triplets, depth + 1);
+                            return true;
+                        }
+                        return false;
+                    };
+                    scan_triplets = [&](const std::vector<int> &stream, int depth) {
+                        if (depth > 4) return;
+                        int gdrcs_sub = 0, ndrcs_sub = 0;
+                        for (int v : stream) {
                             if (v < 0) continue;
                             int addr = v & 0x3F, mode = (v >> 6) & 0x1F, data = (v >> 11) & 0x7F;
-                            if (addr >= 40 && mode >= 0x11 && mode <= 0x13) {
+                            if (addr >= 40 && mode == 0x18) {   // DRCS Mode (EN 300 706 Table 26)
+                                if ((data >> 6) & 1) ndrcs_sub = data & 0xF;
+                                else gdrcs_sub = data & 0xF;
+                            } else if (addr >= 40 && mode >= 0x11 && mode <= 0x13) {
                                 int src = (addr >> 3) & 3;   // 2=POP, 3=GPOP
                                 int otype = mode - 0x10;     // 1=Active, 2=Adaptive, 3=Passive
                                 int N9 = ((addr & 3) << 7) | data;
-                                int key = (src << 12) | (otype << 9) | N9;
-                                if ((src == 2 || src == 3) && !done_obj.count(key)) {
-                                    done_obj.insert(key);
-                                    const std::string &target = (src == 3) ? lnk[0] : lnk[1];
-                                    L25ObjectDef def;
-                                    if (!target.empty() && resolve_pop_obj(target, otype, N9, def)) {
-                                        Json a = Json::array();
-                                        a.push(def.type);
-                                        for (int tv : def.triplets) {
-                                            a.push(tv);
-                                            add_drcs_triplet(tv);
-                                        }
-                                        oo[std::to_string(key)] = a;
-                                    }
-                                }
-                            } else {
-                                add_drcs_triplet(v);
+                                if (src == 2 || src == 3) resolve_and_scan_obj(src, otype, N9, depth);
+                            } else if (addr < 40 && mode == 0x0D) {
+                                int norm = (data >> 6) & 1;
+                                int cidx = data & 0x3F;
+                                add_drcs_char(norm, norm ? ndrcs_sub : gdrcs_sub, cidx);
                             }
                         }
+                    };
+                    // MOT Default Objects (GPOP first, then POP)
+                    auto add_mot_defaults = [&](int link_i, int src) {
+                        if (link_i < 0 || link_i >= 8 || mot_obj[link_i].pid.empty()) return;
+                        for (int di = 0; di < 2; di++) {
+                            int dt = mot_obj[link_i].def_type[di];
+                            int dn = mot_obj[link_i].def_n9[di];
+                            if (dt >= 1 && dt <= 3) {
+                                int key = (src << 12) | (dt << 9) | dn;
+                                if (resolve_and_scan_obj(src, dt, dn, 0)) def_arr.push(key);
+                            }
+                        }
+                    };
+                    if (page_use_gpop) add_mot_defaults(0, 3);
+                    if (page_pop_idx > 0 && page_pop_idx < 8) add_mot_defaults(page_pop_idx, 2);
+                    // Main page X/26 triplets
+                    {
+                        std::vector<int> main_tr;
+                        for (auto &dk : sub_x26)
+                            for (int v : dk.second) main_tr.push_back(v);
+                        scan_triplets(main_tr, 0);
                     }
                     if (oo.size()) o["obj"] = oo;
+                    if (def_arr.size()) o["def"] = def_arr;
                     if (dd.size()) o["drcs"] = dd;
                     if (o.size()) l25j[sk] = o;
                 }

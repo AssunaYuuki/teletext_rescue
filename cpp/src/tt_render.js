@@ -45,45 +45,47 @@ const TT = (() => {
       else { hl(x, x + w, my); vl(mx, y, y + h); }
       return;
     }
+    const inv = ch >= 0x60 && ch <= 0x7f, base = inv ? ch - 0x40 : ch;
     for (let yy = 0; yy < h; yy++) {
       const v = (yy + 0.5) / h;
       for (let xx = 0; xx < w; xx++) {
         const u = (xx + 0.5) / w;
         let on = false;
-        switch (ch) {
-          case 0x21: on = v >= 0.5 && u >= 0.5 && (v - 0.5) >= (1 - u); break;
-          case 0x22: on = v >= 0.5 && (v - 0.5) >= 0.5 * (1 - u); break;
-          case 0x23: on = v >= 0.5 && (v - 0.5) <= 0.5 * u; break;
-          case 0x24: on = u >= 0.5 && v >= (1 - 2 * (u - 0.5)); break;
-          case 0x25: on = u >= 0.5 || v >= 1 - u; break;
-          case 0x26: on = v >= 1 - u; break;
-          case 0x27: on = v >= 0.5 * (1 - u); break;
-          case 0x28: on = v >= 0.5 && u <= 0.5 && (v - 0.5) >= u; break;
-          case 0x29: on = v >= 0.5 && (v - 0.5) >= 0.5 * u; break;
-          case 0x2a: on = u <= 0.5 && v >= 2 * u; break;
-          case 0x2b: on = v >= u; break;
-          case 0x2c: on = v >= 0.5 * u; break;
-          case 0x2d: on = v >= 0.5; break;
-          case 0x2e: on = u >= 0.5; break;
-          case 0x2f: on = u <= 0.5; break;
-          case 0x30: on = v <= 0.5 && u <= 0.5 && v <= 0.5 - u; break;
-          case 0x31: on = v <= 0.5 && v <= 0.5 * (1 - u); break;
-          case 0x32: on = u <= 0.5 && v <= 1 - 2 * u; break;
-          case 0x33: on = v <= 1 - u; break;
-          case 0x34: on = v <= 0.5 + 0.5 * (1 - u); break;
-          case 0x35: on = v <= 0.5 && u >= 0.5 && v <= u - 0.5; break;
-          case 0x36: on = v <= 0.5 && v <= 0.5 * u; break;
-          case 0x37: on = u >= 0.5 && v <= 2 * (u - 0.5); break;
-          case 0x38: on = v <= u; break;
-          case 0x39: on = v <= 0.5 + 0.5 * u; break;
-          case 0x3a: on = v <= 0.5; break;
-          case 0x3b: on = v >= 0.5 && u >= 0.5; break;
-          case 0x3c: on = v >= 0.5 && u <= 0.5; break;
-          case 0x3d: on = v <= 0.5 && u <= 0.5; break;
-          case 0x3e: on = v <= 0.5 && u >= 0.5; break;
+        switch (base) {
+          case 0x20: on = v >= (2 / 3) + (2 / 3) * u; break;
+          case 0x21: on = v >= (2 / 3) + (1 / 3) * u; break;
+          case 0x22: on = v >= (1 / 3) + (4 / 3) * u; break;
+          case 0x23: on = v >= (1 / 3) + (2 / 3) * u; break;
+          case 0x24: on = v >= 2 * u; break;
+          case 0x25: on = v >= u; break;
+          case 0x26: on = u <= 0.5; break;
+          case 0x27: on = v >= 0.5 && v >= u && v >= 1 - u; break;
+          case 0x28: on = v >= (1 / 3) - (2 / 3) * u; break;
+          case 0x29: on = v >= (1 / 3) - (1 / 3) * u; break;
+          case 0x2a: on = v >= (2 / 3) - (4 / 3) * u; break;
+          case 0x2b: on = v >= (2 / 3) - (2 / 3) * u; break;
+          case 0x2c: on = v >= 1 - 2 * u; break;
+          case 0x2d: on = v >= (2 / 3) - (1 / 3) * u; break;
+          case 0x2e: on = u <= 0.5 && v >= u && v <= 1 - u; break;
+          case 0x2f: on = v <= 0.5 && v <= u && v <= 1 - u; break;
+          case 0x30: on = v >= (4 / 3) - (2 / 3) * u; break;
+          case 0x31: on = v >= 1 - (1 / 3) * u; break;
+          case 0x32: on = v >= (5 / 3) - (4 / 3) * u; break;
+          case 0x33: on = v >= 1 - (2 / 3) * u; break;
+          case 0x34: on = v >= 2 - 2 * u; break;
+          case 0x35: on = v >= 1 - u; break;
+          case 0x36: on = v >= 0.5; break;
+          case 0x37: on = u >= 0.5; break;
+          case 0x38: on = v >= (2 / 3) * (u - 0.5); break;
+          case 0x39: on = v >= (1 / 3) * u; break;
+          case 0x3a: on = v >= (4 / 3) * (u - 0.5); break;
+          case 0x3b: on = v >= (2 / 3) * u; break;
+          case 0x3c: on = v >= 2 * (u - 0.5); break;
+          case 0x3d: on = v >= (1 / 3) + (1 / 3) * u; break;
+          case 0x3e: on = u >= 0.5 && v <= u && v >= 1 - u; break;
           case 0x3f: on = true; break;
-          default: on = ch >= 0x60 ? ((ch & 1) ? v >= u : v >= 1 - u) : false;
         }
+        if (inv) on = !on;
         if (on) g.fillRect(x + xx, y + yy, 1, 1);
       }
     }
@@ -162,10 +164,11 @@ const TT = (() => {
       for (let i = 0; i < 16; i++) pal.clut[16 + i] = rgb12(l25Bits(p28['2'], 19 + i * 12, 30 + i * 12));
       pal.blackBgSub = true;
     }
-    const getE = (r, c) => enh[r][c] || (enh[r][c] = {fg:-1,bg:-1,mosaic:0,g3:0,drcs:-1,text:'',hasAttr:false,flash:-1,passive:false});
+    const getE = (r, c) => enh[r][c] || (enh[r][c] = {fg:-1,bg:-1,mosaic:0,g3:0,drcs:-1,text:'',hasAttr:false,hasFont:false,bold:false,italic:false,prop:false,flash:-1,objMode:0});
     const run = (stream, origR, origC, otype, depth) => {
-      if (depth > 3) return;
+      if (depth > 4) return;
       let curR = otype === 0 ? -1 : origR, curC = otype === 0 ? 0 : origC, modR = 0, modC = 0, hasMod = false;
+      let gdrcsSub = 0, ndrcsSub = 0;
       let objFg = otype === 3 ? pal.fgRemap + 7 : -1, objBg = otype === 3 ? pal.bgRemap : -1;
       for (const v of stream) {
         if (v < 0) { curR = -1; hasMod = false; continue; }
@@ -173,6 +176,7 @@ const TT = (() => {
         if (addr >= 40) {
           if (mode === 0x1f) break;
           if (mode === 0x10) { modR = addr - 40; modC = data; hasMod = true; continue; }
+          if (mode === 0x18) { if ((data >> 6) & 1) ndrcsSub = data & 15; else gdrcsSub = data & 15; pal.active = true; hasMod = false; continue; }
           if (mode >= 0x11 && mode <= 0x13) {
             const itype = mode - 0x10, src = (addr >> 3) & 3, N9 = ((addr & 3) << 7) | data;
             const bR = (curR >= 0 ? curR : 0) + (hasMod ? modR : 0), bC = curC + (hasMod ? modC : 0);
@@ -223,18 +227,42 @@ const TT = (() => {
           if (curR < 0 || curR >= 25 || tc < 0 || tc >= 56) continue;
           curC = tc;
           const e = getE(curR, curC), isP = otype === 2 || otype === 3;
-          if (isP) e.passive = true;
+          if (otype === 2 && e.objMode === 0) e.objMode = 1;
+          else if (otype === 3) e.objMode = 2;
           if (mode === 0x00 && (data & 0x60) === 0) { if (isP) objFg = data & 31; e.fg = data & 31; pal.active = true; }
           else if (mode === 0x01 && data >= 0x20) { e.mosaic = data; e.g3 = 0; e.drcs = -1; e.text = ''; pal.active = true; if (isP) { if (e.fg < 0) e.fg = objFg; if (e.bg < 0) e.bg = objBg; } }
           else if ((mode === 0x02 || mode === 0x0b) && data >= 0x20) { e.g3 = data; e.mosaic = 0; e.drcs = -1; e.text = ''; pal.active = true; if (isP) { if (e.fg < 0) e.fg = objFg; if (e.bg < 0) e.bg = objBg; } }
           else if (mode === 0x03 && (data & 0x60) === 0) { if (isP) objBg = data & 31; e.bg = data & 31; pal.active = true; }
-          else if (mode === 0x07) e.flash = data & 31;
+          else if (mode === 0x07) { e.flash = data & 31; pal.active = true; }
           else if (mode === 0x09 && data >= 0x20) { e.text = cs[data - 0x20] || ' '; e.mosaic = 0; e.g3 = 0; e.drcs = -1; }
           else if (mode === 0x0c) { e.hasAttr = true; e.dh = !!(data & 1); e.box = !!(data & 2); e.conceal = !!(data & 4); e.invert = !!(data & 16); e.ul = !!(data & 32); e.dw = !!(data & 64); pal.active = true; }
-          else if (mode === 0x0d) { const cidx = data & 0x3f; if (cidx < 48) { e.drcs = ((data & 0x40) | cidx); e.mosaic = 0; e.g3 = 0; e.text = ''; pal.active = true; } }
+          else if (mode === 0x0d) {
+            const norm = (data >> 6) & 1, cidx = data & 0x3f;
+            if (cidx < 48) {
+              const sub = norm ? ndrcsSub : gdrcsSub;
+              let dk = ((sub & 15) << 7) | (norm << 6) | cidx;
+              if (sub && l25.drcs && !l25.drcs[dk] && l25.drcs[(norm << 6) | cidx]) dk = (norm << 6) | cidx;
+              e.drcs = dk; e.mosaic = 0; e.g3 = 0; e.text = ''; pal.active = true;
+            }
+          } else if (mode === 0x0e) {
+            const fp = !!(data & 1), fb = !!(data & 2), fi = !!(data & 4), er = (data >> 4) & 7;
+            for (let rr = curR; rr <= Math.min(24, curR + er); rr++) {
+              const ef = getE(rr, curC);
+              ef.hasFont = true; ef.prop = fp; ef.bold = fb; ef.italic = fi;
+              if (otype === 2 && ef.objMode === 0) ef.objMode = 1;
+              else if (otype === 3) ef.objMode = 2;
+            }
+            pal.active = true;
+          }
         }
       }
     };
+    if (l25.def && l25.obj) {
+      for (const dk of l25.def) {
+        const arr = l25.obj[dk];
+        if (arr && arr.length > 1) { pal.active = true; run(arr.slice(1), 0, 0, arr[0] || 1, 1); }
+      }
+    }
     const main = [];
     for (const dc of Object.keys(p26).map(Number).sort((a,b) => a - b)) main.push(...p26[dc]);
     run(main, 0, 0, 0, 0);
@@ -252,38 +280,42 @@ const TT = (() => {
       if (!b && !hasE) continue;
       let fg = pal.active ? pal.fgRemap + 7 : 7;
       let bg = pal.active ? (pal.blackBgSub ? pal.rowCol[r] : pal.bgRemap) : 0;
-      let mos = false, sep = false, flash = false, conceal = false, hold = false, box = false, ul = false, inv = false;
+      let mos = false, sep = false, flMode = 0, conceal = false, hold = false, box = false, ul = false, inv = false;
+      let bold = false, italic = false, prop = false;
       let held = 0x20, heldSep = false, w = 1, h = 1, set = cs, prev = -1, skipCol = false, rowDH = false;
       const row = [];
       for (let c = 0; c < maxC; c++) {
         if (pal.active && (c === 40 || (pal.leftC > 0 && c === 56 - pal.leftC))) {
-          fg = pal.fgRemap + 7; bg = pal.rowCol[r]; mos = sep = flash = conceal = hold = ul = inv = skipCol = false; w = h = 1;
+          fg = pal.fgRemap + 7; bg = pal.rowCol[r]; mos = sep = conceal = hold = ul = inv = bold = italic = prop = skipCol = false; flMode = 0; w = h = 1;
         }
         const ch = (b && c < 40) ? (b[c] & 0x7f) : 0x20;
         const e = pal.active ? enh[r][c] : null;
         if (ch < 0x20) {
-          if (ch == 0x09) flash = false;
+          if (ch == 0x09) flMode = 0;
           else if (ch == 0x0c) { if (w != 1 || h != 1) held = 0x20; w = 1; h = 1; }
           else if (ch == 0x18) conceal = true; else if (ch == 0x19) sep = false; else if (ch == 0x1a) sep = true;
           else if (ch == 0x1c) bg = pal.active ? (pal.blackBgSub ? pal.rowCol[r] : pal.bgRemap) : 0;
           else if (ch == 0x1d) bg = fg; else if (ch == 0x1e) hold = true;
         }
-        let cFg = fg, cBg = bg, cUl = ul, cInv = inv, cSep = sep, cFl = flash, cCon = conceal, cBox = box, cW = w, cH = h;
+        let cFg = fg, cBg = bg, cUl = ul, cInv = inv, cSep = sep, cFm = flMode, cCon = conceal, cBox = box, cW = w, cH = h, cBold = bold, cItalic = italic, cProp = prop;
         if (e) {
-          if (!e.passive) {
+          if (e.objMode === 0) {
             if (e.fg >= 0) fg = e.fg; if (e.bg >= 0) bg = e.bg;
-            if (e.flash >= 0) { flash = (e.flash & 3) !== 0; if (flash) hasFlash = true; }
+            if (e.flash >= 0) { flMode = e.flash & 3; if (flMode) hasFlash = true; }
             if (e.hasAttr) { w = e.dw ? 2 : 1; h = (e.dh && r < 23) ? 2 : 1; if (h === 2) rowDH = true; box = e.box; if (box) hasBox = true; conceal = e.conceal; inv = e.invert; ul = e.ul; sep = e.ul; }
-            cFg = fg; cBg = bg; cUl = ul; cInv = inv; cSep = sep; cFl = flash; cCon = conceal; cBox = box; cW = w; cH = h;
+            if (e.hasFont) { bold = e.bold; italic = e.italic; prop = e.prop; }
+            cFg = fg; cBg = bg; cUl = ul; cInv = inv; cSep = sep; cFm = flMode; cCon = conceal; cBox = box; cW = w; cH = h; cBold = bold; cItalic = italic; cProp = prop;
           } else {
+            if (e.objMode === 2) { cFg = pal.fgRemap + 7; cBg = pal.bgRemap; cUl = cInv = cSep = cCon = cBox = cBold = cItalic = cProp = false; cFm = 0; cW = cH = 1; }
             if (e.fg >= 0) cFg = e.fg; if (e.bg >= 0) cBg = e.bg;
-            if (e.flash >= 0) { cFl = (e.flash & 3) !== 0; if (cFl) hasFlash = true; }
+            if (e.flash >= 0) { cFm = e.flash & 3; if (cFm) hasFlash = true; }
             if (e.hasAttr) { cW = e.dw ? 2 : 1; cH = (e.dh && r < 23) ? 2 : 1; if (cH === 2) rowDH = true; cBox = e.box; if (cBox) hasBox = true; cCon = e.conceal; cInv = e.invert; cUl = e.ul; cSep = e.ul; }
+            if (e.hasFont) { cBold = e.bold; cItalic = e.italic; cProp = e.prop; }
           }
         }
         if (!skipCol) {
           const hasG = e && (e.mosaic || e.g3 || e.drcs >= 0 || e.text);
-          const cell = {r, c, text: '', mosaic: 0, g3: 0, drcs: -1, sep: cSep, ul: cUl, fg: cInv ? cBg : cFg, bg: cInv ? cFg : cBg, flash: cFl, conceal: cCon, w: (ch < 0x20 && !hasG) ? 1 : cW, h: cH, bh: 1, box: cBox};
+          const cell = {r, c, text: '', mosaic: 0, g3: 0, drcs: -1, sep: cSep, ul: cUl, bold: cBold, italic: cItalic, prop: cProp, fg: cInv ? cBg : cFg, bg: cInv ? cFg : cBg, flash: cFm !== 0, flMode: cFm, conceal: cCon, w: (ch < 0x20 && !hasG) ? 1 : cW, h: cH, bh: 1, box: cBox};
           if (e && e.drcs >= 0) cell.drcs = e.drcs;
           else if (e && e.mosaic) cell.mosaic = e.mosaic;
           else if (e && e.g3) cell.g3 = e.g3;
@@ -299,7 +331,7 @@ const TT = (() => {
         } else skipCol = false;
         if (c < 40 && ch < 0x20) {
           if (ch <= 7) { fg = (pal.active ? pal.fgRemap : 0) + ch; mos = false; conceal = false; held = 0x20; }
-          else if (ch == 0x08) { flash = true; hasFlash = true; }
+          else if (ch == 0x08) { flMode = 1; hasFlash = true; }
           else if (ch == 0x0a && prev == 0x0a) box = false;
           else if (ch == 0x0b && prev == 0x0b) { box = true; hasBox = true; }
           else if (ch >= 0x0d && ch <= 0x0f) {
@@ -340,16 +372,21 @@ const TT = (() => {
       const vc = visCol(cell.c);
       if (vc < 0 || (opts.tv && !cell.box)) continue;
       const x = vc * CW, y = cell.r * CH, w = cell.w * CW, h = cell.h * CH;
-      g.fillStyle = clut[cell.bg & 31]; g.fillRect(x, y, Math.max(w, CW), Math.max(h, cell.bh * CH));
-      if ((cell.conceal && !opts.reveal) || (cell.flash && !flashOn)) continue;
-      g.fillStyle = clut[cell.fg & 31];
+      if (!(opts.tv && pal.active && (cell.bg & 31) === 8)) {
+        g.fillStyle = clut[cell.bg & 31]; g.fillRect(x, y, Math.max(w, CW), Math.max(h, cell.bh * CH));
+      }
+      if (cell.conceal && !opts.reveal) continue;
+      const fm = cell.flMode || (cell.flash ? 1 : 0);
+      if (fm === 1 && !flashOn) continue;
+      if (fm === 2 && flashOn) continue;
+      g.fillStyle = clut[(fm === 3 && !flashOn ? (cell.fg ^ 8) : cell.fg) & 31];
       if (cell.drcs >= 0 && opts.l25 && opts.l25.drcs && opts.l25.drcs[cell.drcs]) {
         const [dm, hex] = opts.l25.drcs[cell.drcs], isN = !!(cell.drcs & 64);
         for (let yy = 0; yy < 10; yy++) for (let xx = 0; xx < 12; xx++) {
           const pv = parseInt(hex[yy * 12 + xx] || '0', 16);
-          if (dm === 0) { if (!pv) continue; g.fillStyle = clut[cell.fg & 31]; }
-          else if (dm === 1 || dm === 3) g.fillStyle = clut[(isN ? pal.dc4n : pal.dc4g)[pv & 3] & 31];
-          else g.fillStyle = clut[(isN ? pal.dc16n : pal.dc16g)[pv & 15] & 31];
+          if (dm === 0) { if (!pv) continue; g.fillStyle = clut[(fm === 3 && !flashOn ? (cell.fg ^ 8) : cell.fg) & 31]; }
+          else if (dm === 1) { const ci = (isN ? pal.dc4n : pal.dc4g)[pv & 3] & 31; if (opts.tv && ci === 8) continue; g.fillStyle = clut[ci]; }
+          else { const ci = (isN ? pal.dc16n : pal.dc16g)[pv & 15] & 31; if (opts.tv && ci === 8) continue; g.fillStyle = clut[ci]; }
           g.fillRect(x + xx * w / 12, y + yy * h / 10, Math.ceil(w / 12), Math.ceil(h / 10));
         }
       } else if (cell.g3) {
@@ -362,9 +399,14 @@ const TT = (() => {
         }
       } else if (cell.text && cell.text != ' ') {
         g.save(); g.translate(x, y); g.scale(cell.w * CW / 12, cell.h * CH / 20);
+        if (cell.italic) g.transform(1, 0, -0.15, 1, 1.5, 0);
         const runs = cell.text.length === 1 ? rounded(cell.text.codePointAt(0)) : null;
-        if (runs) for (const [rx, ry, rw] of runs) g.fillRect(rx, ry, rw, 1);
-        else { g.font = 'bold 17px "Courier New",monospace'; g.textBaseline = 'top'; g.fillText(cell.text, 0, 1); }
+        if (runs) {
+          for (const [rx, ry, rw] of runs) g.fillRect(rx, ry, cell.bold ? Math.min(12 - rx, rw + 1) : rw, 1);
+        } else {
+          g.font = (cell.italic ? 'italic ' : '') + (cell.bold ? '900 ' : 'bold ') + '17px ' + (cell.prop ? 'sans-serif' : '"Courier New",monospace');
+          g.textBaseline = 'top'; g.fillText(cell.text, 0, 1);
+        }
         g.restore();
         if (cell.ul) g.fillRect(x, y + h - 2, w, 2);
       } else if (cell.ul) {

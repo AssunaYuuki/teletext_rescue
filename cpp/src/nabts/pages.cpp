@@ -102,6 +102,11 @@ Json extras_to_json(const PageExtras &e) {
                 }
                 o["obj"] = oo;
             }
+            if (!kv.second.def_objects.empty()) {
+                Json da = Json::array();
+                for (int k : kv.second.def_objects) da.push(k);
+                o["def"] = da;
+            }
             if (!kv.second.drcs.empty()) {
                 Json dd = Json::object();
                 for (auto &dk : kv.second.drcs) {
@@ -162,6 +167,9 @@ PageExtras extras_from_json(const Json &j) {
                     for (size_t i = 1; i < ok.second.a.size(); i++) def.triplets.push_back((int)ok.second.a[i].num());
                     l.objects[atoi(ok.first.c_str())] = std::move(def);
                 }
+            }
+            if (auto da = kv.second.find("def"); da && da->is_arr()) {
+                for (auto &x : da->a) l.def_objects.push_back((int)x.num());
             }
             if (auto dd = kv.second.find("drcs")) {
                 for (auto &dk : dd->o) {
