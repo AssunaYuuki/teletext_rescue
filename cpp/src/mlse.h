@@ -14,6 +14,9 @@ namespace mlse {
 
 constexpr int NP = 3; // reads per bit
 
+// Another span of the channel model to read a packet with: neighbour bits and tail as in Model
+struct Span { int L, R, tail; };
+
 struct Model {
     double spb = 0;             // samples per bit
     uint8_t pre[3] = {0x55, 0x55, 0x27}; // run-in + framing code, LSB first on the wire
@@ -23,6 +26,8 @@ struct Model {
     int refits = 3;             // refits of the model on the whole packet (fewer when the bits stop changing)
     int tail = 4;               // still older bits whose ringing is taken off by each path's own past (0: not done)
     int soft = -1;              // from this data byte on, say how sure each byte is (Result::soft); -1: not wanted
+    std::vector<Span> again;    // tried in turn on a packet with bytes that fail parity, see Engine::parity
+    std::function<int(const uint8_t*)> failed;         // how many bytes of the packet fail their parity
     int prefix = 0;             // first data bytes that are Hamming 8/4: they must not get worse by it
     std::function<bool(const uint8_t*)> good;          // packet fit to train the model on
     std::function<bool(const uint8_t*)> present;       // looser: a packet is there at all (not set: as good)
@@ -58,11 +63,20 @@ public:
     void finish(const float* y, int n, Result& r) const;
     bool hasPrior() const { return !prior.empty(); }
     int learned() const { return n_; }
+    const std::vector<double>& channel() const { return prior; }   // NP x (NTAP+1)
     const Model M;
+    // Whether the text of this line has odd parity. Only then can failed() tell which of two readings of a packet is the
+    // better one, and Model::again is used. The caller finds out on the packets of the start-up.
+    bool parity = false;
 
 private:
     void settle(const float* y, int n, std::vector<uint8_t>& bits, const std::vector<double>& C, Result& r) const;
-    std::shared_ptr<Pre> pre_, wide_;   // wide_: the model with the tail
+    struct Shape { std::shared_ptr<Pre> pre, wide; int tail = 0; };   // wide: the model with the tail
+    static Shape makeShape(const Model& m);
+    // The tail passes over bits read with the short model; C: the channel they end with.
+    void tailPasses(const Shape& s, const double* Y, std::vector<uint8_t>& bits, std::vector<double>& C) const;
+    std::shared_ptr<Pre> pre_, wide_;
+    std::vector<Shape> again_;
     std::vector<double> prior;
     int n_ = 0;
 };

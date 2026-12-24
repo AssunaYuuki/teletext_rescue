@@ -28,6 +28,34 @@ uint8_t rev8(uint8_t v)
 
 const uint8_t kCounter2D[8] = {0x8B, 0x9C, 0x4D, 0xC6, 0x17, 0xE8, 0x39, 0x5A};
 
+// NABTS byte i: 1 where it is a Hamming 8/4 one. The five of the prefix always are; in a packet that opens a data group
+// so are the eight of the group's header (CEA-516 4.2.1) and the first five of the record's (5.2: type, designator,
+// address). A wrong bit in those loses the group, and a page with it. They are taken for such only where enough of them
+// were read as code words: made to fit, a line that is no packet opens groups that were never sent, in place of real
+// ones. p is re-decided byte by byte from the left, so what passes at the first byte of a header passes at all of them.
+int nabtsCode(const uint8_t* p, int i)
+{
+    if (i < 5) return 1;
+    if (i >= 18) return 0;
+    const int structure = mlse::hamExact(p[4]);
+    if (structure < 0 || !(structure & 1)) return 0;
+    auto words = [&](int from, int to) { int n = 0; for (int k = from; k < to; k++) n += mlse::hamExact(p[k]) >= 0; return n; };
+    if (i < 13) return words(5, 13) >= 4;                   // by chance 1 of 1000
+    return p[5] == 0x15 && words(5, 13) == 8 && words(13, 18) >= 3;   // 0x15: a group of teletext
+}
+
+// NABTS bytes of text that fail their parity. A packet that opens a group has headers there, one without the marks of
+// text (one of data on a line shared with it) is not judged: 0.
+int nabtsFailed(const uint8_t* p)
+{
+    const int structure = mlse::hamExact(p[4]);
+    if (structure < 0 || (structure & 1)) return 0;
+    const int n = 28 - (structure >> 2 == 2 ? 2 : structure >> 2 == 3 ? 28 : 0);   // a suffix of 2 or 28 bytes is not text
+    int bad = 0;
+    for (int i = 0; i < n; i++) bad += !(__builtin_popcount(p[5 + i]) & 1);
+    return bad * 3 <= n ? bad : 0;
+}
+
 mlse::Model modelFor(const FastLineJob& j, double spb)
 {
     mlse::Model m;
@@ -40,6 +68,8 @@ mlse::Model modelFor(const FastLineJob& j, double spb)
         m.nbytes = 33;
         m.prefix = 5;
         m.soft = 5;
+        m.again = {{3, 3, 8}, {2, 3, 5}};
+        m.failed = nabtsFailed;
         m.good = [](const uint8_t* p) {
             for (int i = 0; i < 5; i++)
                 if (mlse::hamExact(p[i]) < 0) return false;
@@ -51,7 +81,7 @@ mlse::Model modelFor(const FastLineJob& j, double spb)
                 if (!mlse::hamNear(p[i])) return false;
             return true;
         };
-        m.code = [](const uint8_t*, int i) { return i < 5 ? 1 : 0; };
+        m.code = nabtsCode;
         break;
     case 'W':
     case 'S':
@@ -206,6 +236,63 @@ void bestPlace(std::unique_ptr<Decoder>& dec, const std::function<std::unique_pt
     mets = std::move(tries[best].mets);
 }
 
+// The start-up again for a line of NABTS text, on lines from the whole recording: the first seconds of a tape may be its
+// worst. Three places a bit apart learn the channel; one that explains the lines better than the middle one is taken.
+// (Not the one with the fewest bytes of wrong parity: the usual error of tape, 10 read as 01, keeps the parity.) What is
+// found stays as it is to the end: learnt on from line to line, the channel and the place pull each other along, on one
+// line of NBC 1983-05-16 by a whole bit in 11 minutes. false: no text, nothing is changed. Worn text has nine bytes of
+// ten with right parity, other data every second one (KET 1998). true: Engine::parity is to be set.
+bool textStart(VbiFile& vf, const FastLineJob& j, const mlse::Model& model, int threads, std::vector<double>& rel,
+               std::vector<double>& mets, std::unique_ptr<mlse::Engine>& found)
+{
+    const VbiGeometry& g = vf.geom();
+    if (!model.failed || rel.size() < 5) return false;
+    const int64_t n = std::min<int64_t>(g.frames, 200);
+    std::vector<LineSig> lines;
+    std::vector<uint8_t> buf;
+    for (int64_t k = 0; k < n; k++) {
+        LineSig s;
+        if (vf.read(k * g.frames / n, 1, buf) < 1) break;
+        getLine(&buf[(size_t)j.index * g.lineBytes], g, s);
+        if (s.ok) lines.push_back(std::move(s));
+    }
+    const double d0 = median(rel), spb = model.spb;
+    struct Try { std::unique_ptr<mlse::Engine> dec; std::vector<double> rel, mets; };
+    std::vector<Try> tries(3);
+    parallelFor(tries.size(), threads, [&](size_t k) {
+        Try& t = tries[k];
+        t.dec = std::make_unique<mlse::Engine>(model);
+        const double at = d0 + ((int)k - 1) * spb;
+        for (auto& s : lines) {
+            const auto r = t.dec->decodeLearn(s.y.data(), (int)s.y.size(), s.edge + at - .6 * spb, s.edge + at + .6 * spb, spb / 5);
+            if (r.good) { t.rel.push_back(r.off - s.edge); t.mets.push_back(r.met); }
+        }
+    });
+    size_t best = 1;
+    for (size_t k : {0, 2})
+        if (tries[k].rel.size() >= 5 && tries[k].rel.size() * 10 >= tries[1].rel.size() * 9 &&
+            median(tries[k].mets) < (best == 1 ? .98 : 1) * median(tries[best].mets)) best = k;
+    Try& t = tries[best];
+    if (t.rel.size() < 5) return false;
+    const double d = median(t.rel);
+    std::vector<int> odd(lines.size(), -1);
+    parallelFor(lines.size(), threads, [&](size_t i) {
+        const LineSig& s = lines[i];
+        const auto r = t.dec->decode(s.y.data(), (int)s.y.size(), s.edge + d - 1.5 * spb, s.edge + d + 1.5 * spb, spb / 16);
+        if (!r.good || (mlse::hamExact(r.data[4]) & 1)) return;   // the second: it has headers
+        odd[i] = 0;
+        for (int b = 5; b < 31; b++) odd[i] += __builtin_popcount(r.data[b]) & 1;
+    });
+    int packets = 0, right = 0;
+    for (int o : odd)
+        if (o >= 0) { packets++; right += o; }
+    if (packets < 10 || right * 4 < packets * 26 * 3) return false;
+    rel = std::move(t.rel);
+    mets = std::move(t.mets);
+    found = std::move(t.dec);
+    return true;
+}
+
 // The same MLSE on the GPU: the original engine's MlseBatch (legacy/src/mlse.cpp, the code mlse.cpp was ported
 // from) reads thousands of lines at once. Its search window is one for all lines, so each line is moved to put its
 // expected start at the same place first. Returns false when the GPU is not there (the processor reads instead).
@@ -242,13 +329,17 @@ bool secondPassGpu(VbiFile& vf, const FastLineJob& j, double spb, std::atomic<bo
         bestPlace<legacy::MlseDecoder>(learner, [&] { return std::make_unique<legacy::MlseDecoder>(lm); },
                                        [&](legacy::MlseDecoder& d, const LineSig& l, double lo, double hi) { return d.decode(l.y.data(), g.validSamples, lo, hi, spb / 5); },
                                        seen, spb, threads, rel, mets);
+    std::unique_ptr<mlse::Engine> found;
+    const bool text = textStart(vf, j, m, threads, rel, mets, found);
+    if (text) { learner->prior = found->channel(); learner->n = found->learned(); }   // the same layout
     const legacy::MlseDecoder& learn = *learner;
     if (!learn.has_prior() || rel.size() < 5) { noPrior = true; return true; }
     const double d0 = median(rel), gate = 4 * median(mets);
     legacy::Progress lp;
     legacy::MlseModel bare = lm;
     bare.code = nullptr;            // the bytes are re-decided after the tail passes
-    const mlse::Engine last(m);     // the last steps, on the processor for both paths
+    mlse::Engine last(m);           // the last steps, on the processor for both paths
+    last.parity = text;
     legacy::MlseBatch bd(bare, learn.prior, learn.n, true, lp);
     if (!bd.on_gpu()) return false;
     const int n = g.validSamples;
@@ -498,7 +589,9 @@ std::vector<FastPacket> fdSecondPass(VbiFile& vf, const std::vector<FastLineJob>
             bestPlace<mlse::Engine>(engine, [&] { return std::make_unique<mlse::Engine>(model); },
                                     [&](mlse::Engine& e, const LineSig& l, double lo, double hi) { return e.decodeLearn(l.y.data(), (int)l.y.size(), lo, hi, spb / 5); },
                                     seen, spb, threads, rel, mets);
+        const bool text = textStart(vf, j, model, threads, rel, mets, engine);
         mlse::Engine& eng = *engine;
+        eng.parity = text;
         if (!eng.hasPrior() || rel.size() < 5) {
             snprintf(b, sizeof b, "MLSE (per-line channel): line %d field %d: no packets to learn the channel on, first reading kept",
                      j.lineNo, j.field);
@@ -530,7 +623,7 @@ std::vector<FastPacket> fdSecondPass(VbiFile& vf, const std::vector<FastLineJob>
                 if (!ls[f].ok || rs[f].data.empty()) continue;
                 lines++;
                 good += rs[f].present;
-                eng.learn(rs[f]);
+                if (!text) eng.learn(rs[f]);
                 if (rs[f].met > gate && !rs[f].present) continue; // no packet on this line in this frame
                 FastPacket p;
                 p.frame = f0 + f;

@@ -374,11 +374,28 @@ static void softBytes(const Pre& P, const Model& M, const double* Y, const doubl
     }
 }
 
-Engine::Engine(const Model& m) : M(m), pre_(makePre(m))
+Engine::Shape Engine::makeShape(const Model& m)
 {
-    if (M.tail <= 0) return;
-    wide_ = std::make_shared<Pre>();   // only its sizes are used, by fit() and refineBytes()
-    wide_->NT = pre_->NT; wide_->NV = pre_->NV; wide_->L = pre_->L + M.tail; wide_->R = pre_->R; wide_->NTAP = pre_->NTAP + M.tail; wide_->K1 = pre_->K1 + M.tail;
+    Shape s;
+    s.pre = makePre(m);
+    s.tail = m.tail;
+    if (m.tail <= 0) return s;
+    s.wide = std::make_shared<Pre>();   // only its sizes are used, by fit() and refineBytes()
+    s.wide->NT = s.pre->NT; s.wide->NV = s.pre->NV; s.wide->L = s.pre->L + m.tail; s.wide->R = s.pre->R;
+    s.wide->NTAP = s.pre->NTAP + m.tail; s.wide->K1 = s.pre->K1 + m.tail;
+    return s;
+}
+
+Engine::Engine(const Model& m) : M(m)
+{
+    const Shape s = makeShape(m);
+    pre_ = s.pre;
+    wide_ = s.wide;
+    for (const Span& a : m.again) {
+        Model o = m;
+        o.L = a.L; o.R = a.R; o.tail = a.tail;
+        if (a.tail > 0 && a.L <= m.L) again_.push_back(makeShape(o));   // settle() has the reads of m.L places after the packet
+    }
 }
 
 // wrong bits in the Hamming bytes at the start of the packet; a byte that cannot be put right counts much more
@@ -393,36 +410,66 @@ static int prefixDamage(const uint8_t* bits, int nbytes)
     return bad;
 }
 
+void Engine::tailPasses(const Shape& s, const double* Y, std::vector<uint8_t>& bits, std::vector<double>& C) const
+{
+    const int NT = s.pre->NT;
+    std::vector<uint8_t> next(NT);
+    std::vector<double> pm(NT);
+    auto fitWide = [&] {
+        for (int i = 0; i < NT; i++) pm[i] = bits[i] * 2.0 - 1;
+        fit(*s.wide, Y, pm.data(), NT, s.wide->L, NT - s.wide->R, nullptr, 0, C);
+    };
+    fitWide();
+    for (int pass = 0; pass < 3; pass++) {
+        viterbiTail(*s.pre, s.tail, Y, C.data(), next.data());
+        if (next == bits || prefixDamage(next.data(), M.prefix) > prefixDamage(bits.data(), M.prefix)) break;
+        bits.swap(next);
+        fitWide();
+    }
+}
+
 // The bits as read with channel C -> the packet: the tail passes, the checks, the bytes with a code re-decided.
 void Engine::settle(const float* y, int len, std::vector<uint8_t>& bits, const std::vector<double>& C, Result& r) const
 {
-    const int NT = pre_->NT;
-    std::vector<double> CW, pm(NT), Yv(pre_->NV * NP);
+    std::vector<double> CW, Yv(pre_->NV * NP);
     sample(y, len, r.off, M.spb, pre_->NV, Yv.data());
     const double* Y = Yv.data();
+    const Pre* span = pre_.get();   // of the reading taken, and its channel
     if (wide_) {
-        std::vector<uint8_t> next(NT);
-        auto fitWide = [&] {
-            for (int i = 0; i < NT; i++) pm[i] = bits[i] * 2.0 - 1;
-            fit(*wide_, Y, pm.data(), NT, wide_->L, NT - wide_->R, nullptr, 0, CW);
-        };
-        fitWide();
-        for (int pass = 0; pass < 3; pass++) {
-            viterbiTail(*pre_, M.tail, Y, CW.data(), next.data());
-            if (next == bits || prefixDamage(next.data(), M.prefix) > prefixDamage(bits.data(), M.prefix)) break;
-            bits.swap(next);
-            fitWide();
+        const std::vector<uint8_t> first = bits;
+        tailPasses({pre_, wide_, M.tail}, Y, bits, CW);
+        span = wide_.get();
+        // Some tapes ring longer than the model reaches, or a path of the short model went wrong early: the bytes lost
+        // to that are lost in every copy of the packet. Where the text has parity it shows it, and the packet is read
+        // with other spans; a reading is taken only if fewer bytes fail and its address is no worse.
+        if (parity && M.failed) {
+            std::vector<uint8_t> data(M.nbytes);
+            auto failed = [&](const std::vector<uint8_t>& b) { bytesLsb(&b[24], M.nbytes, data.data()); return M.failed(data.data()); };
+            int bad = failed(bits);
+            for (const Shape& s : again_) {
+                if (!bad) break;
+                std::vector<uint8_t> other = first;
+                std::vector<double> CO;
+                tailPasses(s, Y, other, CO);
+                const int now = failed(other);
+                if (now >= bad || prefixDamage(other.data(), M.prefix) > prefixDamage(bits.data(), M.prefix)) continue;
+                bad = now;
+                bits.swap(other);
+                CW.swap(CO);
+                span = s.wide.get();
+            }
         }
     }
+    const double* channel = wide_ ? CW.data() : C.data();
     r.data.resize(M.nbytes);
     bytesLsb(&bits[24], M.nbytes, r.data.data());
     r.good = M.good ? M.good(r.data.data()) : false;
     r.present = r.good || (M.present && M.present(r.data.data()));
     if (M.code) {   // after the checks: the constraint makes any address "valid"
-        refineBytes(wide_ ? *wide_ : *pre_, M, Y, wide_ ? CW.data() : C.data(), bits.data());
+        refineBytes(*span, M, Y, channel, bits.data());
         bytesLsb(&bits[24], M.nbytes, r.data.data());
     }
-    if (M.soft >= 0) softBytes(wide_ ? *wide_ : *pre_, M, Y, wide_ ? CW.data() : C.data(), bits.data(), r.soft);
+    if (M.soft >= 0) softBytes(*span, M, Y, channel, bits.data(), r.soft);
 }
 
 void Engine::finish(const float* y, int len, Result& r) const
