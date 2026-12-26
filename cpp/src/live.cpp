@@ -3691,6 +3691,7 @@ void LiveDecoder::find525(const std::string& vbiPath, int64_t frames, int64_t fi
             R->nabtsT33.insert(R->nabtsT33.end(), pk.bytes.begin() + 3, pk.bytes.begin() + 36);
             R->nabtsField.push_back((int)(pk.frame * 2 + pk.field - 1));
             R->nabtsLine.push_back(pk.lineNo);
+            nabts::add_soft(R->nabtsSoft, pk.soft);
         }
     }
     if (hasX) {
@@ -3706,7 +3707,7 @@ void LiveDecoder::find525(const std::string& vbiPath, int64_t frames, int64_t fi
     }
     if (!R->nabtsT33.empty()) {
         try {
-            R->nabtsRecords = nabts::read_packets(R->nabtsT33, R->nabtsSummary);
+            R->nabtsRecords = nabts::read_packets(R->nabtsT33, R->nabtsSummary, nullptr, &R->nabtsSoft);
             nabts::interpret(R->nabtsRecords, 256, 200);
         } catch (...) {}
     }

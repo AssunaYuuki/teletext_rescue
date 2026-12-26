@@ -16,10 +16,11 @@ struct TtResult {
     std::string level;       // detected teletext level ("Level 1", "Level 1.5", "Level 2.5", "Level 3.5")
 };
 
+// sure: for a .t34 stream read from a capture, how sure each of the 32 bytes after the address is (1 .. 31, 0 not known)
 // stream: .t34 bytes (34 per packet) when is525, otherwise .t42 bytes (42 per packet).
 // dir: where the project goes. log receives the builder's messages.
 bool ttBuild(const Bytes& stream, bool is525, const std::string& dir, const std::string& sourceName, TtResult& out,
-             const std::function<void(const std::string&)>& log, std::string& err, const Bytes& slowPackets = Bytes());
+             const std::function<void(const std::string&)>& log, std::string& err, const Bytes& slowPackets = Bytes(), const Bytes& sure = Bytes());
 // a .t34 stream with the slower signal in it (slowwst.h) is kept as received under the recording's name + this
 inline const char* ttAsReceived() { return ".received.t34"; }
 // slowPackets: those of the slower signal when a raw capture was read at its rate; kept under the name + this
