@@ -38,7 +38,7 @@ struct FastPacket {
     int syncErr = 0;
     int crc = -1;               // 2D: -1 unchecked, 0 CRC ok, 1/2 bits repaired, 3 failed
     std::vector<uint8_t> bytes; // from the run-in on; LSB-first for N/W, MSB-first for X
-    std::vector<uint8_t> soft;  // N, second reading: how sure each of the 28 data bytes is (mlse::Result::soft)
+    std::vector<uint8_t> soft;  // second reading: how sure each byte after the prefix is, 28 of N, 32 of W and S (mlse::Result::soft)
 };
 
 // Framing 2D (Interactive Network): AA AA B4 | service | counter | 27 data |

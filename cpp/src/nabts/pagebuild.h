@@ -17,13 +17,15 @@ struct LineMap {
 void save_npy_i32(const std::string &path, const LineMap &m);
 LineMap load_npy_i32(const std::string &path);
 
-int t34_to_t42(const std::string &src, const std::string &dst, Progress &pr);
+// sure: how sure each byte after the address is (mlse::Result::soft >> 3), 32 a packet of src; sure42: the same for dst, 42 a packet
+int t34_to_t42(const std::string &src, const std::string &dst, Progress &pr, const Bytes *sure = nullptr, Bytes *sure42 = nullptr);
 Json extract_extras(const std::vector<Packet42> &st, Progress &pr);
 void recover_arabic_pages(const std::string &stream, Pages &pages);
 // канал и время передачи: пакет 8/30 (имя в строке состояния, код сети, дата и время UTC) и постоянная часть заголовка
 Json service_info(const std::vector<Packet42> &st);
 // clean: a stream without transmission errors (DVB, a cleaned .t42): rows the same on two pages are kept on both
-struct ExportOpts { bool field_reset = true, sparse = false, clean = false; const LineMap *lines = nullptr; int field = 16; };
+// sure: 42 bytes a packet from t34_to_t42, the copies of a row are voted by it
+struct ExportOpts { bool field_reset = true, sparse = false, clean = false; const LineMap *lines = nullptr; int field = 16; const Bytes *sure = nullptr; };
 PagesBuild export_pages(const std::vector<Packet42> &st, const ExportOpts &o, Progress &pr);
 PagesBuild merge_pages(const PagesBuild &good, const PagesBuild &full, const Json &extras, Progress &pr);
 Json quality_map(const std::string &vbi, const std::vector<Packet42> &st, const LineMap &lp, int lpf, const Json &extras, Progress &pr);
@@ -31,7 +33,7 @@ Json quality_map(const std::string &vbi, const std::vector<Packet42> &st, const 
 // поток -> папка проекта (pages.json, extras.json, project.json, quality.json).
 // lines/vbi — если поток получен из записи .vbi. Бросает std::runtime_error.
 void build_project(const std::string &t42, const std::string &out, const std::string &lines_npy, int lpf,
-                   const std::string &vbi, Progress &pr);
+                   const std::string &vbi, Progress &pr, const Bytes *sure34 = nullptr);
 
 // Субтитры (.srt) со страницы с флагом C6.
 std::vector<std::pair<std::string, int>> subtitle_pages(const std::string &t42);

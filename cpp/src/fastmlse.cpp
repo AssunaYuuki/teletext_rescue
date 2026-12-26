@@ -88,6 +88,7 @@ mlse::Model modelFor(const FastLineJob& j, double spb)
         m.pre[2] = 0x27;
         m.nbytes = 34;
         m.prefix = 2;
+        m.soft = 2;
         m.good = [](const uint8_t* p) { return mlse::hamExact(p[0]) >= 0 && mlse::hamExact(p[1]) >= 0; };
         m.code = mlse::wstCode;
         break;

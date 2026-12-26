@@ -2490,16 +2490,19 @@ bool decodeFile(const std::string& path, const DecodeOptions& opt, DecodeResult&
                 nabts::add_soft(res.nabtsSoft, pk.soft);
             }
         // WST: 34 bytes after 55 55 27 (address 2 + 32 characters) make the .t34 stream
-        Bytes t34;
+        Bytes t34, sure;
         for (auto& pk : res.fastPackets)
-            if (pk.kind == 'W' && pk.bytes.size() >= 37) t34.insert(t34.end(), pk.bytes.begin() + 3, pk.bytes.begin() + 37);
+            if (pk.kind == 'W' && pk.bytes.size() >= 37) {
+                t34.insert(t34.end(), pk.bytes.begin() + 3, pk.bytes.begin() + 37);
+                for (size_t k = 0; k < 32; k++) sure.push_back(k < pk.soft.size() ? pk.soft[k] >> 3 : 0);
+            }
         Bytes slow;
         for (auto& pk : res.fastPackets)
             if (pk.kind == 'S' && pk.bytes.size() >= 37) slow.insert(slow.end(), pk.bytes.begin() + 3, pk.bytes.begin() + 37);
         if (t34.size() + slow.size() >= 34 * 50) {
             progress(1.0, "WST teletext: building pages");
             std::string terr;
-            if (ttBuild(t34, true, ttPagesDir(path), path, res.teletext, note, terr, slow))
+            if (ttBuild(t34, true, ttPagesDir(path), path, res.teletext, note, terr, slow, sure))
                 note("WST teletext: " + std::to_string(res.teletext.pages) + " pages, " + std::to_string(res.teletext.subpages) + " versions" +
                      (res.teletext.service.empty() ? "" : " (" + res.teletext.service + ")"));
             else
