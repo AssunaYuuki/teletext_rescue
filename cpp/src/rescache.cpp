@@ -6,7 +6,7 @@
 namespace {
 
 constexpr uint32_t kMagic = 0x31435254;   // "TRC1"
-constexpr uint32_t kVersion = 53;          // bump when a saved structure changes (23: layout choice and captions of
+constexpr uint32_t kVersion = 59;          // bump when a saved structure changes (23: layout choice and captions of
                                             // channel-changing NTSC captures - results saved before are decoded again;
                                             // 24: the VPS report; 25: VPS text read through lost frames, time of the broadcast;
                                             // 26: ТВ-информ files from damaged blocks, their text;
@@ -28,7 +28,14 @@ constexpr uint32_t kVersion = 53;          // bump when a saved structure change
                                             // 50: the 5.55 Mbit/s form of 525-line WST in packet streams;
                                             // 51: its lines in raw captures read at their own rate;
                                             // 52: futures prices;
-                                            // 53: the 5.55 Mbit/s form on lines set by hand to 5.7 Mbit/s too)
+                                            // 53: the 5.55 Mbit/s form on lines set by hand to 5.7 Mbit/s too;
+                                            // 54: the last character of teletext rows, NABTS lines of worn tapes kept, more refits of the channel;
+                                            // 55: 5.7 Mbit/s lines read at the bit rate the capture has, their channel placed whole in the model;
+                                            // 56: and the ringing of their older bits;
+                                            // 57: how sure the bytes of NABTS packets are, their records voted by it;
+                                            // 58: NABTS group headers read as code words, text packets read again with other spans of
+                                            // the channel, which is learnt on the whole recording and kept;
+                                            // 59: rows of 525-line WST voted by how sure their characters are)
 
 // One archive type for both directions: R = reading.
 template <bool R> struct Ar {
@@ -168,7 +175,7 @@ template <bool R> void io(Ar<R>& a, DecodeResult& r)
 {
     all(a, r.path, r.source, r.captureNotes, r.geom, r.slicerName, r.sliceSeconds, r.totalSeconds, r.lines, r.db, r.captions,
         r.xds, r.silentRadio, r.amol, r.gemstar, r.tvinform, r.fieldsSwapped, r.fastPackets, r.fastReport, r.fastText,
-        r.nabtsT33, r.nabtsField, r.nabtsLine, r.legacy, r.teletext, r.colour, r.log, r.jtes, r.captionCues, r.ccScreens,
+        r.nabtsT33, r.nabtsSoft, r.nabtsField, r.nabtsLine, r.legacy, r.teletext, r.colour, r.log, r.jtes, r.captionCues, r.ccScreens,
         r.triggers, r.vitc, r.vitcReport, r.lineForce, r.timeCode, r.vpsReport, r.wss525Report,
         r.videocrypt, r.antiope, r.antiopeData, r.extraVbiReport, r.dvbInfo, r.labViews);
 }
@@ -241,7 +248,7 @@ bool loadResults(const std::string& recording, DecodeResult& r, std::string& err
     if (!ok) { err = "the saved results do not fit this recording"; return false; }
     // NABTS records hold pointers: rebuilt from the saved packet stream
     if (!r.nabtsT33.empty()) {
-        r.nabtsRecords = nabts::read_packets(r.nabtsT33, r.nabtsSummary);
+        r.nabtsRecords = nabts::read_packets(r.nabtsT33, r.nabtsSummary, nullptr, &r.nabtsSoft);
         nabts::interpret(r.nabtsRecords, 256, 200);
     }
     r.log.push_back("opened the saved results: " + resultsCachePath(recording));

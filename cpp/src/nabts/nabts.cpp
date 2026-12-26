@@ -12,11 +12,17 @@ inline int HAM(u8 b) { return ham::fix[b]; }
 inline bool HAMC(u8 b) { return ham::dec[b] >= 0; }
 inline bool ODD(u8 b) { return odd_parity(b); }
 
+// What is kept of every byte as "present": 0 = did not come, 1 = came, nothing more known; from 8 on how sure it is
+// (mlse::Result::soft): upper 5 bits the sureness, lower 3 the bit to turn over if the byte has wrong parity where all
+// have odd parity (NAPLPS text; other data are left as they are, see ParityCount)
+const u8 VERIFIED = 31 << 3;
+inline int sureness(u8 pr) { return pr >> 3; }
+
 // ---------------------------------------------------------------- пакеты (§3)
-struct Packet { bool valid = false; int channel = 0; bool attested = false; int ci = 0; u8 ci_byte = 0; bool sync = false; int suffix = 0; Bytes data; int integrity = 0; };
+struct Packet { bool valid = false; int channel = 0; bool attested = false; int ci = 0; u8 ci_byte = 0; bool sync = false; int suffix = 0; Bytes data, present; int integrity = 0; };
 enum { UNCHECKED, CLEAN, CORRECTED, DAMAGED };
 
-Packet decode_packet(const u8 *p) {
+Packet decode_packet(const u8 *p, const u8 *soft) {
     Packet out;
     int pre[5];
     for (int i = 0; i < 5; i++) { pre[i] = HAM(p[i]); if (pre[i] < 0) return out; }
@@ -39,6 +45,23 @@ Packet decode_packet(const u8 *p) {
             if (bad.size() == 1) { if (bad[0] < n) out.data[bad[0]] ^= syn; out.integrity = CORRECTED; }
             else out.integrity = DAMAGED;
         } else out.integrity = DAMAGED;
+    }
+    out.present.assign(n, 1);
+    if (!soft) return out;
+    for (int i = 0; i < n; i++) if (soft[i] >= 8) out.present[i] = soft[i];
+    if (out.suffix == 1 || out.suffix == 2) {
+        // the check byte of the packet comes out right with the parity put right: every byte is
+        bool right = out.integrity == CORRECTED;
+        if (!right) {
+            int lrc = 0; bool known = true;
+            for (int i = 0; i < MAX_BLOCK; i++) {
+                u8 b = p[PREFIX + i];
+                if (!ODD(b)) { known &= soft[i] >= 8; b ^= 1 << (soft[i] & 7); }
+                lrc ^= b;
+            }
+            right = known && lrc == 0xFF;
+        }
+        if (right) for (int i = 0; i < n; i++) out.present[i] = VERIFIED | (out.present[i] & 7);
     }
     return out;
 }
@@ -64,7 +87,8 @@ struct GroupAssembler {
         if (pk.data.empty()) return;
         g.last_off = (int)g.stream.size(); g.last_len = (int)pk.data.size();
         g.stream.insert(g.stream.end(), pk.data.begin(), pk.data.end());
-        g.present.insert(g.present.end(), pk.data.size(), g.placeable ? 1 : 0);
+        if (g.placeable) g.present.insert(g.present.end(), pk.present.begin(), pk.present.end());
+        else g.present.insert(g.present.end(), pk.data.size(), 0);
     }
     void hole(G &g, int blocks) { size_t n = (size_t)blocks * g.nominal; g.stream.insert(g.stream.end(), n, 0); g.present.insert(g.present.end(), n, 0); }
     void emit(int ch, G &g, const std::string &outcome) {
@@ -261,6 +285,19 @@ struct RecordAssembler {
 
 // ---------------------------------------------------------------- каталог и голосование
 using Copy = std::pair<Bytes, Bytes>;
+// 7-bit data with odd parity (NAPLPS) or something else? Asked of the bytes the reader is sure of: on a worn tape one
+// byte of seven has wrong parity, of the sure ones hardly any; of other data half. False when too few are known.
+struct ParityCount {
+    long sure = 0, odd = 0;
+    void add(const Bytes &d, const Bytes &pr) {
+        for (size_t i = 0; i < d.size() && i < pr.size(); i++) if (sureness(pr[i]) >= 10) { sure++; odd += ODD(d[i]); }
+    }
+    bool yes() const { return sure >= 12 && odd * 100 >= sure * 85; }
+};
+// the bytes with wrong parity read again: the likeliest value of the right parity
+void parity_reread(Bytes &d, const Bytes &pr) {
+    for (size_t i = 0; i < d.size() && i < pr.size(); i++) if (pr[i] >= 8 && !ODD(d[i])) d[i] ^= 1 << (pr[i] & 7);
+}
 size_t voted_length(const std::vector<Copy> &copies, const std::vector<char> *inc) {
     size_t best = 0; int sb = 0;
     for (size_t i = 0; i < copies.size(); i++) {
@@ -271,7 +308,9 @@ size_t voted_length(const std::vector<Copy> &copies, const std::vector<char> *in
     }
     return best;
 }
-Copy vote_over(const std::vector<Copy> &copies, const std::vector<char> *inc = nullptr) {
+// sure: every copy counts by how sure the reader was of the byte (two copies that differ are decided by it, by a head
+// count they were not); otherwise all count the same
+Copy vote_over(const std::vector<Copy> &copies, bool sure, const std::vector<char> *inc = nullptr) {
     size_t n = voted_length(copies, inc);
     Bytes data(n, 0), present(n, 0);
     for (size_t pos = 0; pos < n; pos++) {
@@ -281,8 +320,10 @@ Copy vote_over(const std::vector<Copy> &copies, const std::vector<char> *inc = n
             auto &d = copies[ci].first; auto &pr = copies[ci].second;
             if (pos >= d.size() || (pos < pr.size() && !pr[pos])) continue;
             int v = d[pos]; bool f = false;
-            for (auto &x : w) if (x.first == v) { x.second += 255; f = true; }
-            if (!f) w.push_back({v, 255});
+            const u8 how = pos < pr.size() ? pr[pos] : 1;
+            const int weight = !sure ? 1 : how >= 8 ? sureness(how) + 5 : 15;
+            for (auto &x : w) if (x.first == v) { x.second += weight; f = true; }
+            if (!f) w.push_back({v, weight});
             newest[v] = (int)ci;
         }
         if (w.empty()) continue;
@@ -314,14 +355,14 @@ Copy slide(const Copy &c, int slip) {
     for (long pos = 0; pos < n; pos++) {
         long src = pos + slip;
         if (src < 0 || src >= (long)c.first.size() || (src < (long)c.second.size() && !c.second[src])) continue;
-        od[pos] = c.first[src]; op[pos] = 1;
+        od[pos] = c.first[src]; op[pos] = src < (long)c.second.size() ? c.second[src] : 1;
     }
     return {od, op};
 }
-Copy vote_record(const std::vector<Copy> &copies) {
+Copy vote_record(const std::vector<Copy> &copies, bool sure) {
     if (copies.empty()) return {};
     if (copies.size() == 1) return copies[0];
-    Copy prov = vote_over(copies);
+    Copy prov = vote_over(copies, sure);
     std::vector<Copy> slid = copies; std::vector<char> inc(copies.size(), 1); int dropped = 0;
     for (size_t i = 0; i < copies.size(); i++) {
         auto un = agreement(copies[i], prov, 0);
@@ -331,8 +372,8 @@ Copy vote_record(const std::vector<Copy> &copies) {
         if (bs) { slid[i] = slide(copies[i], bs); continue; }
         inc[i] = 0; dropped++;
     }
-    if (dropped == 0 || dropped * 2 >= (int)copies.size()) return vote_over(slid);
-    return vote_over(slid, &inc);
+    if (dropped == 0 || dropped * 2 >= (int)copies.size()) return vote_over(slid, sure);
+    return vote_over(slid, sure, &inc);
 }
 bool algorithmic_more(long long a, long long &out) {
     int tens = (a >> 4) & 0xF, units = a & 0xF;
@@ -354,9 +395,11 @@ const char *FLAGS_VOTED[] = {"caption", "cyclic", "priority", "alarm", "update",
 // a copy is kept as the record only when no byte of it is wrong: in 7-bit data with odd parity (NAPLPS)
 // a complete group can still carry bytes damaged on tape (NBC 1983: 40..160 in each "intact" copy, while
 // the vote over 16 copies leaves about one) -- such a copy goes to the vote with the others
-bool parity_clean(const Bytes &d) {
+bool parity_clean(const Bytes &d, const Bytes &pr) {
     size_t odd = 0;
     for (u8 b : d) odd += ODD(b);
+    ParityCount known; known.add(d, pr);
+    if (known.yes()) return odd == d.size();   // a badly worn copy is not taken for other data
     return d.empty() || odd == d.size() || odd * 10 < d.size() * 9;   // not parity data: nothing to judge
 }
 struct Entry {
@@ -369,7 +412,7 @@ struct Entry {
 struct Catalogue {
     std::map<std::tuple<int, long long, int>, Entry> entries;
     // 2 = complete, intact and every byte right; 1 = complete and intact (the header can be trusted); 0 = other
-    static int rank(const Msg &m) { return m.complete && m.intact ? (parity_clean(m.data) ? 2 : 1) : 0; }
+    static int rank(const Msg &m) { return m.complete && m.intact ? (parity_clean(m.data, m.present) ? 2 : 1) : 0; }
     static void take(Entry &e, const Msg &m) {
         e.type = m.type; e.records = m.records; e.complete = m.complete; e.data = m.data; e.present = m.present;
         e.has_more = more_extension(m.ext, e.more_address);
@@ -378,7 +421,7 @@ struct Catalogue {
     }
     void merge(const Msg &m) {
         auto key = std::make_tuple(m.channel, m.address, m.version);
-        bool good = m.complete && m.intact && parity_clean(m.data);
+        bool good = m.complete && m.intact && parity_clean(m.data, m.present);
         auto it = entries.find(key);
         Entry *e;
         if (it == entries.end()) {
@@ -443,7 +486,16 @@ struct Catalogue {
             auto &src = a ? e.flags_att : e.flags_set;
             for (auto *k : FLAGS_VOTED) r.flags[k] = src[k] * 2 > voters;
             r.copies_voted = (int)e.copies.size();
-            if (!e.copies.empty()) { auto v = vote_record(e.copies); r.data = v.first; r.present = v.second; }
+            ParityCount known;
+            for (auto &c : e.copies) known.add(c.first, c.second);
+            if (e.copies.empty()) known.add(r.data, r.present);
+            const bool text = known.yes();
+            if (text) {
+                for (auto &c : e.copies) parity_reread(c.first, c.second);
+                parity_reread(r.data, r.present);
+            }
+            if (!e.copies.empty()) { auto v = vote_record(e.copies, text); r.data = v.first; r.present = v.second; }
+            for (u8 &p : r.present) p = p != 0;
             r.addr_text = !e.long_form ? address_text(e.address) : fmt("%09llX", e.address);
             r.purpose = reserved_purpose(e.channel, e.address);
             out.push_back(r);
@@ -1491,13 +1543,19 @@ std::vector<Record> read_t33(const std::string &path, Summary &summ, Progress *p
     return read_packets(raw, summ, pr);
 }
 
-std::vector<Record> read_packets(const Bytes &raw, Summary &summ, Progress *pr) {
+void add_soft(Bytes &all, const Bytes &packet) {
+    if (packet.size() == (size_t)MAX_BLOCK) all.insert(all.end(), packet.begin(), packet.end());
+    else all.insert(all.end(), MAX_BLOCK, 0);
+}
+
+std::vector<Record> read_packets(const Bytes &raw, Summary &summ, Progress *pr, const Bytes *soft) {
     long n = (long)(raw.size() / PACKET);
+    if (soft && soft->size() != (size_t)n * MAX_BLOCK) soft = nullptr;
     Catalogue cat; std::vector<Msg> msgs;
     RecordAssembler ra; ra.cb = [&](Msg &m) { msgs.push_back(m); };
     GroupAssembler ga; ga.cb = [&](GroupOut &g) { ra.add(g); };
     for (long i = 0; i < n; i++) {
-        ga.add(decode_packet(&raw[i * PACKET]));
+        ga.add(decode_packet(&raw[i * PACKET], soft ? &(*soft)[i * MAX_BLOCK] : nullptr));
         if (!msgs.empty()) { for (auto &m : msgs) cat.merge(m); msgs.clear(); }
         if (pr && i % 20000 == 0) pr->progress(i, n, "parsing the stream");
     }

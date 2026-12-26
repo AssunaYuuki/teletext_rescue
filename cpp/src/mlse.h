@@ -14,14 +14,23 @@ namespace mlse {
 
 constexpr int NP = 3; // reads per bit
 
+// Another span of the channel model to read a packet with: neighbour bits and tail as in Model
+struct Span { int L, R, tail; };
+
 struct Model {
     double spb = 0;             // samples per bit
     uint8_t pre[3] = {0x55, 0x55, 0x27}; // run-in + framing code, LSB first on the wire
     int nbytes = 34;            // data bytes after the framing code
     int L = 3, R = 3;           // neighbour bits in the model
     int ntop = 2;               // start offsets tried per line
-    int refits = 1;             // refits of the model on the whole packet
+    int refits = 3;             // refits of the model on the whole packet (fewer when the bits stop changing)
+    int tail = 4;               // still older bits whose ringing is taken off by each path's own past (0: not done)
+    int soft = -1;              // from this data byte on, say how sure each byte is (Result::soft); -1: not wanted
+    std::vector<Span> again;    // tried in turn on a packet with bytes that fail parity, see Engine::parity
+    std::function<int(const uint8_t*)> failed;         // how many bytes of the packet fail their parity
+    int prefix = 0;             // first data bytes that are Hamming 8/4: they must not get worse by it
     std::function<bool(const uint8_t*)> good;          // packet fit to train the model on
+    std::function<bool(const uint8_t*)> present;       // looser: a packet is there at all (not set: as good)
     std::function<int(const uint8_t*, int)> code;      // byte i: 0 any, 1 Hamming 8/4, 2 odd parity
     int NT() const { return 24 + nbytes * 8; }
     int NTAP() const { return L + R + 1; }
@@ -31,8 +40,12 @@ struct Model {
 struct Result {
     std::vector<uint8_t> data; // nbytes, LSB first
     double off = 0, met = 0;
-    bool good = false;
+    bool good = false, present = false;
     std::vector<double> C;     // fitted channel (NP x (NTAP+1))
+    // Model::soft: a byte for each data byte from there on, if they have odd parity. Upper 5 bits: how much better the
+    // value explains the line than any other of odd parity (1 .. 31, a step is 2 in units of the noise). The value is
+    // the byte itself, or, where that has wrong parity, the byte with the bit in the lower 3 bits turned over.
+    std::vector<uint8_t> soft;
 };
 
 struct Pre;
@@ -45,12 +58,25 @@ public:
     // One line against the current prior (thread safe; learn() afterwards).
     Result decode(const float* y, int n, double lo, double hi, double step) const;
     void learn(const Result& r);
+    // The last steps of decode() for a line read elsewhere (the graphics card): off and data of r are its free reading;
+    // data, good and present are made anew. The rest of r stays.
+    void finish(const float* y, int n, Result& r) const;
     bool hasPrior() const { return !prior.empty(); }
     int learned() const { return n_; }
+    const std::vector<double>& channel() const { return prior; }   // NP x (NTAP+1)
     const Model M;
+    // Whether the text of this line has odd parity. Only then can failed() tell which of two readings of a packet is the
+    // better one, and Model::again is used. The caller finds out on the packets of the start-up.
+    bool parity = false;
 
 private:
-    std::shared_ptr<Pre> pre_;
+    void settle(const float* y, int n, std::vector<uint8_t>& bits, const std::vector<double>& C, Result& r) const;
+    struct Shape { std::shared_ptr<Pre> pre, wide; int tail = 0; };   // wide: the model with the tail
+    static Shape makeShape(const Model& m);
+    // The tail passes over bits read with the short model; C: the channel they end with.
+    void tailPasses(const Shape& s, const double* Y, std::vector<uint8_t>& bits, std::vector<double>& C) const;
+    std::shared_ptr<Pre> pre_, wide_;
+    std::vector<Shape> again_;
     std::vector<double> prior;
     int n_ = 0;
 };
@@ -59,6 +85,8 @@ private:
 void normalize(const float* in, int n, float* out);
 // Hamming 8/4 codeword -> 0..15, -1 if not a codeword
 int hamExact(uint8_t b);
+// a codeword, or one wrong bit away from it
+bool hamNear(uint8_t b);
 bool oddParity(uint8_t b);
 // the rule of WST rows: address/header bytes Hamming, text odd parity
 int wstCode(const uint8_t* p, int i);
