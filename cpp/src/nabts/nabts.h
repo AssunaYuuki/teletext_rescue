@@ -52,7 +52,9 @@ struct Summary { long packets = 0; std::map<std::string, long> groups; std::map<
 
 std::vector<Record> read_t33(const std::string &path, Summary &summ, Progress *pr = nullptr);
 // the same from packets in memory: 33 bytes each (prefix of 5 Hamming bytes + 28 data bytes)
-std::vector<Record> read_packets(const Bytes &raw, Summary &summ, Progress *pr = nullptr);
+// soft: how sure each data byte is, 28 a packet (mlse::Result::soft; 0 = not known): copies are voted by it
+std::vector<Record> read_packets(const Bytes &raw, Summary &summ, Progress *pr = nullptr, const Bytes *soft = nullptr);
+void add_soft(Bytes &all, const Bytes &packet);   // the 28 of one more packet, zeros when it has none
 void interpret(std::vector<Record> &records, int gw = 256, int gh = 200);
 std::string record_label(const Record &r);
 std::string flags_text(const Record &r);

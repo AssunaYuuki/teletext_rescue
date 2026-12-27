@@ -93,13 +93,15 @@ static inline int H(u8 x) { return ham::dec[x]; }
 // votes among them, which mixes the bulletins; here the transmissions are grouped by their text and every group gets
 // a subcode of its own, 0001 up in the order of appearance (0079 is followed by 0100). A group of one or two is
 // voted here and sent three times
+// a packet with how sure the reader was of each byte: 1 .. 31 as in mlse::Result::soft, 0 where that is not known
+struct Pk : Packet42 { std::array<u8, 42> sure{}; };
 struct Sent34 { size_t at, n; int key; };   // the packets of one transmission in the stream, the header first
-static std::vector<std::string> number_rotation(std::vector<Packet42> &out, std::vector<int> &outKey, const std::vector<Sent34> &sent) {
+static std::vector<std::string> number_rotation(std::vector<Pk> &out, std::vector<int> &outKey, const std::vector<Sent34> &sent) {
     std::vector<std::string> notes;
-    auto row_of = [](const Packet42 &q) { int a = H(q[0]), b = H(q[1]); return a < 0 || b < 0 ? -1 : (a >> 3) | (b << 1); };
-    struct Copy { const Sent34 *s; std::map<int, const Packet42 *> rows; int text = 0, group = -1; };
-    auto bad_of = [](const Packet42 &q) { int n = 0; for (int k = 2; k < 42; k++) n += !odd_parity(q[k]); return n; };
-    auto text_of = [](const Packet42 &q) { int n = 0; for (int k = 2; k < 42; k++) n += odd_parity(q[k]) && (q[k] & 0x7F) > 0x20; return n; };
+    auto row_of = [](const Pk &q) { int a = H(q[0]), b = H(q[1]); return a < 0 || b < 0 ? -1 : (a >> 3) | (b << 1); };
+    struct Copy { const Sent34 *s; std::map<int, const Pk *> rows; int text = 0, group = -1; };
+    auto bad_of = [](const Pk &q) { int n = 0; for (int k = 2; k < 42; k++) n += !odd_parity(q[k]); return n; };
+    auto text_of = [](const Pk &q) { int n = 0; for (int k = 2; k < 42; k++) n += odd_parity(q[k]) && (q[k] & 0x7F) > 0x20; return n; };
     std::map<int, std::vector<Copy>> pages;
     for (auto &s : sent) {
         Copy c; c.s = &s;
@@ -129,7 +131,7 @@ static std::vector<std::string> number_rotation(std::vector<Packet42> &out, std:
         }
         return eq >= 1 && (diff == 0 || (diff == 1 && eq >= 3));   // one row may be spoilt with its parity right
     };
-    std::map<const Sent34 *, std::vector<Packet42>> put;       // what goes out in place of a transmission
+    std::map<const Sent34 *, std::vector<Pk>> put;       // what goes out in place of a transmission
     for (auto &kv : pages) {
         auto &T = kv.second;
         std::vector<std::vector<Copy *>> groups;
@@ -147,7 +149,7 @@ static std::vector<std::string> number_rotation(std::vector<Packet42> &out, std:
             auto &p = put[c.s];                        // a header alone, or a page with nothing readable: nothing
             if (c.group < 0) continue;
             auto &G = groups[c.group];
-            Packet42 h = out[c.s->at];
+            Pk h = out[c.s->at];
             const int no = c.group + 1, s2 = H(h[5]), s4 = H(h[7]);
             h[4] = ham::enc[no % 10];
             h[5] = ham::enc[(no / 10 % 8) | (s2 > 0 ? s2 & 8 : 0)];
@@ -159,15 +161,20 @@ static std::vector<std::string> number_rotation(std::vector<Packet42> &out, std:
                 continue;
             }
             if (&c != G[0]) continue;
-            std::map<int, Packet42> page;
+            std::map<int, Pk> page;
             for (auto *g : G)
                 for (auto &r : g->rows) {
                     auto at = page.find(r.first);
                     if (at == page.end()) { page[r.first] = *r.second; continue; }
-                    // of two copies: the one with the fewer errors, its wrong characters from the other
-                    Packet42 a = at->second, b = *r.second;
+                    // of two copies: the one with the fewer errors, its wrong characters from the other, and of two
+                    // different characters the one the reader was surer of
+                    Pk a = at->second, b = *r.second;
                     if (bad_of(b) < bad_of(a)) std::swap(a, b);
-                    for (int k = 2; k < 42; k++) if (!odd_parity(a[k])) a[k] = b[k];
+                    for (int k = 2; k < 42; k++) {
+                        const bool known = odd_parity(b[k]) && a.sure[k] && b.sure[k];
+                        if (known && a[k] == b[k]) a.sure[k] = (u8)std::min(31, a.sure[k] + b.sure[k]);
+                        else if (!odd_parity(a[k]) || (known && b.sure[k] > a.sure[k])) { a[k] = b[k]; a.sure[k] = b.sure[k]; }
+                    }
                     at->second = a;
                 }
             for (int n = 0; n < 3; n++) { p.push_back(h); for (auto &r : page) p.push_back(r.second); }
@@ -176,7 +183,7 @@ static std::vector<std::string> number_rotation(std::vector<Packet42> &out, std:
                             kv.first >> 8 ? kv.first >> 8 : 8, kv.first & 0xFF, groups.size(), whole));
     }
     if (put.empty()) return notes;
-    std::vector<Packet42> o2; std::vector<int> k2;
+    std::vector<Pk> o2; std::vector<int> k2;
     size_t i = 0;
     for (auto &s : sent) {
         auto it = put.find(&s);
@@ -190,9 +197,12 @@ static std::vector<std::string> number_rotation(std::vector<Packet42> &out, std:
     return notes;
 }
 
-int t34_to_t42(const std::string &src, const std::string &dst, Progress &pr) {
+int t34_to_t42(const std::string &src, const std::string &dst, Progress &pr, const Bytes *sure, Bytes *sure42) {
     Bytes d = read_file(src);
     size_t n = d.size() / 34;
+    if (sure && sure->size() != n * 32) sure = nullptr;
+    static const u8 unsure[32] = {0};
+    auto sure_of = [&](size_t i) { return sure ? &(*sure)[i * 32] : unsure; };   // of the bytes from the third on
     auto addr = [&](const u8 *p, int &m, int &r) {
         int a = H(p[0]), b = H(p[1]);
         if (a < 0 || b < 0) return false;
@@ -308,21 +318,21 @@ int t34_to_t42(const std::string &src, const std::string &dst, Progress &pr) {
         }
     }
     // the last characters (8, or 10 of a split magazine) of a row that has not come
-    struct Frag { int row, n; u8 text[10]; };
+    struct Frag { int row, n; u8 text[10], sure[10]; };
     struct OpenPage {
-        std::vector<Packet42> rows;     // the header first
+        std::vector<Pk> rows;     // the header first
         std::vector<Frag> frags;
         int key = -1;                   // magazine and page number; -1: not read
         int last = 0;                   // the last row received
         bool restarted = false;         // rows began again without a header: another page, its header lost
     };
-    std::vector<Packet42> out;
+    std::vector<Pk> out;
     std::vector<int> outKey;            // >= 0: a row made of a Frag only, its page and row
     std::vector<Sent34> sent;           // transmissions of the split magazines
     std::set<int> received;             // page and row of every row received whole
     std::map<int, OpenPage> page;
-    auto emit = [&](const Packet42 &q, int key) { out.push_back(q); outKey.push_back(key); };
-    auto row_of = [&](const Packet42 &q) { int m, r; return addr(q.data(), m, r) ? r : -1; };
+    auto emit = [&](const Pk &q, int key) { out.push_back(q); outKey.push_back(key); };
+    auto row_of = [&](const Pk &q) { int m, r; return addr(q.data(), m, r) ? r : -1; };
     auto close = [&](int m) {
         auto it = page.find(m);
         if (it == page.end()) return;
@@ -333,9 +343,10 @@ int t34_to_t42(const std::string &src, const std::string &dst, Progress &pr) {
         auto emit_frags = [&](int before) {   // in the order of rows, the first reading of each
             for (; f < fr.size() && fr[f].row < before; f++) {
                 if (f && fr[f].row == fr[f - 1].row) continue;
-                Packet42 q; q.fill(0xA0);     // a space with wrong parity: not received
+                Pk q; q.fill(0xA0);     // a space with wrong parity: not received
                 q[0] = ham::enc[m | ((fr[f].row & 1) << 3)]; q[1] = ham::enc[fr[f].row >> 1];
                 memcpy(&q[42 - fr[f].n], fr[f].text, fr[f].n);
+                memcpy(&q.sure[42 - fr[f].n], fr[f].sure, fr[f].n);
                 emit(q, it->second.key << 5 | fr[f].row);
             }
         };
@@ -351,14 +362,14 @@ int t34_to_t42(const std::string &src, const std::string &dst, Progress &pr) {
         if (split[m] && it->second.key >= 0) sent.push_back({at, out.size() - at, it->second.key});
         page.erase(it);
     };
-    auto put_end = [&](OpenPage &pg, int row, const u8 *t, int len) {
+    auto put_end = [&](OpenPage &pg, int row, const u8 *t, const u8 *ts, int len) {
         bool found = false;
         for (auto &pk : pg.rows) {
             if (row_of(pk) != row) continue;
             found = true;
             for (int k = 0; k < len; k++) {
                 u8 c = t[k], &cur = pk[42 - len + k];
-                if (odd_parity(c) && (cur == 0x20 || !odd_parity(cur))) cur = c;
+                if (odd_parity(c) && (cur == 0x20 || !odd_parity(cur))) { cur = c; pk.sure[42 - len + k] = ts[k]; }
             }
         }
         // a receiver writes these characters to its memory whether the row itself came or not (AN153)
@@ -369,14 +380,15 @@ int t34_to_t42(const std::string &src, const std::string &dst, Progress &pr) {
             bool ok = odd_parity(t[k]);
             bad += !ok; text += ok && (t[k] & 0x7F) > 0x20;
             fr.text[k] = ok ? t[k] : 0xA0;
+            fr.sure[k] = ts[k];
         }
         if (bad <= 1 && text) pg.frags.push_back(fr);
     };
     int ext = 0;
     for (size_t i = 0; i < n; i++) {
-        const u8 *p = &d[i * 34]; int m, r;
+        const u8 *p = &d[i * 34], *ps = sure_of(i); int m, r;
         if (dataHead[i]) continue;
-        Packet42 q; q.fill(0x20); memcpy(q.data(), p, 34);
+        Pk q; q.fill(0x20); memcpy(q.data(), p, 34); memcpy(&q.sure[2], ps, 32);
         if (!addr(p, m, r)) {
             int a = ham::fix[p[0]], b = ham::fix[p[1]];   // the builder corrects one bit of the address
             if (a < 0 || b < 0 || !data.count(a & 7)) emit(q, -1);
@@ -386,7 +398,7 @@ int t34_to_t42(const std::string &src, const std::string &dst, Progress &pr) {
         if (carrier.count(m)) {
             auto it = page.find(m & 3);
             if (it == page.end()) continue;
-            for (int g = 0; g < 4; g++) put_end(it->second, r / 4 * 4 + g, p + 2 + 8 * g, 8);
+            for (int g = 0; g < 4; g++) put_end(it->second, r / 4 * 4 + g, p + 2 + 8 * g, ps + 8 * g, 8);
             ext++; continue;
         }
         if (split[m]) {
@@ -396,12 +408,13 @@ int t34_to_t42(const std::string &src, const std::string &dst, Progress &pr) {
                 int first = r == 21 ? 18 : H(p[2]);
                 if (first < 0 || first % 3) first = it->second.last / 3 * 3;   // the number is damaged: by its place
                 if (first > 18 || (r == 20 && first == 18)) continue;
-                for (int g = 0; g < (r == 21 ? 2 : 3); g++) put_end(it->second, first + g, p + 3 + 10 * g, 10);
+                for (int g = 0; g < (r == 21 ? 2 : 3); g++) put_end(it->second, first + g, p + 3 + 10 * g, ps + 1 + 10 * g, 10);
                 continue;
             }
             q.fill(0x20); q[0] = p[0]; q[1] = p[1];
-            if (r == 0) { memcpy(&q[2], p + 2, 8); memcpy(&q[10], p + 11, 22); }
-            else memcpy(&q[2], p + 3, 30);
+            q.sure.fill(0);
+            if (r == 0) { memcpy(&q[2], p + 2, 8); memcpy(&q[10], p + 11, 22); memcpy(&q.sure[10], ps + 9, 22); }
+            else { memcpy(&q[2], p + 3, 30); memcpy(&q.sure[2], ps + 1, 30); }
         }
         if (r == 0) {
             close(m);
@@ -435,7 +448,11 @@ int t34_to_t42(const std::string &src, const std::string &dst, Progress &pr) {
         out[w++] = out[i];
     }
     out.resize(w);
-    write_t42(dst, out);
+    write_t42(dst, std::vector<Packet42>(out.begin(), out.end()));
+    if (sure42) {
+        sure42->clear();
+        if (sure) for (auto &q : out) sure42->insert(sure42->end(), q.sure.begin(), q.sure.end());
+    }
     std::string cs;
     for (int m : carrier) cs += (cs.empty() ? "" : ", ") + std::to_string(m);
     pr.log(fmt("row-continuation carriers: magazines %s; continuations %d", carrier.empty() ? "none" : ("[" + cs + "]").c_str(), ext));
@@ -1269,7 +1286,8 @@ Json service_info(const std::vector<Packet42> &st) {
 // ---------------------------------------------------------------- сборка страниц (export_json)
 namespace {
 using R40 = std::array<u8, 40>;
-using SegRows = std::vector<std::pair<int, R40>>;           // ряды в порядке прихода
+struct RowIn : R40 { R40 sure{}; };                          // a row as received, with Pk::sure of its characters
+using SegRows = std::vector<std::pair<int, RowIn>>;           // ряды в порядке прихода
 struct Tx { long i; std::shared_ptr<SegRows> rows; std::string sub; bool has_sub; };
 struct Seg { bool has_pid = false; std::string pid; std::shared_ptr<SegRows> rows; long i = 0; std::string prev; };
 const int CONTENT_LO = 5, CONTENT_HI = 21;
@@ -1294,11 +1312,14 @@ static int textDist(const R40 &a, const R40 &b) {
     return d;
 }
 bool near4(const R40 &a, const R40 &b) { return dist(a, b) <= 4; }
-R40 vote(const std::vector<const R40 *> &mem) {
+// A copy counts by how sure the reader was of the character, three times as much at the most: an error of a worn tape can
+// look sure, and the many are still right against the one. Where it is not known (0) a copy counts as an average one, and
+// in a stream without it all count the same.
+R40 vote(const std::vector<const RowIn *> &mem) {
     R40 out;
     for (int k = 0; k < 40; k++) {
         Counter<int> c;
-        for (auto m : mem) if (odd_parity((*m)[k])) c.add((*m)[k]);
+        for (auto m : mem) if (odd_parity((*m)[k])) c.add((*m)[k], m->sure[k] ? m->sure[k] + 15 : 40);
         out[k] = (u8)((c.empty() ? 0x20 : c.top().first) & 0x7F);
     }
     return out;
@@ -1430,6 +1451,7 @@ std::vector<Version> cluster_rotations(const std::vector<Version> &in) {
 
 PagesBuild export_pages(const std::vector<Packet42> &st, const ExportOpts &o, Progress &pr) {
     const long N = (long)st.size();
+    const u8 *sure = o.sure && o.sure->size() == st.size() * 42 ? o.sure->data() : nullptr;
     auto hbits = [](int x) { return ((x >> 1) & 1) | (((x >> 3) & 1) << 1) | (((x >> 5) & 1) << 2) | (((x >> 7) & 1) << 3); };
     std::vector<char> boundary(N, 0);
     {
@@ -1521,7 +1543,8 @@ PagesBuild export_pages(const std::vector<Packet42> &st, const ExportOpts &o, Pr
             int sc[4]; bool ok = true;
             for (int k = 0; k < 4; k++) { sc[k] = H(p[4 + k]); if (sc[k] < 0) ok = false; }
             auto rows = std::make_shared<SegRows>();
-            R40 h; for (int k = 0; k < 8; k++) h[k] = 0x20; memcpy(&h[8], p + 10, 32);
+            RowIn h; for (int k = 0; k < 8; k++) h[k] = 0x20; memcpy(&h[8], p + 10, 32);
+            if (sure) memcpy(&h.sure[8], sure + i * 42 + 10, 32);
             rows->push_back({0, h});
             { int c = H(p[9]); if (c >= 0) txNat[rows.get()] = national_of(c); }
             tx[pid].push_back({i, rows, ok ? sub_code(sc) : "", ok});
@@ -1530,7 +1553,8 @@ PagesBuild export_pages(const std::vector<Packet42> &st, const ExportOpts &o, Pr
         } else if (row >= 1 && row <= 24) {
             auto it = cur.find(mag);
             if (it == cur.end() || !it->second) continue;
-            R40 r; memcpy(r.data(), p + 2, 40);
+            RowIn r; memcpy(r.data(), p + 2, 40);
+            if (sure) memcpy(r.sure.data(), sure + i * 42 + 2, 40);
             if (descending) {
                 auto &rows = *it->second->rows;
                 auto old = std::find_if(rows.begin(), rows.end(), [row](const auto &v) { return v.first == row; });
@@ -1870,7 +1894,7 @@ PagesBuild export_pages(const std::vector<Packet42> &st, const ExportOpts &o, Pr
     std::string curPid;   // страница, которую сейчас строим (для TR_PB_DEBUG)
     // minRow: copies a row must have to be taken (1 for a subpage of a carousel sent once or twice)
     auto build = [&](const std::vector<TT> &T, int minRow) {
-        struct Cl { const R40 *rep; std::vector<const R40 *> mem; };
+        struct Cl { const R40 *rep; std::vector<const RowIn *> mem; };
         std::map<int, std::vector<Cl>> reps;
         std::vector<std::vector<std::pair<int, int>>> lab;
         for (auto &t : T) {
@@ -2135,7 +2159,7 @@ PagesBuild export_pages(const std::vector<Packet42> &st, const ExportOpts &o, Pr
                     v.t = round(T[g->mem[0]].i / 650.0 * 10) / 10;
                     Row h; std::copy(hdr0.begin(), hdr0.end(), h.begin()); v.rows[0] = h;
                     std::map<int, std::map<int, int>> cnt;   // row -> cluster -> transmissions of this group
-                    std::map<int, std::map<int, std::vector<const R40 *>>> own;   // row -> cluster -> this group's copies
+                    std::map<int, std::map<int, std::vector<const RowIn *>>> own;   // row -> cluster -> this group's copies
                     for (size_t k : g->mem) {
                         for (auto &rc : lab[k]) if (rc.first != 0) cnt[rc.first][rc.second]++;
                         auto &L = lab[k]; auto &R = *T[k].rows;
@@ -2143,7 +2167,7 @@ PagesBuild export_pages(const std::vector<Packet42> &st, const ExportOpts &o, Pr
                     }
                     // the header of this page's own transmissions (its counter "2/5")
                     if (own.count(0)) {
-                        const std::vector<const R40 *> *hb = nullptr;
+                        const std::vector<const RowIn *> *hb = nullptr;
                         for (auto &c : own[0]) if (!hb || c.second.size() > hb->size()) hb = &c.second;
                         R40 r = vote(*hb); std::copy(r.begin(), r.end(), v.rows[0].begin());
                     }
@@ -2637,8 +2661,9 @@ static long headers(const std::vector<Packet42> &st) {
 }
 
 void build_project(const std::string &t42_in, const std::string &out, const std::string &lines_npy, int lpf,
-                   const std::string &vbi, Progress &pr) {
+                   const std::string &vbi, Progress &pr, const Bytes *sure34) {
     std::string T42 = abspath(t42_in), SOURCE = T42;
+    Bytes sure;
     make_dirs(out);
     if (!is_dir(out))   // the folder is made here, and a refusal said plainly, not "No such file or directory" later
         throw std::runtime_error("cannot create the folder " + out + ": Windows did not let it be made.\n\n"
@@ -2647,7 +2672,7 @@ void build_project(const std::string &t42_in, const std::string &out, const std:
     if (ends_with_i(T42, ".t34") || (sz % 42 && !(sz % 34))) {
         pr.step("converting .t34 (525 lines, 32 characters per row) to .t42");
         std::string conv = path_join(out, "stream.t42");
-        pr.log(fmt("packets %d", t34_to_t42(T42, conv, pr)));
+        pr.log(fmt("packets %d", t34_to_t42(T42, conv, pr, sure34, &sure)));
         T42 = conv;
     }
     auto st = read_t42(T42);
@@ -2675,10 +2700,11 @@ void build_project(const std::string &t42_in, const std::string &out, const std:
     bool sparse = sparse_stream(st);
     pr.step(std::string("building pages") + (sparse ? " (pages repeat rarely \xE2\x80\x94 a cleaned stream or a short recording: each page is taken from its first copy)" : ""));
     ExportOpts fo; fo.field_reset = false; fo.sparse = sparse; fo.clean = clean_stream(st);
+    if (!sure.empty()) fo.sure = &sure;
     PagesBuild full = export_pages(st, fo, pr);
     PagesBuild good = full;
     if (skip) {
-        ExportOpts go; go.sparse = sparse; go.clean = fo.clean; go.lines = &lp; go.field = lpf / 2;
+        ExportOpts go; go.sparse = sparse; go.clean = fo.clean; go.lines = &lp; go.field = lpf / 2; go.sure = fo.sure;
         good = export_pages(st, go, pr);
     }
     PagesBuild merged = merge_pages(good, full, ex, pr);

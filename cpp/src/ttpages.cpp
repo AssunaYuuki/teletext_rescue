@@ -32,7 +32,7 @@ std::string ttPagesDir(const std::string& recording)
 }
 
 bool ttBuild(const Bytes& stream, bool is525, const std::string& dir0, const std::string& sourceName, TtResult& out,
-             const std::function<void(const std::string&)>& log, std::string& err, const Bytes& slowPackets)
+             const std::function<void(const std::string&)>& log, std::string& err, const Bytes& slowPackets, const Bytes& sure)
 {
     out = TtResult{};
     // во временную папку не пишем никогда: страницы строятся рядом с записью (иначе человек их не находит)
@@ -62,9 +62,13 @@ bool ttBuild(const Bytes& stream, bool is525, const std::string& dir0, const std
         fs::remove(P(aside), gone);
         if (!slowPackets.empty()) write_file(aside, slowPackets);
         const SlowWst slow = is525 ? slowWst(stream, slowPackets) : SlowWst();
+        Bytes known = sure;
         if (slow.packets) {   // the pages of the slower signal go to the builder put together; the packets as they came stay aside
             Bytes both = slow.rest;
             both.insert(both.end(), slow.shown.begin(), slow.shown.end());
+            // the slower signal read at its own rate is not in the stream; taken out of it, the packets have moved
+            if (slow.rest.size() == stream.size()) known.resize(both.size() / 34 * 32, 0);
+            else known.clear();
             write_file(f, both);
             write_file(whole, stream);
             if (log) log(fmt("teletext: 525-line WST at 5.55 Mbit/s, not 5.73: %zu packets, %d pages with %d texts, %zu packets of data",
@@ -74,7 +78,7 @@ bool ttBuild(const Bytes& stream, bool is525, const std::string& dir0, const std
         Progress pr;
         pr.on_log = [&](const std::string& m) { if (log) log("teletext: " + m); };
         pr.on_step = [&](const std::string& m) { if (log) log("teletext: " + m); };
-        build_project(f, dir, "", 0, "", pr);
+        build_project(f, dir, "", 0, "", pr, known.empty() ? nullptr : &known);
         if (!is525) ttRecheckCharset(dir);
         Project P;
         if (!P.open(dir)) { err = "the teletext project was not written"; return false; }

@@ -11,6 +11,7 @@ struct MlseModel {
     int ntop = 2;              // сколько лучших смещений пробовать
     int refits = 1;            // уточнений модели по всему пакету
     std::function<bool(const u8 *)> good;   // пакет годится для накопления модели
+    std::function<bool(const u8 *)> present; // мягче: пакет на строке вообще есть (не задано — как good)
     // ограничение байта i по уже решённым байтам: 0 — любой, 1 — Хэмминг 8/4, 2 — нечётная чётность.
     // Байт перерешается среди допустимых значений по модели канала.
     std::function<int(const u8 *, int)> code;
@@ -22,7 +23,7 @@ struct MlseModel {
 };
 constexpr int MLSE_NP = 3;                 // точки чтения внутри бита: 0.3 0.5 0.7
 
-struct MlseResult { Bytes data; double off = 0, met = 0; bool good = false; };
+struct MlseResult { Bytes data; double off = 0, met = 0; bool good = false, present = false; };
 
 class MlseDecoder {                        // построчный (копит априорную модель)
 public:

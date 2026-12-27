@@ -160,7 +160,11 @@ static void refine_bytes(const MlseDecoder::Pre &P, const MlseModel &M, const do
         for (int i = lo; i < hi; i++)
             for (int p = 0; p < MLSE_NP; p++) {
                 double v = C[p * K1 + NTAP];
-                for (int k = 0; k < NTAP; k++) { int j = i - L + k; if (j >= 0 && j < NT && (j < b0 || j >= b0 + NB)) v += pm[j] * C[p * K1 + k]; }
+                for (int k = 0; k < NTAP; k++) {
+                    int j = i - L + k;
+                    if (j >= NT) v -= C[p * K1 + k];   // после пакета — нули, как в Витерби
+                    else if (j >= 0 && (j < b0 || j >= b0 + NB)) v += pm[j] * C[p * K1 + k];
+                }
                 fixed[(i - lo) * MLSE_NP + p] = Y[i * MLSE_NP + p] - v;
             }
         double best = 1e300; int bv = data[b] | (two ? data[1] << 8 : 0);
@@ -230,6 +234,7 @@ MlseResult MlseDecoder::decode(const float *line, int len, double lo, double hi,
     bytes_lsb(&bbits[24], M.nbytes, res.data.data());
     res.off = boff; res.met = best / NT;
     res.good = M.good ? M.good(res.data.data()) : false;
+    res.present = res.good || (M.present && M.present(res.data.data()));
     if (res.good) {
         n++; double w = 1.0 / std::min(n, 200);
         if (prior.empty()) prior = bC;
@@ -350,7 +355,11 @@ __kernel void refine(__global const double *Y, __global const float *C, __global
         for (int idx = l; idx < (hi - lo) * NP; idx += WG) {
             int i = lo + idx / NP, p = idx % NP;
             double v = c[p * K1 + NTAP];
-            for (int k = 0; k < NTAP; k++) { int j = i - LL + k; if (j >= 0 && j < NT && (j < b0 || j >= b0 + NB)) v += pm[j] * c[p * K1 + k]; }
+            for (int k = 0; k < NTAP; k++) {
+                int j = i - LL + k;
+                if (j >= NT) v -= c[p * K1 + k];   // after the packet: zeros, as in the Viterbi
+                else if (j >= 0 && (j < b0 || j >= b0 + NB)) v += pm[j] * c[p * K1 + k];
+            }
             fixed[(i - lo) * NP + p] = y[i * NP + p] - v;
         }
         barrier(CLK_LOCAL_MEM_FENCE);
@@ -537,6 +546,7 @@ std::vector<MlseResult> MlseBatch::decode(const std::vector<const float *> &rows
         bytes_lsb(&bits[(size_t)t * NT + 24], M.nbytes, res.data.data());
         res.off = cand[t]; res.met = met[t] / NT;
         res.good = M.good ? M.good(res.data.data()) : false;
+        res.present = res.good || (M.present && M.present(res.data.data()));
         if (res.good && (!learn || (*learn)[r])) {
             n++; double w = 1.0 / std::min(n, 200);
             for (int i = 0; i < MLSE_NP * K1; i++) prior[i] = (1 - w) * prior[i] + w * Cf[(size_t)t * MLSE_NP * K1 + i];
