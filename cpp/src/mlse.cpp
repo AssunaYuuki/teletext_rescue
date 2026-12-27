@@ -143,6 +143,15 @@ static void fit(const Pre& P, const double* Y, const double* pm, int nbits, int 
         for (int p = 0; p < NP; p++) C[p * K1 + i] = B[i * NP + p];
 }
 
+// The pattern of read i, or -1 where it reaches out of the packet: nothing is corrected there.
+static int bendPattern(const uint8_t* bits, int NT, int i)
+{
+    if (i < BEND || i >= NT - BEND) return -1;
+    int s = 0;
+    for (int k = i - BEND; k <= i + BEND; k++) s = s << 1 | (bits[k] & 1);
+    return s;
+}
+
 static double viterbi(const Pre& P, const double* Y, const double* C, uint8_t* bits)
 {
     const int NS = P.NS, NTAP = P.NTAP, K1 = P.K1, NT = P.NT, R = P.R;
@@ -194,7 +203,7 @@ static double viterbi(const Pre& P, const double* Y, const double* C, uint8_t* b
 // Viterbi with a longer memory than its states: the T bits before those of the state are taken from the path that leads
 // to it (decision feedback), so the ringing of worn tape is modelled at the cost of the short model. C has the taps of
 // the wide model, oldest bit first.
-static void viterbiTail(const Pre& P, int T, const double* Y, const double* C, uint8_t* bits)
+static void viterbiTail(const Pre& P, int T, const double* Y, const double* C, const std::vector<float>& bend, uint8_t* bits)
 {
     const int NS = P.NS, NTAP = P.NTAP, NT = P.NT, NV = P.NV, R = P.R, K = P.K1 + T, hs = NS >> 1, NH = 1 << T;
     std::vector<float> pred((size_t)NS * NP), tail((size_t)NH * NP), met(NS), nm(NS), left((size_t)NS * NP);
@@ -211,10 +220,22 @@ static void viterbiTail(const Pre& P, int T, const double* Y, const double* C, u
             tail[h * NP + p] = (float)v;
         }
     }
+    // the states with the correction for their pattern; a state of fewer bits has the mean over those it does not know
+    std::vector<float> bent = pred;
+    if (!bend.empty()) {
+        const int more = std::max(0, BEND - P.L), late = std::max(0, BEND - R);
+        for (int s = 0; s < NS; s++)
+            for (int a = 0; a < 1 << more; a++)
+                for (int b = 0; b < 1 << late; b++) {
+                    const int all = ((a << NTAP | s) << late | b) >> std::max(0, R - BEND) & ((2 << (2 * BEND)) - 1);
+                    for (int p = 0; p < NP; p++) bent[s * NP + p] += bend[all * NP + p] / (1 << (more + late));
+                }
+    }
     std::vector<uint8_t> hist(NS, 0), nh(NS), past(NS), back((size_t)NV * NS, 0);
     for (int i = 0; i < NV; i++) {
         const int km = P.km[i], kv = P.kv[i];
         const double* y = Y + i * NP;
+        const float* now = i >= BEND && i < NT - BEND ? bent.data() : pred.data();
         for (int q = 0; q < NS; q++) {   // what is left of the reads after the ringing of the path in state q
             past[q] = i ? (uint8_t)(((hist[q] << 1) | (q >> (NTAP - 1))) & (NH - 1)) : 0;
             for (int p = 0; p < NP; p++) left[q * NP + p] = (float)y[p] - tail[past[q] * NP + p];
@@ -222,7 +243,7 @@ static void viterbiTail(const Pre& P, int T, const double* Y, const double* C, u
         for (int s = 0; s < NS; s++) {
             if ((s & km) != kv) { nm[s] = 1e9f; nh[s] = 0; continue; }
             const int q0 = s >> 1, q1 = q0 | hs;
-            const float* w = &pred[s * NP];
+            const float* w = &now[s * NP];
             auto cost = [&](int q) {
                 const float* r = &left[q * NP];
                 const float a = r[0] - w[0], b = r[1] - w[1], c = r[2] - w[2];
@@ -257,7 +278,7 @@ static void bytesLsb(const uint8_t* bits, int nbytes, uint8_t* out)
 }
 
 // bytes with a code are re-decided among valid values; other bits stay
-static void refineBytes(const Pre& P, const Model& M, const double* Y, const double* C, uint8_t* bits)
+static void refineBytes(const Pre& P, const Model& M, const double* Y, const double* C, const std::vector<float>& bend, uint8_t* bits)
 {
     static std::vector<int> HAM, PAR, PAIR;
     static std::once_flag once;
@@ -295,17 +316,22 @@ static void refineBytes(const Pre& P, const Model& M, const double* Y, const dou
             }
         double best = 1e300;
         int bv = data[b] | (two ? data[1] << 8 : 0);
+        std::vector<uint8_t> trial(bend.empty() ? 0 : NT);
+        if (!bend.empty()) memcpy(trial.data(), bits, NT);
         for (int v : *cand) {
             double e = 0;
-            for (int i = lo; i < hi && e < best; i++)
+            if (!bend.empty()) for (int q = 0; q < NB; q++) trial[b0 + q] = (v >> q) & 1;
+            for (int i = lo; i < hi && e < best; i++) {
+                const int pat = bend.empty() ? -1 : bendPattern(trial.data(), NT, i);
                 for (int p = 0; p < NP; p++) {
-                    double d = fixed[(i - lo) * NP + p];
+                    double d = fixed[(i - lo) * NP + p] - (pat >= 0 ? bend[pat * NP + p] : 0.f);
                     for (int q = 0; q < NB; q++) {
                         int k = b0 + q - i + L;
                         if (k >= 0 && k < NTAP) d -= (((v >> q) & 1) ? 1.0 : -1.0) * C[p * K1 + k];
                     }
                     e += d * d;
                 }
+            }
             if (e < best) { best = e; bv = v; }
         }
         for (int q = 0; q < nb; q++) data[b + q] = (uint8_t)(bv >> (8 * q));
@@ -314,16 +340,34 @@ static void refineBytes(const Pre& P, const Model& M, const double* Y, const dou
     }
 }
 
+// The bits of a bendPattern that the bits m of a byte turn over, for a read from BEND bits before the byte to BEND after it
+struct Flips {
+    uint8_t of[8 + 2 * BEND][256];
+    Flips()
+    {
+        for (int at = 0; at < 8 + 2 * BEND; at++)
+            for (int m = 0; m < 256; m++) {
+                of[at][m] = 0;
+                for (int k = 0; k <= 2 * BEND; k++) {   // k = 0: the oldest of the pattern
+                    const int q = at - 2 * BEND + k;
+                    if (q >= 0 && q < 8 && m >> q & 1) of[at][m] |= 1 << (2 * BEND - k);
+                }
+            }
+    }
+};
+
 // Result::soft for the bits as decided: the cost of every other value of a byte, its neighbours as they are
-static void softBytes(const Pre& P, const Model& M, const double* Y, const double* C, const uint8_t* bits, std::vector<uint8_t>& out)
+static void softBytes(const Pre& P, const Model& M, const double* Y, const double* C, const std::vector<float>& bend, const uint8_t* bits,
+                      std::vector<uint8_t>& out)
 {
     const int NT = P.NT, K1 = P.K1, L = P.L, R = P.R, NTAP = P.NTAP;
     std::vector<double> pm(NT), res(P.NV * NP);
     for (int i = 0; i < NT; i++) pm[i] = bits[i] * 2.0 - 1;
     double var = 0;
-    for (int i = 0; i < P.NV; i++)
+    for (int i = 0; i < P.NV; i++) {
+        const int pat = bend.empty() ? -1 : bendPattern(bits, NT, i);
         for (int p = 0; p < NP; p++) {
-            double v = C[p * K1 + NTAP];
+            double v = C[p * K1 + NTAP] + (pat >= 0 ? bend[pat * NP + p] : 0.f);
             for (int k = 0; k < NTAP; k++) {
                 const int j = i - L + k;
                 v += (j >= NT ? -1.0 : j >= 0 ? pm[j] : 0.0) * C[p * K1 + k];   // after the packet: zeros
@@ -331,6 +375,7 @@ static void softBytes(const Pre& P, const Model& M, const double* Y, const doubl
             const double d = res[i * NP + p] = Y[i * NP + p] - v;
             if (i >= L && i < NT - R) var += d * d;
         }
+    }
     var = std::max(1e-9, var / ((NT - L - R) * NP));
     out.assign(M.nbytes - M.soft, 0);
     for (int b = M.soft; b < M.nbytes; b++) {
@@ -360,6 +405,31 @@ static void softBytes(const Pre& P, const Model& M, const double* Y, const doubl
                 cost[m | 1 << q] = c;
             }
         }
+        if (!bend.empty()) {   // the reads near the byte have other corrections with its bits turned over: added for each value
+            static const Flips flips;
+            float more[256] = {};
+            for (int i = std::max(lo, b0 - BEND); i < std::min(hi, b0 + 8 + BEND); i++) {
+                const int pat = bendPattern(bits, NT, i);
+                if (pat < 0) continue;
+                const uint8_t* flip = flips.of[i - b0 + BEND];
+                for (int p = 0; p < NP; p++) {
+                    // moved: what is left of the read with the bits of m turned over and the old correction
+                    float moved[256], swap[2 << (2 * BEND)];
+                    moved[0] = (float)res[i * NP + p];
+                    for (int q = 0; q < 8; q++) {
+                        const int k = b0 + q - i + L;
+                        const float w = k >= 0 && k < NTAP ? (float)(2 * pm[b0 + q] * C[p * K1 + k]) : 0.f;
+                        for (int m = 0; m < 1 << q; m++) moved[m | 1 << q] = moved[m] + w;
+                    }
+                    for (int f = 0; f < 2 << (2 * BEND); f++) swap[f] = bend[pat * NP + p] - bend[(pat ^ f) * NP + p];
+                    for (int m = 0; m < 256; m++) {
+                        const float c = swap[flip[m]];
+                        more[m] += c * (2 * moved[m] + c);
+                    }
+                }
+            }
+            for (int m = 0; m < 256; m++) cost[m] += more[m];
+        }
         int take = 0, bit = 0;   // bits turned over: none, or one where the parity is wrong
         if (!(ones & 1)) {
             for (int q = 1; q < 8; q++)
@@ -373,6 +443,8 @@ static void softBytes(const Pre& P, const Model& M, const double* Y, const doubl
         out[b - M.soft] = (uint8_t)((int)std::clamp(gap / 2, 1.0, 31.0) << 3 | bit);
     }
 }
+
+static const std::vector<float> none;   // no correction: the narrow model
 
 Engine::Shape Engine::makeShape(const Model& m)
 {
@@ -414,14 +486,20 @@ void Engine::tailPasses(const Shape& s, const double* Y, std::vector<uint8_t>& b
 {
     const int NT = s.pre->NT;
     std::vector<uint8_t> next(NT);
-    std::vector<double> pm(NT);
+    std::vector<double> pm(NT), straight;
     auto fitWide = [&] {
         for (int i = 0; i < NT; i++) pm[i] = bits[i] * 2.0 - 1;
-        fit(*s.wide, Y, pm.data(), NT, s.wide->L, NT - s.wide->R, nullptr, 0, C);
+        if (!bend.empty()) {   // the channel is fitted to the reads without the correction
+            straight.assign(Y, Y + NT * NP);
+            for (int i = 0; i < NT; i++)
+                if (const int pat = bendPattern(bits.data(), NT, i); pat >= 0)
+                    for (int p = 0; p < NP; p++) straight[i * NP + p] -= bend[pat * NP + p];
+        }
+        fit(*s.wide, bend.empty() ? Y : straight.data(), pm.data(), NT, s.wide->L, NT - s.wide->R, nullptr, 0, C);
     };
     fitWide();
     for (int pass = 0; pass < 3; pass++) {
-        viterbiTail(*s.pre, s.tail, Y, C.data(), next.data());
+        viterbiTail(*s.pre, s.tail, Y, C.data(), bend, next.data());
         if (next == bits || prefixDamage(next.data(), M.prefix) > prefixDamage(bits.data(), M.prefix)) break;
         bits.swap(next);
         fitWide();
@@ -466,10 +544,60 @@ void Engine::settle(const float* y, int len, std::vector<uint8_t>& bits, const s
     r.good = M.good ? M.good(r.data.data()) : false;
     r.present = r.good || (M.present && M.present(r.data.data()));
     if (M.code) {   // after the checks: the constraint makes any address "valid"
-        refineBytes(*span, M, Y, channel, bits.data());
+        refineBytes(*span, M, Y, channel, wide_ ? bend : none, bits.data());
         bytesLsb(&bits[24], M.nbytes, r.data.data());
     }
-    if (M.soft >= 0) softBytes(*span, M, Y, channel, bits.data(), r.soft);
+    if (M.soft >= 0) softBytes(*span, M, Y, channel, wide_ ? bend : none, bits.data(), r.soft);
+}
+
+void Engine::measureBend(const float* y, int len, const Result& r, BendSums& to) const
+{
+    if (!wide_ || (int)r.data.size() != M.nbytes) return;
+    const Pre& W = *wide_;
+    const int NT = W.NT, np = 2 << (2 * BEND);
+    std::vector<uint8_t> bits(NT);
+    std::vector<double> Y(NT * NP), S, pm(NT), C, x(W.K1);
+    for (int i = 0; i < 24; i++) bits[i] = pre_->preb[i];
+    for (int i = 24; i < NT; i++) bits[i] = (r.data[(i - 24) / 8] >> ((i - 24) % 8)) & 1;
+    for (int i = 0; i < NT; i++) pm[i] = bits[i] * 2.0 - 1;
+    sample(y, len, r.off, M.spb, NT, Y.data());
+    S = Y;
+    if (!bend.empty())
+        for (int i = 0; i < NT; i++)
+            if (const int pat = bendPattern(bits.data(), NT, i); pat >= 0)
+                for (int p = 0; p < NP; p++) S[i * NP + p] -= bend[pat * NP + p];
+    fit(W, S.data(), pm.data(), NT, W.L, NT - W.R, nullptr, 0, C);
+    if (to.sum.empty()) { to.sum.assign(np * NP, 0); to.times.assign(np, 0); }
+    for (int i = std::max(W.L, BEND); i < NT - std::max(W.R, BEND); i++) {
+        designRow(pm.data(), NT, i, W.L, W.R, x.data());
+        const int pat = bendPattern(bits.data(), NT, i);
+        to.times[pat]++;
+        for (int p = 0; p < NP; p++) {
+            double d = Y[i * NP + p];
+            for (int k = 0; k < W.K1; k++) d -= x[k] * C[p * W.K1 + k];
+            to.sum[pat * NP + p] += d;
+            to.all += d * d;
+        }
+    }
+}
+
+void Engine::start(const std::vector<double>& channel, int learned)
+{
+    prior = channel;
+    n_ = learned;
+}
+
+std::vector<float> Engine::bendOf(const BendSums& s, double* share)
+{
+    std::vector<float> t(s.sum.size());
+    double told = 0;
+    for (size_t i = 0; i < t.size(); i++) {
+        const double n = s.times[i / NP];
+        t[i] = (float)(s.sum[i] / (n + 20));   // a pattern seldom met says little
+        if (n > 0) told += s.sum[i] * s.sum[i] / n;
+    }
+    if (share) *share = s.all > 0 ? told / s.all : 0;
+    return t;
 }
 
 void Engine::finish(const float* y, int len, Result& r) const
@@ -546,7 +674,7 @@ Result Engine::decodeLearn(const float* y, int len, double lo, double hi, double
     if (M.code && !bC.empty()) { // after the check: the constraint makes any address "valid"
         Y.resize(P.NV * NP);
         sample(y, len, boff, M.spb, P.NV, Y.data());
-        refineBytes(P, M, Y.data(), bC.data(), bbits.data());
+        refineBytes(P, M, Y.data(), bC.data(), none, bbits.data());
         bytesLsb(&bbits[24], M.nbytes, res.data.data());
     }
     return res;

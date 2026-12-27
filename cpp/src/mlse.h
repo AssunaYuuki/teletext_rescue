@@ -13,6 +13,7 @@
 namespace mlse {
 
 constexpr int NP = 3; // reads per bit
+constexpr int BEND = 3; // bits on each side in the pattern of Engine::bend
 
 // Another span of the channel model to read a packet with: neighbour bits and tail as in Model
 struct Span { int L, R, tail; };
@@ -58,6 +59,8 @@ public:
     // One line against the current prior (thread safe; learn() afterwards).
     Result decode(const float* y, int n, double lo, double hi, double step) const;
     void learn(const Result& r);
+    // The channel as another decoder learnt it.
+    void start(const std::vector<double>& channel, int learned);
     // The last steps of decode() for a line read elsewhere (the graphics card): off and data of r are its free reading;
     // data, good and present are made anew. The rest of r stays.
     void finish(const float* y, int n, Result& r) const;
@@ -65,6 +68,16 @@ public:
     int learned() const { return n_; }
     const std::vector<double>& channel() const { return prior; }   // NP x (NTAP+1)
     const Model M;
+    // What the channel leaves of the reads for the bits around them, NP for each pattern of BEND bits before the bit read,
+    // itself and BEND after it (the oldest is the highest bit of the index). The channel is linear, tape is not: after a run
+    // of ones the next zero comes too high, always, and was read as a one with the zero after it (10 as 01, which keeps
+    // the parity). Such an error is the same in most copies of a page, so that no vote takes it out. Empty: not known.
+    std::vector<float> bend;
+    // One line as read by decode(): its part of the sums that make bend (learnBend).
+    struct BendSums { std::vector<double> sum, times; double all = 0; };
+    void measureBend(const float* y, int n, const Result& r, BendSums& to) const;
+    // The table from the sums; share: how much of what the channel left over it explains (0..1).
+    static std::vector<float> bendOf(const BendSums& s, double* share = nullptr);
     // Whether the text of this line has odd parity. Only then can failed() tell which of two readings of a packet is the
     // better one, and Model::again is used. The caller finds out on the packets of the start-up.
     bool parity = false;
