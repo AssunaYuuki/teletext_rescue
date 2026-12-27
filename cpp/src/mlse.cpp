@@ -146,9 +146,9 @@ static void fit(const Pre& P, const double* Y, const double* pm, int nbits, int 
 // The pattern of read i, or -1 where it reaches out of the packet: nothing is corrected there.
 static int bendPattern(const uint8_t* bits, int NT, int i)
 {
-    if (i < BEND || i >= NT - BEND) return -1;
+    if (i < BEFORE || i >= NT - AFTER) return -1;
     int s = 0;
-    for (int k = i - BEND; k <= i + BEND; k++) s = s << 1 | (bits[k] & 1);
+    for (int k = i - BEFORE; k <= i + AFTER; k++) s = s << 1 | (bits[k] & 1);
     return s;
 }
 
@@ -220,22 +220,26 @@ static void viterbiTail(const Pre& P, int T, const double* Y, const double* C, c
             tail[h * NP + p] = (float)v;
         }
     }
-    // the states with the correction for their pattern; a state of fewer bits has the mean over those it does not know
-    std::vector<float> bent = pred;
-    if (!bend.empty()) {
-        const int more = std::max(0, BEND - P.L), late = std::max(0, BEND - R);
-        for (int s = 0; s < NS; s++)
-            for (int a = 0; a < 1 << more; a++)
-                for (int b = 0; b < 1 << late; b++) {
-                    const int all = ((a << NTAP | s) << late | b) >> std::max(0, R - BEND) & ((2 << (2 * BEND)) - 1);
-                    for (int p = 0; p < NP; p++) bent[s * NP + p] += bend[all * NP + p] / (1 << (more + late));
+    // the states with the correction for their pattern: its bits older than those of the state are the newest of the tail,
+    // which has them all (T >= BEFORE - L); of bits later than the state knows the mean is taken
+    const int older = std::max(0, BEFORE - P.L), late = std::max(0, AFTER - R), OM = (1 << older) - 1;
+    std::vector<float> bent;
+    if (!bend.empty() && older <= T) {
+        bent.resize((size_t)NS * NP << older);
+        for (int a = 0; a <= OM; a++)
+            for (int s = 0; s < NS; s++)
+                for (int p = 0; p < NP; p++) {
+                    float mean = 0;
+                    for (int b = 0; b < 1 << late; b++)
+                        mean += bend[(((a << NTAP | s) << late | b) >> std::max(0, R - AFTER) & (BENDS - 1)) * NP + p];
+                    bent[((size_t)a * NS + s) * NP + p] = pred[s * NP + p] + mean / (1 << late);
                 }
     }
     std::vector<uint8_t> hist(NS, 0), nh(NS), past(NS), back((size_t)NV * NS, 0);
     for (int i = 0; i < NV; i++) {
         const int km = P.km[i], kv = P.kv[i];
         const double* y = Y + i * NP;
-        const float* now = i >= BEND && i < NT - BEND ? bent.data() : pred.data();
+        const bool bending = !bent.empty() && i >= BEFORE && i < NT - AFTER;
         for (int q = 0; q < NS; q++) {   // what is left of the reads after the ringing of the path in state q
             past[q] = i ? (uint8_t)(((hist[q] << 1) | (q >> (NTAP - 1))) & (NH - 1)) : 0;
             for (int p = 0; p < NP; p++) left[q * NP + p] = (float)y[p] - tail[past[q] * NP + p];
@@ -243,8 +247,8 @@ static void viterbiTail(const Pre& P, int T, const double* Y, const double* C, c
         for (int s = 0; s < NS; s++) {
             if ((s & km) != kv) { nm[s] = 1e9f; nh[s] = 0; continue; }
             const int q0 = s >> 1, q1 = q0 | hs;
-            const float* w = &now[s * NP];
             auto cost = [&](int q) {
+                const float* w = bending ? &bent[((size_t)(past[q] & OM) * NS + s) * NP] : &pred[s * NP];
                 const float* r = &left[q * NP];
                 const float a = r[0] - w[0], b = r[1] - w[1], c = r[2] - w[2];
                 return (i ? met[q] : 0.f) + (a * a + b * b + c * c);
@@ -340,17 +344,17 @@ static void refineBytes(const Pre& P, const Model& M, const double* Y, const dou
     }
 }
 
-// The bits of a bendPattern that the bits m of a byte turn over, for a read from BEND bits before the byte to BEND after it
+// The bits of a bendPattern that the bits m of a byte turn over, for a read from AFTER bits before the byte to BEFORE after it
 struct Flips {
-    uint8_t of[8 + 2 * BEND][256];
+    uint16_t of[8 + BEFORE + AFTER][256];
     Flips()
     {
-        for (int at = 0; at < 8 + 2 * BEND; at++)
+        for (int at = 0; at < 8 + BEFORE + AFTER; at++)
             for (int m = 0; m < 256; m++) {
                 of[at][m] = 0;
-                for (int k = 0; k <= 2 * BEND; k++) {   // k = 0: the oldest of the pattern
-                    const int q = at - 2 * BEND + k;
-                    if (q >= 0 && q < 8 && m >> q & 1) of[at][m] |= 1 << (2 * BEND - k);
+                for (int k = 0; k <= BEFORE + AFTER; k++) {   // k = 0: the oldest of the pattern
+                    const int q = at - AFTER - BEFORE + k;
+                    if (q >= 0 && q < 8 && m >> q & 1) of[at][m] |= 1 << (BEFORE + AFTER - k);
                 }
             }
     }
@@ -408,22 +412,22 @@ static void softBytes(const Pre& P, const Model& M, const double* Y, const doubl
         if (!bend.empty()) {   // the reads near the byte have other corrections with its bits turned over: added for each value
             static const Flips flips;
             float more[256] = {};
-            for (int i = std::max(lo, b0 - BEND); i < std::min(hi, b0 + 8 + BEND); i++) {
+            for (int i = std::max(lo, b0 - AFTER); i < std::min(hi, b0 + 8 + BEFORE); i++) {
                 const int pat = bendPattern(bits, NT, i);
                 if (pat < 0) continue;
-                const uint8_t* flip = flips.of[i - b0 + BEND];
+                const uint16_t* flip = flips.of[i - b0 + AFTER];
                 for (int p = 0; p < NP; p++) {
                     // moved: what is left of the read with the bits of m turned over and the old correction
-                    float moved[256], swap[2 << (2 * BEND)];
+                    float moved[256];
                     moved[0] = (float)res[i * NP + p];
                     for (int q = 0; q < 8; q++) {
                         const int k = b0 + q - i + L;
                         const float w = k >= 0 && k < NTAP ? (float)(2 * pm[b0 + q] * C[p * K1 + k]) : 0.f;
                         for (int m = 0; m < 1 << q; m++) moved[m | 1 << q] = moved[m] + w;
                     }
-                    for (int f = 0; f < 2 << (2 * BEND); f++) swap[f] = bend[pat * NP + p] - bend[(pat ^ f) * NP + p];
+                    const float old = bend[pat * NP + p];
                     for (int m = 0; m < 256; m++) {
-                        const float c = swap[flip[m]];
+                        const float c = old - bend[(pat ^ flip[m]) * NP + p];
                         more[m] += c * (2 * moved[m] + c);
                     }
                 }
@@ -511,6 +515,7 @@ void Engine::settle(const float* y, int len, std::vector<uint8_t>& bits, const s
 {
     std::vector<double> CW, Yv(pre_->NV * NP);
     sample(y, len, r.off, M.spb, pre_->NV, Yv.data());
+    if (wide_) even(Yv.data(), pre_->NV);
     const double* Y = Yv.data();
     const Pre* span = pre_.get();   // of the reading taken, and its channel
     if (wide_) {
@@ -554,13 +559,14 @@ void Engine::measureBend(const float* y, int len, const Result& r, BendSums& to)
 {
     if (!wide_ || (int)r.data.size() != M.nbytes) return;
     const Pre& W = *wide_;
-    const int NT = W.NT, np = 2 << (2 * BEND);
+    const int NT = W.NT, np = BENDS;
     std::vector<uint8_t> bits(NT);
     std::vector<double> Y(NT * NP), S, pm(NT), C, x(W.K1);
     for (int i = 0; i < 24; i++) bits[i] = pre_->preb[i];
     for (int i = 24; i < NT; i++) bits[i] = (r.data[(i - 24) / 8] >> ((i - 24) % 8)) & 1;
     for (int i = 0; i < NT; i++) pm[i] = bits[i] * 2.0 - 1;
     sample(y, len, r.off, M.spb, NT, Y.data());
+    even(Y.data(), NT);
     S = Y;
     if (!bend.empty())
         for (int i = 0; i < NT; i++)
@@ -568,17 +574,56 @@ void Engine::measureBend(const float* y, int len, const Result& r, BendSums& to)
                 for (int p = 0; p < NP; p++) S[i * NP + p] -= bend[pat * NP + p];
     fit(W, S.data(), pm.data(), NT, W.L, NT - W.R, nullptr, 0, C);
     if (to.sum.empty()) { to.sum.assign(np * NP, 0); to.times.assign(np, 0); }
-    for (int i = std::max(W.L, BEND); i < NT - std::max(W.R, BEND); i++) {
+    for (int i = std::max(W.L, BEFORE); i < NT - std::max(W.R, AFTER); i++) {
         designRow(pm.data(), NT, i, W.L, W.R, x.data());
         const int pat = bendPattern(bits.data(), NT, i);
         to.times[pat]++;
+        double left[NP];
         for (int p = 0; p < NP; p++) {
             double d = Y[i * NP + p];
             for (int k = 0; k < W.K1; k++) d -= x[k] * C[p * W.K1 + k];
             to.sum[pat * NP + p] += d;
             to.all += d * d;
+            left[p] = d - (bend.empty() ? 0.f : bend[pat * NP + p]);
         }
+        for (int a = 0; a < NP; a++)
+            for (int b = 0; b < NP; b++) to.noise[a][b] += left[a] * left[b];
     }
+}
+
+void Engine::even(double* Y, int bits) const
+{
+    if (white.empty()) return;
+    for (int i = 0; i < bits; i++, Y += NP)
+        for (int p = NP - 1; p >= 0; p--) {   // white is lower triangular: a read needs only those before it
+            double v = 0;
+            for (int q = 0; q <= p; q++) v += white[p * NP + q] * Y[q];
+            Y[p] = v;
+        }
+}
+
+void Engine::whiten(const BendSums& s)
+{
+    white.clear();
+    double size = 0;
+    for (int a = 0; a < NP; a++) size += s.noise[a][a] / NP;
+    if (size <= 0) return;
+    // the inverse of the Cholesky factor of the noise; a direction it hardly has is not to be trusted without limit
+    double G[NP][NP] = {};
+    for (int a = 0; a < NP; a++)
+        for (int b = 0; b <= a; b++) {
+            double v = s.noise[a][b] / size + (a == b ? .01 : 0);
+            for (int k = 0; k < b; k++) v -= G[a][k] * G[b][k];
+            if (a == b) { if (v <= 0) return; G[a][a] = std::sqrt(v); }
+            else G[a][b] = v / G[b][b];
+        }
+    white.assign(NP * NP, 0);
+    for (int c = 0; c < NP; c++)
+        for (int a = c; a < NP; a++) {
+            double v = a == c;
+            for (int k = c; k < a; k++) v -= G[a][k] * white[k * NP + c];
+            white[a * NP + c] = v / G[a][a];
+        }
 }
 
 void Engine::start(const std::vector<double>& channel, int learned)

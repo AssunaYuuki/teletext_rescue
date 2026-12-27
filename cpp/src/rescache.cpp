@@ -6,7 +6,7 @@
 namespace {
 
 constexpr uint32_t kMagic = 0x31435254;   // "TRC1"
-constexpr uint32_t kVersion = 60;          // bump when a saved structure changes (23: layout choice and captions of
+constexpr uint32_t kVersion = 61;          // bump when a saved structure changes (23: layout choice and captions of
                                             // channel-changing NTSC captures - results saved before are decoded again;
                                             // 24: the VPS report; 25: VPS text read through lost frames, time of the broadcast;
                                             // 26: ТВ-информ files from damaged blocks, their text;
@@ -37,7 +37,9 @@ constexpr uint32_t kVersion = 60;          // bump when a saved structure change
                                             // the channel, which is learnt on the whole recording and kept;
                                             // 59: rows of 525-line WST voted by how sure their characters are;
                                             // 60: the layout by the samples and the rows (NTSC tapes of NABTS were opened as
-                                            // PAL ones), 5.7 Mbit/s lines read with what tape does to runs of equal bits)
+                                            // PAL ones), 5.7 Mbit/s lines read with what tape does to runs of equal bits;
+                                            // 61: and to longer ones, the noise of neighbouring reads taken as one; NABTS lines
+                                            // too worn for the first reading found)
 
 // One archive type for both directions: R = reading.
 template <bool R> struct Ar {

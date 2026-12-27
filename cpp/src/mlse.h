@@ -13,7 +13,10 @@
 namespace mlse {
 
 constexpr int NP = 3; // reads per bit
-constexpr int BEND = 3; // bits on each side in the pattern of Engine::bend
+// bits before and after the one read in the pattern of Engine::bend. Measured on lines it was not learnt on (NBC, five tapes
+// of December 1983 and January 1984), 3 before leave 45 .. 65 % of the misfit, 6 leave 37 .. 57 %, 7 no less. A
+// fourth after it, with the states for it, explains more yet and reads worse.
+constexpr int BEFORE = 6, AFTER = 3, BENDS = 1 << (BEFORE + AFTER + 1);
 
 // Another span of the channel model to read a packet with: neighbour bits and tail as in Model
 struct Span { int L, R, tail; };
@@ -68,21 +71,29 @@ public:
     int learned() const { return n_; }
     const std::vector<double>& channel() const { return prior; }   // NP x (NTAP+1)
     const Model M;
-    // What the channel leaves of the reads for the bits around them, NP for each pattern of BEND bits before the bit read,
-    // itself and BEND after it (the oldest is the highest bit of the index). The channel is linear, tape is not: after a run
+    // What the channel leaves of the reads for the bits around them, NP for each pattern of BEFORE bits before the bit read,
+    // itself and AFTER after it (the oldest is the highest bit of the index). The channel is linear, tape is not: after a run
     // of ones the next zero comes too high, always, and was read as a one with the zero after it (10 as 01, which keeps
     // the parity). Such an error is the same in most copies of a page, so that no vote takes it out. Empty: not known.
     std::vector<float> bend;
+    // The reads of a bit are a fraction of a bit apart, and what the tape adds to them is much the same in all three (NBC
+    // 1983/84: correlation .95). Taken for separate noise it counts three times. NP x NP, lower triangular: makes three
+    // others of them, whose noise is even. Empty: as sampled. bend is of the reads so made. (The noise is still there in
+    // the next bit, .3 .. .7 of it. To take that off too reads worse: more wrong bytes on all of the tapes.)
+    std::vector<double> white;
     // One line as read by decode(): its part of the sums that make bend (learnBend).
-    struct BendSums { std::vector<double> sum, times; double all = 0; };
+    struct BendSums { std::vector<double> sum, times; double all = 0, noise[NP][NP] = {}; };
     void measureBend(const float* y, int n, const Result& r, BendSums& to) const;
     // The table from the sums; share: how much of what the channel left over it explains (0..1).
     static std::vector<float> bendOf(const BendSums& s, double* share = nullptr);
+    // white from the sums of lines read without them; bend is to be learnt anew after it.
+    void whiten(const BendSums& s);
     // Whether the text of this line has odd parity. Only then can failed() tell which of two readings of a packet is the
     // better one, and Model::again is used. The caller finds out on the packets of the start-up.
     bool parity = false;
 
 private:
+    void even(double* Y, int bits) const;   // the reads of so many bits through white
     void settle(const float* y, int n, std::vector<uint8_t>& bits, const std::vector<double>& C, Result& r) const;
     struct Shape { std::shared_ptr<Pre> pre, wide; int tail = 0; };   // wide: the model with the tail
     static Shape makeShape(const Model& m);

@@ -1811,7 +1811,7 @@ bool decodeFile(const std::string& path, const DecodeOptions& opt, DecodeResult&
         note(b);
     }
     // --- 5.7 Mbit/s lines: anything else with a signal is a candidate ------
-    std::vector<FastLineJob> slowJobs;   // lines with teletext at the slower rate (slowwst.h)
+    std::vector<FastLineJob> slowJobs;   // lines with teletext at the slower rate (slowwst.h), and NABTS ones too worn for the first reading
     std::vector<FastJob> fastJobs;
     std::vector<size_t> fastLine; // index into res.lines
     std::vector<int> testLines;   // line indices that carry test signals
@@ -1924,7 +1924,28 @@ bool decodeFile(const std::string& path, const DecodeOptions& opt, DecodeResult&
                 int l = wc.first, lno = 0, fl = 1;
                 lineOf(g, l, lno, fl);
                 auto it = calByLineNo.find(lno);
-                if (it == calByLineNo.end()) continue;
+                if (it == calByLineNo.end()) {
+                    // NBC Teletext of 9, 13 and 14 December 1983: 3, 1 and 3 of the 4 lines were lost here, though the
+                    // second reading finds a good prefix on nine of ten of their packets
+                    if (!fdIsNabts(vf, l)) continue;
+                    testLines.erase(std::remove(testLines.begin(), testLines.end(), l), testLines.end());
+                    FastLineJob j;
+                    j.index = l;
+                    j.lineNo = lno;
+                    j.field = fl;
+                    j.kind = 'N';
+                    slowJobs.push_back(j);
+                    LineInfo li;
+                    li.index = l;
+                    li.lineNo = lno;
+                    li.field = fl;
+                    li.mode = MODE_FAST;
+                    li.detectRate = wc.second;
+                    li.kind = "NABTS";
+                    res.lines.push_back(li);
+                    note(fmt("line %d field %d: NABTS packets when read with a channel for every line", lno, fl));
+                    continue;
+                }
                 // Remove from testLines if it was provisionally added there
                 testLines.erase(std::remove(testLines.begin(), testLines.end(), l), testLines.end());
                 const FastCalib& c = it->second;
@@ -2288,8 +2309,11 @@ bool decodeFile(const std::string& path, const DecodeOptions& opt, DecodeResult&
             // 19/20: the same waveform); real 2D data has ~0.3 such bytes a packet, WST/NABTS bytes with odd parity none
             if (all && (double)fill2d[kv.first] / all >= 8) best = 'T';
             if (best == 'E' || best == '?')
-                for (auto& li : res.lines)
-                    if (li.mode == MODE_FAST && li.lineNo == kv.first.first && li.field == kv.first.second && fdIsWst(vf, li.index)) { best = 'W'; break; }
+                for (auto& li : res.lines) {
+                    if (li.mode != MODE_FAST || li.lineNo != kv.first.first || li.field != kv.first.second) continue;
+                    if (fdIsNabts(vf, li.index)) { best = 'N'; break; }
+                    if (fdIsWst(vf, li.index)) { best = 'W'; break; }
+                }
             auto hand = handLine.find(kv.first);
             if (hand != handLine.end()) best = hand->second;   // set by hand: no vote
             char b[220];
@@ -2314,6 +2338,8 @@ bool decodeFile(const std::string& path, const DecodeOptions& opt, DecodeResult&
         if (before != res.fastPackets.size())
             note("5.7 Mbit/s: " + std::to_string(before - res.fastPackets.size()) + " packets of a kind foreign to their line dropped");
     }
+    for (auto& j : slowJobs)
+        if (j.kind == 'N') lineKind[{j.lineNo, j.field}] = 'N';
     // --- Japanese teletext in a 27 MHz 8-bit capture (GV-USB2, Hauppauge USB-Live2): read by the JTES Decoder
     // receiver (jtesrx.cpp) instead of the general 5.7 Mbit/s reading, which misses most of these packets
     JtesRecRead jtesRx;
