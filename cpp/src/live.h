@@ -295,7 +295,7 @@ bool gpuActive();                            // the card took the work (a kernel
     void setReadAll(bool a) { readAll_ = a; }
     bool readAll() const { return readAll_; }
     bool manual() const { return manual_; }
-    ~LiveDecoder() { stopWorker(); joinProbe(); tplJoin(); bentJoin(); hlJoin(); if (btThread_.joinable()) btThread_.join(); std::string e; record("", e); }
+    ~LiveDecoder() { stopWorker(); joinProbe(); tplJoin(); bentJoin(); hlJoin(); if (btThread_.joinable()) btThread_.join(); if (d8Thread_.joinable()) d8Thread_.join(); std::string e; record("", e); }
 
 private:
     void feedAt(const uint8_t* frame, int64_t sourceFrame);
@@ -582,7 +582,14 @@ private:
     int64_t btFrames_ = -1, btRows_ = 0;     // when / with how many data rows they were last written (under mu_)
     std::vector<BtWritten> btWritten_;       // under mu_
     std::string btNote_;                     // under mu_
+    uint64_t btWrittenRev_ = 0;              // under mu_: bumped when btThread_ finishes writing
+    uint64_t btFindsSig_ = 0;                // under mu_: last signature btFinds_ was built from
+    int64_t btFindsAt_ = -1000000;           // under mu_
+    std::vector<Find> btFinds_;              // under mu_: cached between window refreshes
     TtDataPages td_;                         // Hamming 8/4 data pages (ТЕЛЕИНФ 790 / 795), the same
+    size_t tdSeen_ = 0;
+    int64_t tdAt_ = -1000000;
+    std::vector<Find> tdFinds_;
     TeledataPages teledata_;                 // TeletextData Petersburg / ТхТ 2/200 (5 канал, pages 8xx)
     size_t teledataSeen_ = 0;
     int64_t teledataAt_ = -1000000;
@@ -601,6 +608,11 @@ private:
     int64_t itvSeen_ = 0, itvAt_ = -1000000;
     std::vector<Find> itvFinds_;               // the last InterTVNet list, kept between window refreshes
     TviD8 d8_;
+    std::thread d8Thread_;
+    std::atomic<bool> d8Busy_{false};
+    uint64_t d8Seen_ = 0;
+    int64_t d8At_ = -1000000;
+    std::vector<Find> d8Finds_;              // under mu_: cached RTR D8 / fT1 finds from d8Thread_
     std::map<int, std::string> clockSeq_, clockLabel_;
     std::map<int, Find> clockFinds_;
     int64_t clockFrame_ = -1;

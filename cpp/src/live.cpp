@@ -610,6 +610,7 @@ void LiveDecoder::reset(const VbiGeometry& g)
     joinProbe();
     tplJoin();
     bentClear();
+    if (d8Thread_.joinable()) d8Thread_.join();
     onyx_.clear();
     bentTries_ = 0;
     bentLine_.clear();
@@ -670,12 +671,13 @@ void LiveDecoder::reset(const VbiGeometry& g)
     vpsLast_.clear(); vpsB4_.clear(); vpsData_.clear(); vpsDataAt_.clear(); vpsChosen_ = -1; wssLast_.clear(); vpsFrame_ = wssFrame_ = -1;
     vps_ = LiveVps();
     btWritten_.clear(); btNote_.clear(); btFrames_ = -1; btRows_ = 0;
-    td_ = TtDataPages();
+    btWrittenRev_ = 0; btFindsSig_ = 0; btFindsAt_ = -1000000; btFinds_.clear();
+    td_ = TtDataPages(); tdSeen_ = 0; tdAt_ = -1000000; tdFinds_.clear();
     teledata_ = TeledataPages(); teledataSeen_ = 0; teledataAt_ = -1000000; teledataFinds_.clear();
     euro_ = EuroDataCollector(); euroSeen_ = 0; euroAt_ = -1000000; euroFinds_.clear();
     ts_ = TsCollector(); tsSeen_ = 0; tsAt_ = -1000000; tsProgs_.clear();
     its_ = ItsIdl(); itvSeen_ = 0; itvAt_ = -1000000; itvFinds_.clear();
-    d8_.reset();
+    d8_.reset(); d8Seen_ = 0; d8At_ = -1000000; d8Finds_.clear();
     clockSeq_.clear(); clockLabel_.clear(); clockFinds_.clear(); clockFrame_ = -1;
     tviLive_.clear();
     tviGrid_.clear(); tviGridWords_.clear();
@@ -718,7 +720,6 @@ void LiveDecoder::feedRtr(const uint8_t* frame, int64_t sourceFrame, const VbiGe
             continue;
         }
         const uint8_t* p = frame + size_t(l)*g_.lineBytes;
-        d8_.feed(p,l,tvLineOf(geo,l),sourceFrame,automatic || force == LineForce::TviT1, automatic || force == LineForce::TviT2);
         if (!automatic) continue;
         // Cheap gate on the burst. Once locked, retain gaps as symbols so
         // they cannot silently shorten a second.
@@ -841,7 +842,7 @@ void LiveDecoder::feedAt(const uint8_t* frame, int64_t sourceFrame)
     }
     if (!onyx_.reading()) bentFrame(out, frame);
     else if (!onyxPackets.empty() && (bentOn_ || bentBusy_)) bentClear();
-    std::lock_guard<std::mutex> lk(mu_);
+    std::unique_lock<std::mutex> lk(mu_);
     if (!wasCollectingOnyx && onyx_.collecting()) {
         onyxFrom_ = frames_;
         onyxSession_ = session_.size();
@@ -995,7 +996,21 @@ void LiveDecoder::feedAt(const uint8_t* frame, int64_t sourceFrame)
     if (rate_.size() > 50) rate_.erase(rate_.begin());
     rtrGeo.firstLine = g_.firstLine;
     feedRtr(frame,sourceFrame,rtrGeo);
-    auto rtr = d8_.labels(sourceFrame);
+    // Feed and query d8_ without holding mu_, so a background d8_.snapshot() never stalls the UI thread.
+    std::map<int, TviD8::Status> rtr;
+    if (TviD8::supported(rtrGeo)) {
+        const int nLines = std::min(rtrGeo.linesPerFrame, 64);
+        lk.unlock();
+        for (int l = 0; l < nLines; ++l) {
+            auto force = (LineForce)lineForce_[l].load();
+            bool automatic = force == LineForce::Auto && !manual_;
+            if (lineMode_[l] != kLiveLineAuto || (!automatic && force != LineForce::TviT1 && force != LineForce::TviT2)) continue;
+            const uint8_t* p = frame + size_t(l) * rtrGeo.lineBytes;
+            d8_.feed(p, l, tvLineOf(rtrGeo, l), sourceFrame, automatic || force == LineForce::TviT1, automatic || force == LineForce::TviT2);
+        }
+        rtr = d8_.labels(sourceFrame);
+        lk.lock();
+    }
     for (auto& kv : clockLabel_) {
         auto& seq = clockSeq_[kv.first];
         double good = 1. - std::count(seq.end()-25,seq.end(),'-')/25.;
@@ -3067,6 +3082,7 @@ void LiveDecoder::snapshot(LiveSnapshot& s, int page, bool listAllPages)
 
 bool LiveDecoder::record(const std::string& path, std::string& err, bool writeVbi)
 {
+    if (d8Thread_.joinable()) d8Thread_.join();
     std::lock_guard<std::mutex> lk(mu_);
     std::lock_guard<std::mutex> q(qmu_);
     if (rec_) { fclose(rec_); rec_ = nullptr; }
@@ -3098,6 +3114,7 @@ bool LiveDecoder::record(const std::string& path, std::string& err, bool writeVb
         return false;
     }
     d8_.reset();
+    d8Seen_ = 0; d8At_ = -1000000; d8Finds_.clear();
     clockSeq_.clear(); clockLabel_.clear(); clockFinds_.clear(); clockFrame_ = -1;
     recFrames_ = 0; recPath_ = path; recOn_ = true; t42Packets_ = 0;
     bentT42_ = 0;
@@ -3134,30 +3151,74 @@ std::vector<Find> LiveDecoder::finds()
 {
     std::vector<Find> out;
     BtCatalog bt;
-    TtDataPages td;
+    bool btMake = false, write = false;
     std::vector<BtWritten> written;
     std::string note;
-    bool write = false;
     int64_t now = -1;
+    TtDataPages td;
+    bool tdMake = false;
+    bool d8Run = false;
+    uint64_t d8Act = d8_.activity();
     {
         std::lock_guard<std::mutex> lk(mu_);
         out = tviFinds_;
         for (auto& x : clockFinds_) out.push_back(x.second);
-        bt = bt_;
         now = frames_;
-        td = td_;
-        written = btWritten_;
-        note = btNote_;
-        // the «Бизнес-Текст» files: again when 30 s passed and new data rows came
-        long rows = bt_.dataRows();
-        if (rows > btRows_ && (btFrames_ < 0 || frames_ - btFrames_ >= 25 * 30) && !btBusy_) {
-            write = true;
-            btFrames_ = frames_;
-            btRows_ = rows;
+        // «Бизнес-Текст»: only deep-copy bt_ when it has data and something changed (at most every 2 s, or right after writeFiles)
+        if (!bt_.empty()) {
+            const long rows = bt_.dataRows();
+            if (rows > btRows_ && (btFrames_ < 0 || frames_ - btFrames_ >= 25 * 30) && !btBusy_) {
+                write = true;
+                btFrames_ = frames_;
+                btRows_ = rows;
+            }
+            const uint64_t sig = (uint64_t)rows ^ ((uint64_t)bt_.dataPackets() * 2654435761ull) ^
+                                 ((uint64_t)bt_.lastFrame() * 40503ull) ^ (btWrittenRev_ * 11400714819323198485ull);
+            if (write || (sig != btFindsSig_ && (btFindsAt_ < 0 || frames_ - btFindsAt_ >= 25 * 2))) {
+                bt = bt_;
+                written = btWritten_;
+                note = btNote_;
+                btFindsSig_ = sig;
+                btFindsAt_ = frames_;
+                btMake = true;
+            }
+        }
+        // TtDataPages (Hamming 8/4 data pages): only copy when new data rows arrived (at most every 5 s)
+        if (td_.rowsSeen() != tdSeen_ && (tdAt_ < 0 || frames_ - tdAt_ >= 25 * 5)) {
+            td = td_;
+            tdSeen_ = td_.rowsSeen();
+            tdAt_ = frames_;
+            tdMake = true;
+        }
+        // RTR D8 / fT1: snapshot runs off the UI thread at most every 5 s when new packets/rows arrived
+        if (d8Act != d8Seen_ && !d8Busy_ && (d8At_ < 0 || frames_ - d8At_ >= 25 * 5)) {
+            d8Seen_ = d8Act;
+            d8At_ = frames_;
+            d8Run = true;
         }
     }
-    auto d = d8_.snapshot(path_join(filesDir(),"tv_d8_live"));
-    if (!d.d8Lines.empty()) addTviFinds(out,d,d.d8Lines);
+    if (d8Run) {
+        if (d8Thread_.joinable()) d8Thread_.join();
+        d8Busy_ = true;
+        std::string dir = path_join(filesDir(), "tv_d8_live");
+        d8Thread_ = std::thread([this, dir] {
+            lowPriority(true);
+            std::vector<Find> v;
+            try {
+                auto d = d8_.snapshot(dir);
+                if (!d.d8Lines.empty()) addTviFinds(v, d, d.d8Lines);
+            } catch (...) {}
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                d8Finds_ = std::move(v);
+            }
+            d8Busy_ = false;
+        });
+    }
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        out.insert(out.end(), d8Finds_.begin(), d8Finds_.end());
+    }
     if (write) {
         if (btThread_.joinable()) btThread_.join();
         btBusy_ = true;
@@ -3170,12 +3231,31 @@ std::vector<Find> LiveDecoder::finds()
                 std::lock_guard<std::mutex> lk(mu_);
                 btWritten_ = w;
                 btNote_ = n;
+                btWrittenRev_++;
             }
             btBusy_ = false;
         });
     }
-    addBtFinds(out, bt, "teletext lines", written, note, now);
-    addTtDataFinds(out, td, "teletext lines");
+    if (btMake) {
+        std::vector<Find> v;
+        addBtFinds(v, bt, "teletext lines", written, note, now);
+        std::lock_guard<std::mutex> lk(mu_);
+        btFinds_ = std::move(v);
+    }
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        out.insert(out.end(), btFinds_.begin(), btFinds_.end());
+    }
+    if (tdMake) {
+        std::vector<Find> v;
+        addTtDataFinds(v, td, "teletext lines");
+        std::lock_guard<std::mutex> lk(mu_);
+        tdFinds_ = std::move(v);
+    }
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        out.insert(out.end(), tdFinds_.begin(), tdFinds_.end());
+    }
     // telesoftware: made again when new blocks came (at most every 5 s), the files written then
     std::vector<TsProgram> ts;
     bool tsWrite = false;

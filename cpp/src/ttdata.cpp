@@ -40,9 +40,12 @@ void TtDataPages::packet(const uint8_t* p)
     }
     int m = a & 7, row = (a >> 3) | (b << 1);
     if (row == 0) {
-        // a transmission that brought no data rows is not kept
-        if (open_[m] >= 0 && open_[m] == (int)tx_.size() - 1 && tx_.back().rows.empty()) tx_.pop_back();
-        open_[m] = -1;
+        // commit the previous transmission of this magazine only if it actually carried data rows
+        if (open_[m]) {
+            if (!cur_[m].rows.empty() && tx_.size() < 50000) tx_.push_back(std::move(cur_[m]));
+            cur_[m] = Tx{};
+            open_[m] = false;
+        }
         int u = ham::dec[p[2]], t = ham::dec[p[3]];
         if (u < 0 || t < 0 || u > 9 || t > 9) return;
         int s[4];
@@ -53,29 +56,31 @@ void TtDataPages::packet(const uint8_t* p)
         x.sub = s[0] < 0 || s[1] < 0 || s[2] < 0 || s[3] < 0 ? -1 : s[0] | (s[1] & 7) << 4 | s[2] << 8 | (s[3] & 3) << 12;
         x.inhibit = c >= 0 && (c & 8);
         for (int k = 10; k < 42; k++) x.header += (char)((p[k] & 0x7F) >= 0x20 && (p[k] & 0x7F) < 0x7F ? p[k] & 0x7F : ' ');
-        if (tx_.size() >= 50000) return;   // a day of live capture is far below this
-        tx_.push_back(std::move(x));
-        open_[m] = (int)tx_.size() - 1;
+        cur_[m] = std::move(x);
+        open_[m] = true;
         return;
     }
-    if (row > 24 || open_[m] < 0) return;
-    tx_[open_[m]].sent++;
+    if (row > 24 || !open_[m]) return;
+    cur_[m].sent++;
     // a data row: (nearly) every byte that is not padding is a codeword. Text pages have far fewer: of the
     // 7-bit characters with odd parity only 16 are codewords
     int np = 0, c = codewords(p + 2, 40, &np);
     if (c < 8 || c * 10 < np * 8) return;
-    auto& r = tx_[open_[m]].rows;
-    if (!r.count(row)) r[row].assign(p + 2, p + 42);
+    auto& r = cur_[m].rows;
+    if (!r.count(row)) { r[row].assign(p + 2, p + 42); rowsSeen_++; }
 }
 
 std::vector<TtDataPage> TtDataPages::pages() const
 {
     std::map<std::pair<int, int>, std::vector<const Tx*>> by;
-    for (auto& t : tx_)
+    auto consider = [&](const Tx& t) {
         // most rows of the page are data, three of them in rows 1-20: the «Бизнес-Текст» catalogue (600-602)
         // has only rows 21-23 in Hamming 8/4 among 8-bit rows, and it is read by biznestext.cpp
         if (t.sub >= 0 && (int)t.rows.size() * 2 >= t.sent && std::count_if(t.rows.begin(), t.rows.end(), [](auto& r) { return r.first <= 20; }) >= 3)
             by[{t.page, t.sub}].push_back(&t);
+    };
+    for (auto& t : tx_) consider(t);
+    for (int m = 0; m < 8; m++) if (open_[m] && !cur_[m].rows.empty()) consider(cur_[m]);
     std::vector<TtDataPage> out;
     for (auto& kv : by) {
         TtDataPage d;

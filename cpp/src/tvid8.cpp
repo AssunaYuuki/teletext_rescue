@@ -70,6 +70,7 @@ void TviD8::reset()
     files_.clear(); lines_.clear(); log_.clear(); slowLog_.clear(); path_.clear();
     slowFrames_.clear();slowSaved_.clear();slowDone_=0;
     blockCount_ = count_ = slowCount_ = written_ = slowWritten_ = 0;
+    activity_.store(0, std::memory_order_relaxed);
 }
 
 static std::string slowBits(const uint8_t* p)
@@ -133,6 +134,7 @@ void TviD8::feed(const uint8_t* p, int row, int tv, int64_t frame, bool allow1, 
             }
             if (slowLog_.size() < 16*1024*1024) slowLog_ += l.slowPending;
             slowCount_ += l.slow == 3 ? 3 : 1;
+            activity_.fetch_add(1, std::memory_order_relaxed);
             l.slowPending.clear();
         }
         return;
@@ -200,6 +202,7 @@ void TviD8::accept(const Packet& a, int tv, int64_t frame)
 {
     int id = 0xd80000 | (a[1]<<8) | a[2], addr = a[3] | (a[4]<<8);
     ++count_;
+    activity_.fetch_add(1, std::memory_order_relaxed);
     if (log_.size() < 32*1024*1024) {
         log_ += fmt("%lld;%d;%06X;%d;", (long long)frame,tv,id,addr);
         for (auto c : a) { log_ += "0123456789ABCDEF"[c>>4]; log_ += "0123456789ABCDEF"[c&15]; }

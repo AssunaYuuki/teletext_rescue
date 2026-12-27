@@ -2,6 +2,7 @@
 #include "tvinform.h"
 #include "vbifile.h"
 #include <array>
+#include <atomic>
 #include <map>
 #include <mutex>
 #include <deque>
@@ -18,6 +19,7 @@ public:
     bool loadLog(const std::string& path);
     void feed(const uint8_t* p, int row, int tv, int64_t frame, bool allow1, bool allow2);
     TviStream snapshot(const std::string& parent);
+    uint64_t activity() const { return activity_.load(std::memory_order_relaxed); }
     struct Status { std::string name; int packets; double good; };
     std::map<int, Status> labels(int64_t now);
 private:
@@ -56,6 +58,7 @@ private:
     void slowRow(int64_t frame,int tv,const char* bits);
     void slowFiles(TviStream& s);
     size_t blockCount_=0, count_=0, slowCount_=0;
+    std::atomic<uint64_t> activity_{0};
     std::string path_, log_, slowLog_;
     size_t written_=0, slowWritten_=0;
     void accept(const Packet& a, int tv, int64_t frame);

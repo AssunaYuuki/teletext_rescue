@@ -201,18 +201,32 @@ void TviD8::slowFiles(TviStream& s)
                 for (const auto& [k, obs] : blkObs) {
                     const Word *bestA=nullptr,*bestB=nullptr,*bestC=nullptr,*bestD=nullptr;
                     bool ok4 = false;
+                    // Deduplicate (A,B) and (C,D) pairs so repeated copies do not cause O(N^2) CRC checks
+                    std::vector<std::pair<const Word*, const Word*>> abPairs, cdPairs;
+                    for (const auto& o : obs) {
+                        if (o.a && o.b) {
+                            bool dup = false;
+                            for (const auto& p : abPairs) if (*p.first == *o.a && *p.second == *o.b) { dup = true; break; }
+                            if (!dup && abPairs.size() < 16) abPairs.push_back({o.a, o.b});
+                        }
+                        if (o.c && o.d) {
+                            bool dup = false;
+                            for (const auto& p : cdPairs) if (*p.first == *o.c && *p.second == *o.d) { dup = true; break; }
+                            if (!dup && cdPairs.size() < 16) cdPairs.push_back({o.c, o.d});
+                        }
+                    }
                     // Check if any (A,B,C,D) combination for block k passes IEEE CRC-32
-                    for (const auto& o1 : obs) if (o1.a && o1.b) {
-                        for (const auto& o2 : obs) if (o2.c && o2.d) {
+                    for (const auto& p1 : abPairs) {
+                        for (const auto& p2 : cdPairs) {
                             uint8_t raw[32];
-                            memcpy(raw, o1.a->data()+1, 9);
-                            memcpy(raw+9, o1.b->data()+1, 9);
-                            memcpy(raw+18, o2.c->data()+1, 9);
-                            memcpy(raw+27, o2.d->data()+1, 5);
-                            uint32_t stored = uint32_t((*o2.d)[6]) | (uint32_t((*o2.d)[7])<<8) |
-                                              (uint32_t((*o2.d)[8])<<16) | (uint32_t((*o2.d)[9])<<24);
+                            memcpy(raw, p1.first->data()+1, 9);
+                            memcpy(raw+9, p1.second->data()+1, 9);
+                            memcpy(raw+18, p2.first->data()+1, 9);
+                            memcpy(raw+27, p2.second->data()+1, 5);
+                            uint32_t stored = uint32_t((*p2.second)[6]) | (uint32_t((*p2.second)[7])<<8) |
+                                              (uint32_t((*p2.second)[8])<<16) | (uint32_t((*p2.second)[9])<<24);
                             if (ft1Crc32(raw, 32) == stored) {
-                                bestA=o1.a; bestB=o1.b; bestC=o2.c; bestD=o2.d; ok4=true; break;
+                                bestA=p1.first; bestB=p1.second; bestC=p2.first; bestD=p2.second; ok4=true; break;
                             }
                         }
                         if (ok4) break;

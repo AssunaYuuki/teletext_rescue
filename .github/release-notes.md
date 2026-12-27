@@ -1,5 +1,17 @@
-**Windows 10/11:** `TeletextRescue-Setup-v1.8.1.exe` (64-bit) or `TeletextRescue-Setup-v1.8.1-x86.exe` (32-bit). Portable builds are available in `TeletextRescue-windows-x64.zip` and `TeletextRescue-windows-x86.zip`.
+**Windows 10/11:** `TeletextRescue-Setup-v1.8.2.exe` (64-bit) or `TeletextRescue-Setup-v1.8.2-x86.exe` (32-bit). Portable builds are available in `TeletextRescue-windows-x64.zip` and `TeletextRescue-windows-x86.zip`.
 **Linux** (x86_64, ARM64, x86) and **macOS** (Apple Silicon and Intel in one app): the program with windows (`TeletextRescue`, `Teletext Rescue.app`) and `trcli`. On macOS the first time: right click → Open, or `xattr -dr com.apple.quarantine "Teletext Rescue.app" trcli`.
+
+### What is new in 1.8.2
+
+- **Better Reading of Worn NABTS & 525-line WST Recordings (PR #15, thanks @caiser01)**:
+  - **MLSE line reading**: fixed last character of a row on both CPU and OpenCL (`legacy/src/mlse.cpp` & `mlse.cpp`), automatic per-capture bit-clock measurement (`bitClock`, up to ±0.3%), whole-bit channel window alignment (`bestPlace`), 4-bit ringing tail model (`viterbiTail`), reading 3 bits past packet end, and per-byte sureness estimation (`softBytes`).
+  - **NABTS**: keeps lines with single-bit prefix errors (`hamNear`), re-decides group & record headers among Hamming 8/4 codewords (`nabtsCode`), re-reads failed-parity text packets with alternative channel spans, and votes record copies by per-byte sureness.
+  - **525-line WST**: votes page row copies by per-byte sureness (`nabts/pagebuild.cpp`).
+  - Added standalone `tools/refinetest` to verify OpenCL vs CPU byte re-decision agreement; bumped cache `kVersion` to `59`.
+- **Long Live Recording Stability & Memory Fixes (`live.cpp`, `ttdata.cpp`, `tvid8.cpp`)**:
+  - Fixed periodic 1-second UI freezes and sawtooth RAM spikes after ~10+ minutes of live recording.
+  - Fixed `TtDataPages::packet` accumulating up to 50,000 empty text-page headers across interleaved magazines and being deep-copied on the UI thread every 1–2 seconds; added caching/throttling for `tdFinds_` and `btFinds_`.
+  - Moved periodic `TviD8::snapshot()` (RTR D8 / fT1) off the UI thread into a background thread (`d8Thread_`, throttled to every 5 s), released `mu_` around `d8_.feed()`/`d8_.labels()`, and deduplicated `(A,B)`/`(C,D)` pairs before CRC-32 checks in `rtr_ft1.inc`.
 
 ### What is new in 1.8.1
 

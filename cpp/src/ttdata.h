@@ -25,11 +25,14 @@ class TtDataPages {
 public:
     void packet(const uint8_t* p);       // every teletext packet (42 bytes) in order
     std::vector<TtDataPage> pages() const;
-    bool empty() const { return tx_.empty(); }
+    bool empty() const { return rowsSeen_ == 0; }
+    size_t rowsSeen() const { return rowsSeen_; }
 private:
-    struct Tx { int page, sub; bool inhibit; std::string header; std::map<int, std::vector<uint8_t>> rows; int sent = 0; };
+    struct Tx { int page = 0, sub = 0; bool inhibit = false; std::string header; std::map<int, std::vector<uint8_t>> rows; int sent = 0; };
     std::vector<Tx> tx_;
-    int open_[9] = {-1, -1, -1, -1, -1, -1, -1, -1, -1};   // per magazine: index in tx_
+    Tx cur_[8];                          // in-progress transmission per magazine (committed only if it carries data rows)
+    bool open_[8] = {};
+    size_t rowsSeen_ = 0;
 };
 
 TtDataPages ttDataPagesOf(const std::string& t42);
