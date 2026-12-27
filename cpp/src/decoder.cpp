@@ -1228,13 +1228,27 @@ bool decodeFile(const std::string& path, const DecodeOptions& opt, DecodeResult&
         if (format != VbiFormat::Unknown) formatLog += std::string("layout named by the recording (.info): ") + formatKey(format) + "\n";
     }
     const bool autoFormat = format == VbiFormat::Unknown;   // neither set by hand nor named by the recording
+    if (autoFormat) {
+        // 16-bit samples and rows that stay alike from frame to frame name a TBC layout by themselves: neither captions
+        // nor teletext are needed for it (NBC Teletext of May 1983, NABTS and no captions: 16-bit TBC read as
+        // cx23885-pal and as tbc-full, none of its pages found)
+        std::error_code ec;
+        const uintmax_t size = std::filesystem::file_size(std::filesystem::u8path(path), ec);
+        std::string why;
+        const auto left = formatsBySamples(path, candidateFormats(ec ? 0 : (int64_t)size), &why);
+        if (left.size() == 1 && formatGeometry(left[0]).fmt == 1) {
+            format = left[0];
+            formatLog += why + "taking " + formatKey(format) + "\n";
+        }
+    }
     if (format == VbiFormat::Unknown) {
         // several chips share frame sizes (e.g. 1440 x 24 and 720 x 48 bytes),
         // so let the signal decide
         FILE* f = _wfopen(widen(path).c_str(), L"rb");
         int64_t size = 0;
         if (f) { _fseeki64(f, 0, SEEK_END); size = _ftelli64(f); fclose(f); }
-        auto cands = candidateFormats(size);
+        const auto bySize = candidateFormats(size);
+        auto cands = formatsBySamples(path, bySize, &formatLog);
         auto probeCpu = makeCpuSlicer(opt.threads);
         // the capture notes name the field rate: 25 Hz = 625 lines, 30 Hz = 525 lines
         bool want625 = notes.find("@25") != std::string::npos || notes.find("PAL") != std::string::npos ||
@@ -1248,10 +1262,16 @@ bool decodeFile(const std::string& path, const DecodeOptions& opt, DecodeResult&
         }
         bool want525 = notes.find("@30") != std::string::npos || notes.find("@29") != std::string::npos ||
                        notes.find("NTSC") != std::string::npos;
+        // the rows ruled every 625-line layout of the file size out: none of the searches for one below, which NABTS lines
+        // pass by chance (NBC Teletext of October 1983 and CBS ExtraVision of June 1986: "fТ3 headers" on 5-6 lines)
+        auto pal8 = [](const std::vector<VbiFormat>& v) {
+            return std::any_of(v.begin(), v.end(), [](VbiFormat c) { return formatGeometry(c).pal && formatGeometry(c).fmt == 0; });
+        };
+        if (!want625 && pal8(bySize) && !pal8(cands)) want525 = true;
         if (want625 != want525) {
             std::vector<VbiFormat> keep;
             for (VbiFormat c : cands) if (formatGeometry(c).pal == want625) keep.push_back(c);
-            if (!keep.empty()) { cands = keep; formatLog += std::string("capture notes: ") + (want625 ? "625 lines, 25 Hz" : "525 lines, 30 Hz") + "\n"; }
+            if (!keep.empty()) { cands = keep; formatLog += std::string(notes.empty() ? "" : "capture notes: ") + (want625 ? "625 lines, 25 Hz" : "525 lines, 30 Hz") + "\n"; }
         }
         double best = -1, bestPal = -1;
         VbiFormat pal = VbiFormat::Unknown;

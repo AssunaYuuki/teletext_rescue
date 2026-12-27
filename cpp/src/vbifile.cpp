@@ -8,6 +8,7 @@
 #endif
 #include <algorithm>
 #include <map>
+#include <cstdlib>
 #include <cstring>
 
 namespace {
@@ -118,6 +119,135 @@ std::vector<VbiFormat> candidateFormats(int64_t size)
         // allow a trailing partial frame (captures stopped mid-frame)
         if (size >= g.fileFrameBytes() && (size % g.fileFrameBytes()) % g.lineBytes == 0) out.push_back(i.f);
     }
+    return out;
+}
+
+// 2 = 16-bit little-endian samples, 1 = 8-bit ones, 0 = cannot tell
+static int sampleBytes(FILE* f, int64_t size, double rough[2])
+{
+    const int places = 40, len = 16384;
+    std::vector<uint8_t> b(len);
+    double sum[2] = {0, 0};
+    int64_t n = 0;
+    for (int k = 0; k < places; k++) {
+        const int64_t at = size / places * k & ~(int64_t)1;
+        _fseeki64(f, at, SEEK_SET);
+        const int got = (int)fread(b.data(), 1, b.size(), f);
+        for (int i = 0; i + 3 < got; i += 2) {
+            sum[0] += std::abs(b[i + 2] - b[i]);
+            sum[1] += std::abs(b[i + 3] - b[i + 1]);
+            n++;
+        }
+    }
+    if (!n) return 0;
+    rough[0] = sum[0] / n;
+    rough[1] = sum[1] / n;
+    if (rough[0] > 20 && rough[0] > rough[1] * 3) return 2;
+    if (rough[0] > 0.2 && rough[0] < rough[1] * 1.5 && rough[1] < rough[0] * 1.5) return 1;
+    return 0;
+}
+
+// How much of what tells the stored rows apart (their level and how busy they are) is the row's place in the frame:
+// near 1 in the right frame length, near 0 in a wrong one, where every row wanders over all the lines. -1 = too short.
+static double rowSteadiness(FILE* f, int64_t size, const VbiGeometry& g)
+{
+    const int64_t fb = g.fileFrameBytes(), frames = fb > 0 ? size / fb : 0;
+    const int rows = (int)(fb / std::max(1, g.lineBytes)), n = (int)std::min<int64_t>(frames, 48);
+    if (n < 8) return -1;
+    std::vector<uint8_t> b((size_t)fb);
+    std::vector<double> s1(rows * 2), s2(rows * 2);
+    int got = 0;
+    for (int i = 0; i < n; i++) {
+        // uneven steps: an even one could be a whole number of the true frames too
+        const int64_t k = std::min<int64_t>(frames - 1, frames * i / n + (frames > n * 20 ? i * 5 % 17 : 0));
+        _fseeki64(f, k * fb, SEEK_SET);
+        if (fread(b.data(), 1, b.size(), f) != b.size()) continue;
+        got++;
+        for (int r = 0; r < rows; r++) {
+            const uint8_t* p = &b[(size_t)r * g.lineBytes];
+            double level = 0, busy = 0;
+            for (int x = 3; x < g.lineBytes; x += 2) {
+                level += p[x];
+                busy += std::abs(p[x] - p[x - 2]);
+            }
+            const double v[2] = {level / g.samplesPerLine, busy / g.samplesPerLine};
+            for (int q = 0; q < 2; q++) { s1[r * 2 + q] += v[q]; s2[r * 2 + q] += v[q] * v[q]; }
+        }
+    }
+    if (got < 8) return -1;
+    double best = 0;
+    for (int q = 0; q < 2; q++) {
+        double all1 = 0, all2 = 0, within = 0;
+        for (int r = 0; r < rows; r++) {
+            const double a = s1[r * 2 + q], c = s2[r * 2 + q];
+            all1 += a;
+            all2 += c;
+            within += c - a * a / got;
+        }
+        const double total = all2 - all1 * all1 / ((double)rows * got);
+        if (total > 1e-6 * rows * got) best = std::max(best, 1 - within / total);
+    }
+    return best;
+}
+
+std::vector<VbiFormat> formatsBySamples(const std::string& path, const std::vector<VbiFormat>& cands, std::string* why)
+{
+    if (cands.size() < 2) return cands;
+    FILE* f = _wfopen(widen(path).c_str(), L"rb");
+    if (!f) return cands;
+    _fseeki64(f, 0, SEEK_END);
+    const int64_t size = _ftelli64(f);
+    std::vector<VbiFormat> out;
+    double rough[2] = {0, 0};
+    const int bytes = sampleBytes(f, size, rough);
+    for (VbiFormat c : cands)
+        if (!bytes || formatGeometry(c).fmt == bytes - 1) out.push_back(c);
+    if (out.empty()) { fclose(f); return cands; }
+    char b[200];
+    if (why && out.size() < cands.size()) {
+        snprintf(b, sizeof b, "%s samples (neighbours differ by %.1f in the even bytes, %.1f in the odd ones)\n",
+                 bytes == 2 ? "16-bit" : "8-bit", rough[0], rough[1]);
+        *why += b;
+    }
+    if (bytes == 2 && out.size() > 1) {
+        double best = -1, second = -1;
+        VbiFormat pick = out[0];
+        for (VbiFormat c : out) {
+            const double s = rowSteadiness(f, size, formatGeometry(c));
+            if (why) { snprintf(b, sizeof b, "format candidate %s: rows alike from frame to frame %.2f\n", formatKey(c), s); *why += b; }
+            if (s > best) { second = best; best = s; pick = c; }
+            else second = std::max(second, s);
+        }
+        if (best >= 0.3 && best >= second + 0.15) out = {pick};
+    } else if (bytes == 1 && out.size() > 1) {
+        // 8-bit layouts: one that is a multiple of the true one (1440 x 36 rows over 1440 x 12 a field) keeps the rows
+        // alike too, so more than one may stay; those that let them wander go
+        std::vector<double> frame, field;
+        double best = -1;
+        for (VbiFormat c : out) {
+            VbiGeometry g = formatGeometry(c);
+            frame.push_back(rowSteadiness(f, size, g));
+            g.linesPerFrame /= 2;
+            field.push_back(rowSteadiness(f, size, g));
+            best = std::max(best, frame.back());
+        }
+        std::vector<VbiFormat> keep;
+        for (size_t i = 0; i < out.size() && best >= 0.6; i++) {
+            bool drop = frame[i] < best * 0.5;
+            // the lines of one field, repeated by the other: they tell 12 lines a field from 18
+            for (size_t k = 0; k < out.size() && !drop; k++)
+                drop = formatGeometry(out[k]).lineBytes == formatGeometry(out[i]).lineBytes && field[k] >= 0.5 &&
+                       field[k] >= field[i] + 0.25 && frame[k] >= frame[i] - 0.1;
+            if (!drop) { keep.push_back(out[i]); continue; }
+            if (why) {
+                snprintf(b, sizeof b, "not %s: rows alike from frame to frame %.2f, from field to field %.2f (the best layout %.2f)\n",
+                         formatKey(out[i]), frame[i], field[i], best);
+                *why += b;
+            }
+        }
+        if (!keep.empty()) out = keep;
+    }
+    fclose(f);
     return out;
 }
 
