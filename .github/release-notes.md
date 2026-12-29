@@ -1,5 +1,13 @@
-**Windows 10/11:** `TeletextRescue-Setup-v1.8.2.exe` (64-bit) or `TeletextRescue-Setup-v1.8.2-x86.exe` (32-bit). Portable builds are available in `TeletextRescue-windows-x64.zip` and `TeletextRescue-windows-x86.zip`.
+**Windows 10/11:** `TeletextRescue-Setup-v1.8.3.exe` (64-bit) or `TeletextRescue-Setup-v1.8.3-x86.exe` (32-bit). Portable builds are available in `TeletextRescue-windows-x64.zip` and `TeletextRescue-windows-x86.zip`.
 **Linux** (x86_64, ARM64, x86) and **macOS** (Apple Silicon and Intel in one app): the program with windows (`TeletextRescue`, `Teletext Rescue.app`) and `trcli`. On macOS the first time: right click → Open, or `xattr -dr com.apple.quarantine "Teletext Rescue.app" trcli`.
+
+### What is new in 1.8.3
+
+- **Major NABTS & 525-line WST Decoding Improvements on Worn Tapes (PR #16, thanks @caiser01)**:
+  - **Capture layout detection (`vbifile.cpp`)**: chooses the capture layout from sample values and row alignment across frames as well as file size, telling 8-bit and 16-bit captures apart and rejecting misaligned layouts (fixes NTSC tapes with NABTS and no captions being misopened as PAL or full-field TBC).
+  - **MLSE & NABTS reading (`fastmlse.cpp`, `mlse.cpp`, `decoder.cpp`)**: retries lines rejected on the first pass with a per-line fitted channel (`fdIsNabts`), learns and removes bit-pattern-dependent nonlinear tape distortion (up to 6 bits back) on both CPU and GPU paths, and accounts for correlated noise across the three reads of a bit — recovering previously lost NABTS lines and cutting misread bytes by 58–68% on worn EP/SLP recordings (also benefiting 5.7 Mbit/s 525-line WST).
+  - **NABTS page assembly & drawing (`nabts/nabts.cpp`)**: keeps different pages sent under a reused page number as separate editions, votes up to 64 copies without letting a lone intact copy override a majority, skips commands/controls with bad parity, and draws closer to the standard (`INCREMENTAL LINE`, `POLYGON`, underline, transparent controls, unclamped coordinates).
+  - Bumped cache `kVersion` to `61` so saved results are re-decoded automatically on first opening.
 
 ### What is new in 1.8.2
 
