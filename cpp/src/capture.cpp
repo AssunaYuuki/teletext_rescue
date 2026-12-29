@@ -786,8 +786,9 @@ bool Capture::openFile(const std::string& path, std::string& err, VbiFormat forc
     if (fm == VbiFormat::Unknown) {
         int64_t size = 0;
         if (FILE* f = _wfopen(widen(path).c_str(), L"rb")) { _fseeki64(f, 0, SEEK_END); size = _ftelli64(f); fclose(f); }
-        auto cands = candidateFormats(size);
-        if (cands.size() > 1) {
+        auto cands = formatsBySamples(path, candidateFormats(size));
+        if (cands.size() == 1) fm = cands[0];
+        else if (cands.size() > 1) {
             VbiFormat lf = legacyDetectFormat(path);
             if (std::find(cands.begin(), cands.end(), lf) != cands.end()) fm = lf;
             else for (VbiFormat c : cands) if (size % formatGeometry(c).fileFrameBytes() == 0) { fm = c; break; }

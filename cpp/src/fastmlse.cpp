@@ -209,12 +209,15 @@ double median(std::vector<double> v)
 // that may be whole bits off, with the main response of the channel in the last tap and what follows it cut off. The
 // address still reads, the text does not. So start-up is repeated with the window moved by whole bits; the place that
 // explains the lines clearly better is taken. read(decoder, line, from, to) gives a result with good, off and met.
+// blind: where start-up found no packets at all, the places around the usual one, a bit after the edge, are tried; only for
+// a kind whose check tells packets from anything else.
 template <class Decoder, class Read>
 void bestPlace(std::unique_ptr<Decoder>& dec, const std::function<std::unique_ptr<Decoder>()>& make, Read read,
-               const std::vector<LineSig>& lines, double spb, int threads, std::vector<double>& rel, std::vector<double>& mets)
+               const std::vector<LineSig>& lines, double spb, int threads, std::vector<double>& rel, std::vector<double>& mets, bool blind)
 {
-    if (rel.size() < 5 || lines.empty()) return;
-    const double d0 = median(rel);
+    const bool none = rel.size() < 5;
+    if (lines.empty() || (none && !blind)) return;
+    const double d0 = none ? spb : median(rel);
     struct Try { std::unique_ptr<Decoder> dec; std::vector<double> rel, mets; };
     std::vector<Try> tries(7);   // -3 .. +3 bits; the middle one is the place found, on the same lines
     parallelFor(tries.size(), threads, [&](size_t k) {
@@ -229,9 +232,9 @@ void bestPlace(std::unique_ptr<Decoder>& dec, const std::function<std::unique_pt
     size_t best = 3;
     for (size_t k = 0; k < tries.size(); k++)
         if (tries[k].rel.size() >= 5 && tries[k].rel.size() * 10 >= tries[3].rel.size() * 9 &&
-            median(tries[k].mets) < .95 * (tries[3].rel.size() < 5 ? median(mets) : median(tries[3].mets)) &&
+            median(tries[k].mets) < .95 * (tries[3].rel.size() < 5 ? none ? 1e300 : median(mets) : median(tries[3].mets)) &&
             (best == 3 || median(tries[k].mets) < median(tries[best].mets))) best = k;
-    if (best == 3) return;
+    if (best == 3 && (!none || tries[3].rel.size() < 5)) return;
     dec = std::move(tries[best].dec);
     rel = std::move(tries[best].rel);
     mets = std::move(tries[best].mets);
@@ -294,12 +297,57 @@ bool textStart(VbiFile& vf, const FastLineJob& j, const mlse::Model& model, int 
     return true;
 }
 
+// Engine::bend for a line of teletext, learnt on lines from the whole recording: read, the misfit of each bit pattern
+// taken, read again with it. d0: where the packet starts from the edge; take: the line as the caller finds it. What it
+// explained of the misfit; 0: too few packets. In between the noise left by the table is measured and the reads made even
+// by it (Engine::whiten). (Pages that NBC sent unchanged from December 1983 to January 1984, on four tapes that check each
+// other: of the bytes read wrong with a table of 3 bits before and as many after, 6 before leave 63 .. 82 %, the even
+// reads as well 32 .. 42 %.)
+double learnBend(VbiFile& vf, const FastLineJob& j, mlse::Engine& eng, double d0, int threads,
+                 const std::function<void(const uint8_t*, LineSig&)>& take)
+{
+    if (!strchr("NWS", j.kind) || !eng.hasPrior()) return 0;   // the others have no check that tells a packet from noise
+    const VbiGeometry& g = vf.geom();
+    const double spb = eng.M.spb;
+    const int64_t n = std::min<int64_t>(g.frames, 800);
+    std::vector<LineSig> lines;
+    std::vector<uint8_t> buf;
+    for (int64_t k = 0; k < n; k++) {
+        LineSig s;
+        if (vf.read(k * g.frames / n, 1, buf) < 1) break;
+        take(&buf[(size_t)j.index * g.lineBytes], s);
+        if (s.ok) lines.push_back(std::move(s));
+    }
+    double share = 0, told = 0;
+    for (int round = 0; round < 7; round++) {
+        std::vector<mlse::Result> rs(lines.size());
+        parallelFor(lines.size(), threads, [&](size_t i) {
+            const LineSig& s = lines[i];
+            const double c = s.edge + d0;
+            rs[i] = eng.decode(s.y.data(), (int)s.y.size(), c - 1.5 * spb, c + 1.5 * spb, spb / 16);
+        });
+        mlse::Engine::BendSums sums;
+        int good = 0;
+        for (size_t i = 0; i < lines.size(); i++)
+            if (rs[i].good) { eng.measureBend(lines[i].y.data(), (int)lines[i].y.size(), rs[i], sums); good++; }
+        if (good < 60) { eng.bend.clear(); eng.white.clear(); return told; }
+        if (round == 3) {   // the noise is known now: the reads are made even by it, and the table begins again for them
+            eng.whiten(sums);
+            eng.bend.clear();
+            continue;
+        }
+        eng.bend = mlse::Engine::bendOf(sums, &share);
+        if (round < 3) told = share;
+    }
+    return told;
+}
+
 // The same MLSE on the GPU: the original engine's MlseBatch (legacy/src/mlse.cpp, the code mlse.cpp was ported
 // from) reads thousands of lines at once. Its search window is one for all lines, so each line is moved to put its
 // expected start at the same place first. Returns false when the GPU is not there (the processor reads instead).
 bool secondPassGpu(VbiFile& vf, const FastLineJob& j, double spb, std::atomic<bool>* cancel,
                    const std::function<void(double)>& progress, size_t jn, size_t jobsN, int threads,
-                   std::vector<FastPacket>& pk, size_t& lines, size_t& good, size_t& kept, bool& noPrior)
+                   std::vector<FastPacket>& pk, size_t& lines, size_t& good, size_t& kept, bool& noPrior, double& bend)
 {
     const VbiGeometry& g = vf.geom();
     const int64_t frames = g.frames;
@@ -329,7 +377,7 @@ bool secondPassGpu(VbiFile& vf, const FastLineJob& j, double spb, std::atomic<bo
     if (strchr("NWS", j.kind))
         bestPlace<legacy::MlseDecoder>(learner, [&] { return std::make_unique<legacy::MlseDecoder>(lm); },
                                        [&](legacy::MlseDecoder& d, const LineSig& l, double lo, double hi) { return d.decode(l.y.data(), g.validSamples, lo, hi, spb / 5); },
-                                       seen, spb, threads, rel, mets);
+                                       seen, spb, threads, rel, mets, j.kind == 'N');
     std::unique_ptr<mlse::Engine> found;
     const bool text = textStart(vf, j, m, threads, rel, mets, found);
     if (text) { learner->prior = found->channel(); learner->n = found->learned(); }   // the same layout
@@ -343,6 +391,8 @@ bool secondPassGpu(VbiFile& vf, const FastLineJob& j, double spb, std::atomic<bo
     last.parity = text;
     legacy::MlseBatch bd(bare, learn.prior, learn.n, true, lp);
     if (!bd.on_gpu()) return false;
+    last.start(learn.prior, learn.n);
+    bend = learnBend(vf, j, last, d0, threads, [&](const uint8_t* p, LineSig& l) { getLine(p, g, l); });
     const int n = g.validSamples;
     const double A = 2 * spb + 8;   // where every line's expected start is put
     const int64_t chunk = std::max<int64_t>(64, (int64_t)bd.batch());
@@ -506,6 +556,36 @@ bool fdIsWst(VbiFile& vf, int index)
     return tried >= 20 && good * 2 > tried;   // by chance one line of 256
 }
 
+bool fdIsNabts(VbiFile& vf, int index)
+{
+    const VbiGeometry& g = vf.geom();
+    if (g.pal) return false;
+    FastLineJob j;
+    j.kind = 'N';
+    const double spb = g.lineSamples / g.fastRate;
+    const mlse::Model model = modelFor(j, spb);
+    std::vector<uint8_t> buf;
+    std::vector<LineSig> lines;
+    const int64_t n = std::min<int64_t>(200, g.frames);
+    for (int64_t k = 0; k < n; k++) {   // over the whole recording, not in its order: a worn stretch must not decide
+        if (vf.read((k * 77 % n) * g.frames / n, 1, buf) < 1) continue;
+        LineSig s;
+        getLine(&buf[(size_t)index * g.lineBytes], g, s);
+        if (s.ok) lines.push_back(std::move(s));
+    }
+    if (lines.size() < 20) return false;
+    // a search over all the places at once may learn the channel on a wrong one and find next to nothing (NBC 1983-12-09:
+    // 3 lines of 200, 43 from the right place)
+    std::vector<int> good(5, 0);
+    parallelFor(good.size(), 0, [&](size_t p) {
+        mlse::Engine eng(model);
+        for (auto& s : lines)
+            good[p] += eng.decodeLearn(s.y.data(), (int)s.y.size(), s.edge + ((int)p - 1.6) * spb, s.edge + ((int)p - .4) * spb, spb / 5).good;
+    });
+    const int best = *std::max_element(good.begin(), good.end());
+    return best >= 5 && best * 10 > (int)lines.size();
+}
+
 std::vector<FastPacket> fdSecondPass(VbiFile& vf, const std::vector<FastLineJob>& jobs, int threads, std::atomic<bool>* cancel,
                                      const std::function<void(double)>& progress, const std::function<void(const std::string&)>& note,
                                      std::vector<std::pair<int, int>>* rejected, bool gpu)
@@ -528,9 +608,10 @@ std::vector<FastPacket> fdSecondPass(VbiFile& vf, const std::vector<FastLineJob>
         size_t lines = 0, good = 0, kept = 0;
         std::vector<FastPacket> pk;
         bool onGpu = false, noPrior = false;
+        double bend = 0;
         // Japanese teletext (E) stays on the processor: its channel follows the tape line by line there, the GPU
         // batch only between thousands of lines (NHK 1996 4fsc: 1418 pages on the processor, 1370 on the GPU)
-        if (gpu && j.kind != 'E' && j.rate <= 0) onGpu = secondPassGpu(vf, j, spb, cancel, progress, jn, jobs.size(), threads, pk, lines, good, kept, noPrior);
+        if (gpu && j.kind != 'E' && j.rate <= 0) onGpu = secondPassGpu(vf, j, spb, cancel, progress, jn, jobs.size(), threads, pk, lines, good, kept, noPrior, bend);
         if (cancel && *cancel) return {};
         if (onGpu && j.kind == 'W' && !g.pal && (noPrior || good * 10 < lines * 8)) {
             // the processor can look for the line by its framing code
@@ -589,7 +670,7 @@ std::vector<FastPacket> fdSecondPass(VbiFile& vf, const std::vector<FastLineJob>
         if (strchr("NWS", j.kind))
             bestPlace<mlse::Engine>(engine, [&] { return std::make_unique<mlse::Engine>(model); },
                                     [&](mlse::Engine& e, const LineSig& l, double lo, double hi) { return e.decodeLearn(l.y.data(), (int)l.y.size(), lo, hi, spb / 5); },
-                                    seen, spb, threads, rel, mets);
+                                    seen, spb, threads, rel, mets, j.kind == 'N');
         const bool text = textStart(vf, j, model, threads, rel, mets, engine);
         mlse::Engine& eng = *engine;
         eng.parity = text;
@@ -606,6 +687,7 @@ std::vector<FastPacket> fdSecondPass(VbiFile& vf, const std::vector<FastLineJob>
             framing.from = mid - 6 * spb;
             framing.to = mid + 6 * spb;
         }
+        bend = learnBend(vf, j, eng, d0, threads, take);
         // --- whole recording ------------------------------------------------
         const int chunk = 512;
         for (int64_t f0 = 0; f0 < frames; f0 += chunk) {
@@ -647,6 +729,11 @@ std::vector<FastPacket> fdSecondPass(VbiFile& vf, const std::vector<FastLineJob>
                  "MLSE (per-line channel%s): line %d field %d (%c): %zu lines with signal, %zu packets, %zu pass the check (%.0f%%)",
                  onGpu ? ", GPU" : "", j.lineNo, j.field, j.kind, lines, kept, good, 100.0 * good / std::max<size_t>(1, lines));
         note(b);
+        if (bend > 0) {
+            snprintf(b, sizeof b, "  line %d field %d: %.0f%% of what the channel does not explain depends on the bits around, taken off",
+                     j.lineNo, j.field, 100 * bend);
+            note(b);
+        }
         // a line that mostly fails the check is not this service: under a quarter
         // it is dropped, under a half only checked packets stay
         if (j.kind == 'X' && good * 4 < lines) { // 2D: the check knows little, keep the first reading

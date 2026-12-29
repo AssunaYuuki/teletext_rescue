@@ -93,6 +93,10 @@ VbiFormat formatFromRecordingInfo(const std::string& notes);
 VbiGeometry formatGeometry(VbiFormat f);
 // Formats whose frame size divides the file size (best guesses first).
 std::vector<VbiFormat> candidateFormats(int64_t fileSize);
+// Those of them the samples themselves allow: 16-bit samples have a noisy low byte beside a smooth high one, 8-bit ones
+// do not; and the right frame length keeps every row alike from frame to frame. "why" gets a line for the report for
+// each thing found; a file that does not tell keeps its candidates.
+std::vector<VbiFormat> formatsBySamples(const std::string& path, const std::vector<VbiFormat>& cands, std::string* why = nullptr);
 
 class VbiFile {
 public:

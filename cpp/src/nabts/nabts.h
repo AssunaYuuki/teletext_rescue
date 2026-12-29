@@ -41,6 +41,7 @@ struct Page {
 
 struct Record {
     int channel = 0; long long address = 0; int version = 0; bool long_form = false;
+    int edition = 1;             // 2 and on: another page the service sent under the same channel, address and version
     int type = 0, records = 0; bool complete = false;
     Bytes data, present; bool has_more = false; long long more_address = 0;
     int seen = 0, intact_n = 0, attested_n = 0, copies_voted = 0; long first = 0, last = 0;
@@ -59,7 +60,7 @@ void interpret(std::vector<Record> &records, int gw = 256, int gh = 200);
 std::string record_label(const Record &r);
 std::string flags_text(const Record &r);
 std::string address_text(long long a);
-std::string record_name(const Record &r);      // %03X-адрес-vN
+std::string record_name(const Record &r);      // %03X-адрес-vN, -eM у M-й страницы под тем же именем
 
 class Player {
 public:

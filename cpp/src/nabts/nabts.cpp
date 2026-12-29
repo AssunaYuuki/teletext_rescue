@@ -1,13 +1,14 @@
 // Разбор NABTS/NAPLPS.
 #include "nabts.h"
 #include "teletext.h"
+#include <climits>
 #include <functional>
 
 namespace nabts {
 namespace {
 #include "gen_naplps_font.inc"
 
-const int PACKET = 33, PREFIX = 5, MAX_BLOCK = 28, GROUP_HDR = 8, MAX_FURTHER = 67, MAX_OPEN_GROUPS = 32, MAX_COPIES = 16;
+const int PACKET = 33, PREFIX = 5, MAX_BLOCK = 28, GROUP_HDR = 8, MAX_FURTHER = 67, MAX_OPEN_GROUPS = 32, MAX_COPIES = 64, MAX_CONTENTS = 16;
 inline int HAM(u8 b) { return ham::fix[b]; }
 inline bool HAMC(u8 b) { return ham::dec[b] >= 0; }
 inline bool ODD(u8 b) { return odd_parity(b); }
@@ -298,6 +299,12 @@ struct ParityCount {
 void parity_reread(Bytes &d, const Bytes &pr) {
     for (size_t i = 0; i < d.size() && i < pr.size(); i++) if (pr[i] >= 8 && !ODD(d[i])) d[i] ^= 1 << (pr[i] & 7);
 }
+// Were the bytes sent with odd parity? Lost bytes (0) are not asked; of data without parity about half are odd
+bool has_parity(const Bytes &d) {
+    size_t came = 0, odd = 0; bool b8 = false;
+    for (u8 b : d) if (b) { came++; odd += ODD(b); b8 |= (b & 0x80) != 0; }
+    return b8 && odd * 3 >= came * 2;
+}
 size_t voted_length(const std::vector<Copy> &copies, const std::vector<char> *inc) {
     size_t best = 0; int sb = 0;
     for (size_t i = 0; i < copies.size(); i++) {
@@ -359,7 +366,9 @@ Copy slide(const Copy &c, int slip) {
     }
     return {od, op};
 }
-Copy vote_record(const std::vector<Copy> &copies, bool sure) {
+// lined_up: the copies as they were voted, moved into place, those too unlike the rest left out
+Copy vote_record(const std::vector<Copy> &copies, bool sure, std::vector<Copy> *lined_up = nullptr) {
+    if (lined_up) *lined_up = copies;
     if (copies.empty()) return {};
     if (copies.size() == 1) return copies[0];
     Copy prov = vote_over(copies, sure);
@@ -372,8 +381,27 @@ Copy vote_record(const std::vector<Copy> &copies, bool sure) {
         if (bs) { slid[i] = slide(copies[i], bs); continue; }
         inc[i] = 0; dropped++;
     }
-    if (dropped == 0 || dropped * 2 >= (int)copies.size()) return vote_over(slid, sure);
-    return vote_over(slid, sure, &inc);
+    const bool all = dropped == 0 || dropped * 2 >= (int)copies.size();
+    if (lined_up) { lined_up->clear(); for (size_t i = 0; i < slid.size(); i++) if (all || inc[i]) lined_up->push_back(slid[i]); }
+    return vote_over(slid, sure, all ? nullptr : &inc);
+}
+// A copy whose every check came right can still be misread: two wrong bits in one column of a packet pass its check
+// byte, and on worn tapes the same bits go wrong again and again (NBC 1983-12-15: SELECT COLOUR 3E read as 5E, one
+// such copy against forty). So it stands only where the other copies do not plainly say otherwise: nine in ten of
+// them, or two thirds, eight at least, and five times as many as read it so (after the U.S. Teletext Website viewer)
+Copy overrule(const Copy &intact, const std::vector<Copy> &copies) {
+    Copy out = intact;
+    for (size_t pos = 0; pos < out.first.size(); pos++) {
+        int held[256] = {}, came = 0;
+        for (auto &c : copies) {
+            if (pos >= c.first.size() || (pos < c.second.size() && !c.second[pos]) || !ODD(c.first[pos])) continue;
+            held[c.first[pos]]++; came++;
+        }
+        const int best = (int)(std::max_element(held, held + 256) - held), n = held[best], own = held[out.first[pos]];
+        if (best == out.first[pos] || came < 3) continue;
+        if (n * 10 >= came * 9 || (n >= 8 && n * 3 >= came * 2 && n >= own * 5)) out.first[pos] = (u8)best;
+    }
+    return out;
 }
 bool algorithmic_more(long long a, long long &out) {
     int tens = (a >> 4) & 0xF, units = a & 0xF;
@@ -402,15 +430,146 @@ bool parity_clean(const Bytes &d, const Bytes &pr) {
     if (known.yes()) return odd == d.size();   // a badly worn copy is not taken for other data
     return d.empty() || odd == d.size() || odd * 10 < d.size() * 9;   // not parity data: nothing to judge
 }
+// Do two copies sent under one name (channel, page, version) carry the same page? A service gives the numbers out
+// again: CBS ExtraVision sent the letters A..J and then Q..Z as the ten versions of page 051. Compared are the bytes
+// both hold with right parity (after decode-orc PR #328 and the U.S. Teletext Website viewer).
+struct Reading {
+    std::vector<short> v;                                       // -1: lost or wrong parity
+    bool whole; std::vector<char> failed;                       // came, but with wrong parity
+    Reading(const Bytes &d, const Bytes &pr, bool w) : v(d.size()), whole(w), failed(d.size()) {
+        for (size_t i = 0; i < d.size(); i++) {
+            const bool came = i >= pr.size() || pr[i];
+            v[i] = came && ODD(d[i]) ? d[i] : -1; failed[i] = came && v[i] < 0;
+        }
+    }
+    long n() const { return (long)v.size(); }
+    int at(long i) const { return i >= 0 && i < n() ? v[i] : -1; }
+    bool bad(long i) const { return i >= 0 && i < n() && failed[i]; }
+};
+std::pair<int, int> reading_agreement(const Reading &a, const Reading &b, long slip, long from = 0, long to = LONG_MAX) {
+    int judged = 0, agreed = 0;
+    for (long i = std::max(from, -slip), e = std::min({to, a.n(), b.n() - slip}); i < e; i++)
+        if (a.v[i] >= 0 && b.v[i + slip] >= 0) { judged++; agreed += a.v[i] == b.v[i + slip]; }
+    return {judged, agreed};
+}
+// is the byte q of b, read as byte p of a, only moved (packets lost or put in wrong), not another page's?
+bool only_moved(const Reading &a, long p, const Reading &b, long q) {
+    for (long off = -96; off <= 96; off++) {
+        if (!off) continue;
+        int judged = 0, agreed = 0;
+        for (long k = -3; k <= 3; k++) {
+            int x = b.at(q + k), y = a.at(p + k + off);
+            if (x >= 0 && y >= 0) { judged++; agreed += x == y; }
+        }
+        if (judged >= 4 && agreed * 5 >= judged * 4) return true;
+    }
+    return false;
+}
+// does b carry 32 bytes or more, in runs of four or more amid well-received ones, that a does not have?
+bool carries_more(const Reading &a, const Reading &b, long slip) {
+    auto differs = [&](long p) { int x = a.at(p), y = b.at(p + slip); return x >= 0 && y >= 0 && x != y; };
+    int foreign = 0;
+    for (long p = 0; p < a.n();) {
+        if (!differs(p)) { p++; continue; }
+        long end = p; while (end < a.n() && differs(end)) end++;
+        int bad = 0;
+        if (end - p >= 4) for (long k = p - 14; k < end + 14; k++) bad += a.bad(k) + b.bad(k + slip);
+        if (end - p >= 4 && bad <= 2) {
+            int run = 0;
+            for (long k = p; k <= end; k++) {
+                if (k < end && !only_moved(a, k, b, k + slip)) { run++; continue; }
+                if (run >= 4) foreign += run;
+                run = 0;
+            }
+            if (foreign >= 32) return true;
+        }
+        p = end;
+    }
+    return false;
+}
+// window by window, each at the shift that suits it best: a copy that lost packets here and there
+bool lines_up(const Reading &a, const Reading &b) {
+    int judged = 0, agreed = 0;
+    for (long from = 0; from < a.n(); from += 54) {
+        std::pair<int, int> best{0, 0};
+        for (long slip = -32; slip <= 32; slip++) {
+            auto w = reading_agreement(a, b, slip, from, from + 54);
+            if (w.first >= 8 && (!best.first || better(w, best))) best = w;
+        }
+        judged += best.first; agreed += best.second;
+    }
+    return judged >= 16 && agreed * 100 >= judged * 70;
+}
+bool same_page(const Reading &a, const Reading &b) {
+    if (a.whole && b.whole && std::abs(a.n() - b.n()) > 8) return false;
+    auto un = reading_agreement(a, b, 0); long slip = 0;
+    if (outlier(un))
+        for (long s = -8; s <= 8; s++) { auto w = reading_agreement(a, b, s); if (better(w, un)) { un = w; slip = s; } }
+    if (outlier(un) && !lines_up(a, b) && !lines_up(b, a)) return false;
+    return !(carries_more(a, b, slip) && carries_more(b, a, -slip));   // two pages of one layout
+}
+
 struct Entry {
-    int channel; long long address; int version; bool long_form; long first, last = 0;
+    int channel; long long address; int version; int content = 0; bool long_form; long first, last = 0;
     int seen = 0, intact_n = 0, attested_n = 0;
     std::map<std::string, int> flags_set, flags_att;
     std::vector<Copy> copies; bool kept_intact = false; int kept_rank = -1;
+    bool intact_differ = false;                    // copies whose checks all came right do not read alike
     int type = 0, records = 0; bool complete = false; Bytes data, present; bool has_more = false; long long more_address = 0;
 };
 struct Catalogue {
-    std::map<std::tuple<int, long long, int>, Entry> entries;
+    using Key = std::tuple<int, long long, int, int>;          // channel, address, version, which page under them
+    std::map<Key, Entry> entries;
+    static bool may_differ(const Msg &m) {
+        // captions use their versions over and over (CEA-516 7.3.10.1) and stay one record; only parity data compares
+        auto f = m.flags.find("caption");
+        return (m.type == 0 || m.type == 3) && !(f != m.flags.end() && f->second) && m.aligned;
+    }
+    // the page under the message's name it is a copy of, or the number of a new one
+    int content_of(const Msg &m) {
+        auto first = entries.lower_bound({m.channel, m.address, m.version, 0});
+        auto named = [&](auto it) { return it != entries.end() && std::get<0>(it->first) == m.channel && std::get<1>(it->first) == m.address && std::get<2>(it->first) == m.version; };
+        if (!named(first) || !may_differ(m) || !has_parity(m.data)) return 0;
+        const Reading r(m.data, m.present, m.complete && m.intact);
+        int next = 0;
+        for (auto it = first; named(it); ++it) {
+            const Entry &e = it->second;
+            next = e.content + 1;
+            if (e.data == m.data || same_page(Reading(e.data, e.present, e.kept_rank >= 1), r)) return e.content;
+        }
+        return next < MAX_CONTENTS ? next : 0;
+    }
+    // A page of its own under a used name has to have come whole twice, or be about as frequent as the most frequent
+    // one; what is left are copies damaged beyond comparison (worn tapes), which are counted with that one
+    void settle_contents() {
+        for (auto it = entries.begin(); it != entries.end();) {
+            auto [ch, a, v, c0] = it->first;
+            std::vector<Entry> es;
+            auto end = it;
+            for (; end != entries.end() && std::get<0>(end->first) == ch && std::get<1>(end->first) == a && std::get<2>(end->first) == v; ++end) es.push_back(end->second);
+            if (es.size() > 1) {
+                entries.erase(it, end);
+                std::stable_sort(es.begin(), es.end(), [](const Entry &x, const Entry &y) { return x.seen > y.seen; });
+                // the most frequent that came whole, if any did
+                for (size_t i = 1; i < es.size() && !es[0].intact_n; i++) if (es[i].intact_n) std::rotate(es.begin(), es.begin() + i, es.begin() + i + 1);
+                std::vector<Entry> kept{es[0]};
+                for (size_t i = 1; i < es.size(); i++) {
+                    Entry &e = es[i];
+                    if (e.intact_n >= 2 || (e.intact_n && e.seen * 5 > es[0].seen)) { kept.push_back(e); continue; }
+                    fold(kept[0], e);
+                    kept[0].attested_n += e.attested_n;
+                    for (auto *f : FLAGS_VOTED) kept[0].flags_att[f] += e.flags_att[f];
+                }
+                for (size_t i = 0; i < kept.size(); i++) { kept[i].content = (int)i; entries[{ch, a, v, (int)i}] = kept[i]; }
+            }
+            it = entries.upper_bound({ch, a, v, INT_MAX});
+        }
+    }
+    static void fold(Entry &t, const Entry &e) {
+        t.seen += e.seen; t.intact_n += e.intact_n;
+        for (auto *f : FLAGS_VOTED) t.flags_set[f] += e.flags_set.at(f);
+        t.first = std::min(t.first, e.first); t.last = std::max(t.last, e.last);
+    }
     // 2 = complete, intact and every byte right; 1 = complete and intact (the header can be trusted); 0 = other
     static int rank(const Msg &m) { return m.complete && m.intact ? (parity_clean(m.data, m.present) ? 2 : 1) : 0; }
     static void take(Entry &e, const Msg &m) {
@@ -420,12 +579,13 @@ struct Catalogue {
         e.kept_intact = e.kept_rank == 2;
     }
     void merge(const Msg &m) {
-        auto key = std::make_tuple(m.channel, m.address, m.version);
+        const int content = content_of(m);
+        const Key key{m.channel, m.address, m.version, content};
         bool good = m.complete && m.intact && parity_clean(m.data, m.present);
         auto it = entries.find(key);
         Entry *e;
         if (it == entries.end()) {
-            Entry ne; ne.channel = m.channel; ne.address = m.address; ne.version = m.version; ne.long_form = m.long_form; ne.first = m.clock;
+            Entry ne; ne.channel = m.channel; ne.address = m.address; ne.version = m.version; ne.content = content; ne.long_form = m.long_form; ne.first = m.clock;
             for (auto *k : FLAGS_VOTED) { ne.flags_set[k] = 0; ne.flags_att[k] = 0; }
             take(ne, m);
             e = &(entries[key] = ne);
@@ -434,8 +594,12 @@ struct Catalogue {
             int rk = rank(m);
             if (rk > e->kept_rank || (rk == e->kept_rank && m.data.size() > e->data.size())) take(*e, m);
         }
-        if (good) e->copies.clear();
-        else if (!e->kept_intact && m.aligned) { if (e->copies.size() >= MAX_COPIES) e->copies.erase(e->copies.begin()); e->copies.push_back({m.data, m.present}); }
+        // of captions (each version is used for one text after another) and of data without parity the whole copy is
+        // the record, there is nothing to vote; of a page the other copies are kept to check it by
+        const bool vote = may_differ(m) && has_parity(m.data);
+        if (good && vote && e->data != m.data) e->intact_differ = true;
+        if (good && !vote) e->copies.clear();
+        else if ((vote || !e->kept_intact) && m.aligned) { if (e->copies.size() >= MAX_COPIES) e->copies.erase(e->copies.begin()); e->copies.push_back({m.data, m.present}); }
         for (auto *k : FLAGS_VOTED) {
             auto f = m.flags.find(k);
             if (f != m.flags.end() && f->second) { e->flags_set[k]++; if (m.attested) e->flags_att[k]++; }
@@ -443,6 +607,7 @@ struct Catalogue {
         e->last = m.clock; e->seen++; e->intact_n += good; e->attested_n += m.attested;
     }
     std::pair<int, int> reconcile() {
+        settle_contents();
         auto digits = [](const Entry &e) {
             std::vector<int> d;
             for (int s : {8, 4, 0}) d.push_back((e.channel >> s) & 0xF);
@@ -450,25 +615,29 @@ struct Catalogue {
             d.push_back(e.version & 0xF);
             return d;
         };
-        std::vector<std::pair<std::tuple<int, long long, int>, std::vector<int>>> att;
+        std::vector<std::pair<Key, std::vector<int>>> att;
         for (auto &kv : entries) if (kv.second.attested_n > 0) att.push_back({kv.first, digits(kv.second)});
         if (att.empty()) return {0, 0};
         int folded = 0, dropped = 0;
-        std::vector<std::tuple<int, long long, int>> weak;
-        for (auto &kv : entries) if (kv.second.attested_n == 0) weak.push_back(kv.first);
+        std::vector<Key> weak;
+        std::set<std::tuple<int, long long, int>> named;        // a second page under an attested name is not weak
+        for (auto &t : att) named.insert({std::get<0>(t.first), std::get<1>(t.first), std::get<2>(t.first)});
+        for (auto &kv : entries) if (kv.second.attested_n == 0 && !named.count({kv.second.channel, kv.second.address, kv.second.version})) weak.push_back(kv.first);
         for (auto &k : weak) {
             Entry e = entries[k]; entries.erase(k);
             auto d = digits(e);
-            bool have = false, ambiguous = false; std::tuple<int, long long, int> found;
+            bool have = false, ambiguous = false; Key found;
             for (auto &t : att) {
                 int diff = 0; for (size_t i = 0; i < d.size(); i++) diff += d[i] != t.second[i];
-                if (diff == 1) { if (have) { ambiguous = true; break; } found = t.first; have = true; }
+                if (diff != 1) continue;
+                if (!have) { found = t.first; have = true; continue; }
+                // further pages under the same name are no other name: the first of them is the most frequent
+                if (entries[found].address == entries[t.first].address && entries[found].channel == entries[t.first].channel && entries[found].version == entries[t.first].version) continue;
+                ambiguous = true; break;
             }
             if (!have || ambiguous) { dropped++; continue; }
             Entry &t = entries[found];
-            t.seen += e.seen; t.intact_n += e.intact_n;
-            for (auto *f : FLAGS_VOTED) t.flags_set[f] += e.flags_set[f];
-            t.first = std::min(t.first, e.first); t.last = std::max(t.last, e.last);
+            fold(t, e);
             if (!t.kept_intact) for (auto &c : e.copies) { if (t.copies.size() >= MAX_COPIES) break; t.copies.push_back(c); }
             folded++;
         }
@@ -478,7 +647,7 @@ struct Catalogue {
         std::vector<Record> out;
         for (auto &kv : entries) {
             Entry &e = kv.second; Record r;
-            r.channel = e.channel; r.address = e.address; r.version = e.version; r.long_form = e.long_form;
+            r.channel = e.channel; r.address = e.address; r.version = e.version; r.edition = e.content + 1; r.long_form = e.long_form;
             r.type = e.type; r.records = e.records; r.complete = e.complete; r.data = e.data; r.present = e.present;
             r.has_more = e.has_more; r.more_address = e.more_address; r.seen = e.seen; r.intact_n = e.intact_n; r.attested_n = e.attested_n;
             r.first = e.first; r.last = e.last;
@@ -494,7 +663,13 @@ struct Catalogue {
                 for (auto &c : e.copies) parity_reread(c.first, c.second);
                 parity_reread(r.data, r.present);
             }
-            if (!e.copies.empty()) { auto v = vote_record(e.copies, text); r.data = v.first; r.present = v.second; }
+            if (!e.copies.empty()) {
+                std::vector<Copy> lined_up;
+                auto v = vote_record(e.copies, text, &lined_up);
+                // one whole reading, as long as the copies are: it stands but where they overrule it
+                if (e.kept_intact && !e.intact_differ && (e.copies.size() < 3 || v.first.size() == r.data.size())) v = overrule({r.data, r.present}, lined_up);
+                r.data = v.first; r.present = v.second;
+            }
             for (u8 &p : r.present) p = p != 0;
             r.addr_text = !e.long_form ? address_text(e.address) : fmt("%09llX", e.address);
             r.purpose = reserved_purpose(e.channel, e.address);
@@ -801,11 +976,13 @@ struct Rasteriser {
         int cols, rows; if (!field_cells(p, cols, rows)) return;
         Pt o = cp(p.origin);
         double cstep = p.size.first < 0 ? -1.0 : 1.0, rstep = p.size.second < 0 ? -1.0 : 1.0;
+        // the underline runs along the foot of the field, as thick as the logical pel is high
+        const int under = p.underlined ? pel_span(p.pel.second * (p.rotation & 1 ? cpu : rpu)) : 0;
         for (int row = 0; row < rows; row++) {
             int sr = std::min(std::max(ph * row / rows, 0), ph - 1); int bits = rows_bits[sr];
             for (int col = 0; col < cols; col++) {
                 int sc = std::min(std::max(pw * col / cols, 0), pw - 1);
-                int lit = (bits >> (pw - 1 - sc)) & 1;
+                int lit = rows - 1 - row < under || ((bits >> (pw - 1 - sc)) & 1);
                 int pen = p.reverse ? (lit ? bg : ink) : (lit ? ink : bg);
                 if (pen < -1 || pen == -1) continue;
                 // rotation turns the character field counter-clockwise about its lower left corner (the
@@ -922,7 +1099,7 @@ void draw_primitive(Rasteriser &ras, const Prim &p, const Page *page, bool defin
 
 // ---------------------------------------------------------------- интерпретатор NAPLPS
 const Pt FIELD_NORMAL{1.0 / 40.0, 5.0 / 128.0};
-const int ESC = 0x1B, NSR = 0x1F, CAN = 0x18, APS = 0x1C;
+const int ESC = 0x1B, NSR = 0x1F, CAN = 0x18, APS = 0x1C, CS = 0x0C;
 bool transparent_c0(int b) { return (b >= 0 && b <= 6) || (b >= 0x10 && b <= 0x17); }
 double draw_cost(Prim::Kind k) {
     switch (k) { case Prim::CHAR: case Prim::POINT: return 0.004; case Prim::LINE: return 0.012; case Prim::INCR: return 0.05; default: return 0.02; }
@@ -984,6 +1161,7 @@ struct Interpreter {
     DrcsChar *drcs_target = nullptr; Mask *mask_target = nullptr;
     bool have_last_drcs = false; int last_drcs = 0x7F; int last_graphic = -1;
     size_t def_frame = 0; bool def_had_code = false; int wrap = 0;
+    std::vector<char> parity_bad;                     // of each byte of the record (frames[0])
 
     Interpreter(int w, int h) : gw(w), gh(h) { reset_decoder(); }
     void reset_env() { g[0] = SET_PRIMARY; g[1] = SET_PDI; g[2] = SET_SUPP; g[3] = SET_MOSAIC; locked = invoked = 0; single = false; }
@@ -1022,7 +1200,17 @@ struct Interpreter {
         frames.clear(); collecting.clear(); body.clear(); def_code = 0; def_transmit = false;
         drcs_target = nullptr; mask_target = nullptr; have_last_drcs = false; last_drcs = 0x7F; last_graphic = -1;
         def_frame = 0; def_had_code = false; wrap = 0;
-        Bytes rec(record.size()); for (size_t i = 0; i < record.size(); i++) rec[i] = record[i] & 0x7F;
+        // a byte with wrong parity is known to be wrong: it may not clear the screen (CS), stop the page (CAN) or
+        // start a drawing command. The other controls are obeyed: more often than not only their parity bit is lost
+        const bool parity = has_parity(record);
+        Bytes rec; rec.reserve(record.size()); parity_bad.clear(); parity_bad.reserve(record.size());
+        for (u8 b : record) {
+            const bool bad = parity && !ODD(b);
+            const u8 v = b & 0x7F;
+            if (bad && (v == CS || v == CAN)) continue;
+            if (transparent_c0(v)) continue;                  // ignored anywhere, in the middle of ESC sequences too
+            rec.push_back(v); parity_bad.push_back(bad);
+        }
         frames.push_back({rec, 0});
         long steps = 0;
         while (!frames.empty()) {
@@ -1173,7 +1361,12 @@ struct Interpreter {
     void exec_graphic(int byte) {
         int s = g[invoked];
         if (single) { invoked = locked; single = false; }
-        if (s == SET_PDI) { if (byte >= 0x20 && byte <= 0x3F) exec_pdi(byte); return; }
+        if (s == SET_PDI) {
+            if (byte < 0x20 || byte > 0x3F) return;
+            if (frames.size() == 1 && parity_bad[frames[0].second - 1]) return;   // its operands are passed over too
+            exec_pdi(byte);
+            return;
+        }
         if (s == SET_MACRO) { invoke_macro(byte); return; }
         if (s == SET_NULL) return;
         last_graphic = byte;
@@ -1292,12 +1485,18 @@ struct Interpreter {
             if (frm < 0) return;
         }
     }
-    Pt resolve(Pt p) const { return clamp_unit(p).first; }
+    // Figures keep the coordinates they were sent with and are clipped as they are drawn; only the text cursor is held
+    // on the screen. A polygon or an arc with a point off the unit screen is in error and is not drawn (as the
+    // Panasonic TU-2000x did): pulled to the edge, a damaged point covered half the page
+    static bool on_screen(const std::vector<Pt> &pts) {
+        for (auto &p : pts) if (clamp_unit(p).second) return false;
+        return true;
+    }
     void pdi_point(int op, Operands &r) {
         bool rel = op == 0x25 || op == 0x27, vis = op == 0x26 || op == 0x27;
         while (!r.empty()) {
             Pt w = r.coord();
-            Pt t = resolve(rel ? Pt{dp.first + w.first, dp.second + w.second} : w);
+            Pt t = rel ? Pt{dp.first + w.first, dp.second + w.second} : w;
             move_dp(t);
             if (vis) { auto p = make(Prim::POINT); p->origin = t; p->points = {t}; emit(p); }
             if (r.truncated) return;
@@ -1307,9 +1506,9 @@ struct Interpreter {
         bool rel = op == 0x29 || op == 0x2B, has_start = op == 0x2A || op == 0x2B;
         while (!r.empty()) {
             Pt s = dp;
-            if (has_start) { s = resolve(r.coord()); if (r.empty()) return; }
+            if (has_start) { s = r.coord(); if (r.empty()) return; }
             Pt w = r.coord();
-            Pt e = rel ? resolve({s.first + w.first, s.second + w.second}) : resolve(w);
+            Pt e = rel ? Pt{s.first + w.first, s.second + w.second} : w;
             auto p = make(Prim::LINE); p->origin = s; p->points = {s, e}; emit(p);
             move_dp(e);
             if (r.truncated) return;
@@ -1318,53 +1517,55 @@ struct Interpreter {
     void pdi_arc(int op, Operands &r) {
         bool filled = op == 0x2D || op == 0x2F, has_start = op == 0x2E || op == 0x2F;
         Pt s = dp;
-        if (has_start) { if (r.empty()) return; s = resolve(r.coord()); }
+        if (has_start) { if (r.empty()) return; s = r.coord(); }
         if (r.empty()) return;
         auto p = make(Prim::ARC); p->filled = filled; p->origin = s; p->points = {s};
         Pt prev = s;
         while (!r.empty() && p->points.size() < 256) {
-            Pt w = r.coord(); prev = resolve({prev.first + w.first, prev.second + w.second}); p->points.push_back(prev);
+            Pt w = r.coord(); prev = {prev.first + w.first, prev.second + w.second}; p->points.push_back(prev);
             if (r.truncated) break;
         }
         if (p->points.size() < 2) return;
         if (p->points.size() == 2) p->points.push_back(s);
         Pt e = p->points.back();
-        emit(p); move_dp(e);
+        if (on_screen(p->points)) emit(p);
+        move_dp(e);
     }
     void pdi_rect(int op, Operands &r) {
         bool filled = op == 0x31 || op == 0x33, has_start = op == 0x32 || op == 0x33;
         while (!r.empty()) {
             Pt s = dp;
-            if (has_start) { s = resolve(r.coord()); if (r.empty()) return; }
+            if (has_start) { s = r.coord(); if (r.empty()) return; }
             Pt ext = r.coord();
-            Pt corner = resolve({s.first + ext.first, s.second + ext.second});
+            Pt corner{s.first + ext.first, s.second + ext.second};
             auto p = make(Prim::RECT); p->filled = filled; p->origin = s; p->size = {corner.first - s.first, corner.second - s.second}; p->points = {s, corner};
             emit(p);
-            move_dp(resolve({s.first + ext.first, s.second}));
+            move_dp({s.first + ext.first, s.second});
             if (r.truncated) return;
         }
     }
     void pdi_poly(int op, Operands &r) {
         bool filled = op == 0x35 || op == 0x37, has_start = op == 0x36 || op == 0x37;
         Pt s = dp;
-        if (has_start) { if (r.empty()) return; s = resolve(r.coord()); }
+        if (has_start) { if (r.empty()) return; s = r.coord(); }
         auto p = make(Prim::POLY); p->filled = filled; p->origin = s; p->points = {s};
         Pt prev = s;
         while (!r.empty() && p->points.size() < 256) {
             Pt w = r.coord();
             if (w.first == 0.0 && w.second == 0.0) continue;
-            prev = resolve({prev.first + w.first, prev.second + w.second}); p->points.push_back(prev);
+            prev = {prev.first + w.first, prev.second + w.second}; p->points.push_back(prev);
             if (r.truncated) break;
         }
         if (p->points.size() < 3) return;
-        emit(p); move_dp(s);
+        if (on_screen(p->points)) emit(p);
+        move_dp(s);
     }
     void pdi_field(Operands &r) {
         if (r.empty()) { field_origin = {0, 0}; field_size = {1, 1}; move_dp(field_origin); return; }
         Pt first = r.coord();
         if (r.empty()) { field_origin = dp; field_size = first; return; }
         Pt ext = r.coord();
-        field_origin = resolve(first); field_size = ext; move_dp(field_origin);
+        field_origin = first; field_size = ext; move_dp(field_origin);
     }
     void pdi_incremental(int op, Operands &r, const Bytes &ops) {
         if (op == 0x39) {
@@ -1374,15 +1575,43 @@ struct Interpreter {
         }
         if (r.empty()) return;
         Pt inc = r.coord();
-        auto p = make(Prim::POLY); p->filled = op == 0x3B; p->origin = dp; p->points = {dp};
-        Pt cur = dp;
-        while (!r.empty() && p->points.size() < 256) {
-            int d = r.fixed() & 7;
-            double dx = (d >= 1 && d <= 3) ? inc.first : (d >= 5 && d <= 7) ? -inc.first : 0.0;
-            double dy = (d >= 3 && d <= 5) ? inc.second : (d == 7 || d == 0 || d == 1) ? -inc.second : 0.0;
-            cur = resolve({cur.first + dx, cur.second + dy}); p->points.push_back(cur);
+        // Three 2-bit moves a byte, b6 to b1 (ANSI X3.110 tables 16, 17): 01 a step in x, 10 in y, 11 in both; 00 makes
+        // the next one a modifier: 00 pen up / down (nothing in a polygon), 01 / 10 / 11 turn x / y / both round
+        const bool polygon = op == 0x3B;
+        std::vector<Pt> pts{dp}; std::vector<char> drawn;      // drawn[i]: pts[i] to pts[i + 1]
+        bool pen_down = true, modifier = false; Pt cur = dp;
+        while (!r.empty()) {
+            int b = r.fixed();
+            for (int shift = 4; shift >= 0; shift -= 2) {
+                int m = (b >> shift) & 3;
+                if (modifier) {
+                    if (m == 0 && polygon) continue;           // a null: the modifier is still to come
+                    if (m == 0) pen_down = !pen_down;
+                    if (m & 1) inc.first = -inc.first;
+                    if (m & 2) inc.second = -inc.second;
+                    modifier = false;
+                    continue;
+                }
+                if (m == 0) { modifier = true; continue; }
+                if (m & 1) cur.first += inc.first;
+                if (m & 2) cur.second += inc.second;
+                pts.push_back(cur); drawn.push_back(pen_down);
+            }
         }
-        if (p->points.size() >= 2) emit(p);
+        if (polygon) {
+            Pt start = dp;
+            if (pts.size() > 256) pts.resize(256);
+            if (pts.size() >= 2 && on_screen(pts)) { auto p = make(Prim::POLY); p->filled = true; p->origin = start; p->points = pts; emit(p); }
+            move_dp(start);
+            return;
+        }
+        std::shared_ptr<Prim> line;                            // each run of steps with the pen down is one line
+        for (size_t i = 0; i < drawn.size(); i++) {
+            if (!drawn[i]) { if (line) emit(line); line.reset(); continue; }
+            if (!line) { line = make(Prim::LINE); line->origin = pts[i]; line->points = {pts[i]}; }
+            line->points.push_back(pts[i + 1]);
+        }
+        if (line) emit(line);
         move_dp(cur);
     }
     std::shared_ptr<Prim> make(Prim::Kind k) {
@@ -1407,8 +1636,14 @@ struct Interpreter {
         double across = horiz ? pt.second - cursor.second : pt.first - cursor.first, row = fabs(horiz ? text.field.second : text.field.first);
         return fabs(across) < std::max(row, 1e-9) * 0.5;
     }
-    void move_dp(Pt pt) { dp = pt; if (text.move == 0 || text.move == 2) { if (!stays_on_row(pt)) wrap = 0; cursor = pt; } }
-    void move_cursor(Pt pt) { wrap = 0; cursor = resolve(pt); if (text.move == 0 || text.move == 1) dp = cursor; }
+    void move_dp(Pt pt) {
+        dp = pt;
+        if (text.move != 0 && text.move != 2) return;
+        pt = clamp_unit(pt).first;
+        if (!stays_on_row(pt)) wrap = 0;
+        cursor = pt;
+    }
+    void move_cursor(Pt pt) { wrap = 0; cursor = clamp_unit(pt).first; if (text.move == 0 || text.move == 1) dp = cursor; }
     void move_by(char mv) {
         bool horiz = text.path == 0 || text.path == 1;
         static const double ICS[4] = {1.0, 1.25, 1.5, 1.0}, IRS[4] = {1.0, 1.25, 1.5, 2.0};
@@ -1528,8 +1763,8 @@ std::string address_text(long long a) {
     if (((a >> 20) & 0xFFFF) == 0 && (a & 0xFF) == 0) return fmt("%03llX", (a >> 8) & 0xFFF);
     return fmt("%09llX", a);
 }
-std::string record_label(const Record &r) { return fmt("%03X/%s v%d", r.channel, r.addr_text.c_str(), r.version); }
-std::string record_name(const Record &r) { return fmt("%03X-%s-v%d", r.channel, r.addr_text.c_str(), r.version); }
+std::string record_label(const Record &r) { return fmt("%03X/%s v%d", r.channel, r.addr_text.c_str(), r.version) + (r.edition > 1 ? fmt(" e%d", r.edition) : ""); }
+std::string record_name(const Record &r) { return fmt("%03X-%s-v%d", r.channel, r.addr_text.c_str(), r.version) + (r.edition > 1 ? fmt("-e%d", r.edition) : ""); }
 std::string flags_text(const Record &r) {
     static const std::pair<const char *, const char *> names[] = {{"caption", "captions"}, {"cyclic", "cyclic"}, {"priority", "priority"}, {"alarm", "alarm"},
         {"update", "update"}, {"support_record", "support"}, {"support_needed", "needs support"}, {"index", "index"}, {"more", "more"}};
@@ -1572,7 +1807,8 @@ void interpret(std::vector<Record> &records, int gw, int gh) {
     std::map<int, Record *> support;
     std::map<std::pair<int, long long>, Record *> latest;
     auto pres = [](int t) { return t == 0 || t == 1 || t == 3; };
-    for (auto &r : records) if (pres(r.type)) { if (r.flags["support_record"]) support[r.channel] = &r; latest[{r.channel, r.address}] = &r; }
+    // (of several pages under one name the first, the most frequent, stands for it)
+    for (auto &r : records) if (pres(r.type) && r.edition == 1) { if (r.flags["support_record"]) support[r.channel] = &r; latest[{r.channel, r.address}] = &r; }
     std::map<std::pair<int, long long>, Record *> pred;
     for (auto &kv : latest) {
         Record *r = kv.second; long long succ;

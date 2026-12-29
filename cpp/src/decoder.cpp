@@ -1228,13 +1228,27 @@ bool decodeFile(const std::string& path, const DecodeOptions& opt, DecodeResult&
         if (format != VbiFormat::Unknown) formatLog += std::string("layout named by the recording (.info): ") + formatKey(format) + "\n";
     }
     const bool autoFormat = format == VbiFormat::Unknown;   // neither set by hand nor named by the recording
+    if (autoFormat) {
+        // 16-bit samples and rows that stay alike from frame to frame name a TBC layout by themselves: neither captions
+        // nor teletext are needed for it (NBC Teletext of May 1983, NABTS and no captions: 16-bit TBC read as
+        // cx23885-pal and as tbc-full, none of its pages found)
+        std::error_code ec;
+        const uintmax_t size = std::filesystem::file_size(std::filesystem::u8path(path), ec);
+        std::string why;
+        const auto left = formatsBySamples(path, candidateFormats(ec ? 0 : (int64_t)size), &why);
+        if (left.size() == 1 && formatGeometry(left[0]).fmt == 1) {
+            format = left[0];
+            formatLog += why + "taking " + formatKey(format) + "\n";
+        }
+    }
     if (format == VbiFormat::Unknown) {
         // several chips share frame sizes (e.g. 1440 x 24 and 720 x 48 bytes),
         // so let the signal decide
         FILE* f = _wfopen(widen(path).c_str(), L"rb");
         int64_t size = 0;
         if (f) { _fseeki64(f, 0, SEEK_END); size = _ftelli64(f); fclose(f); }
-        auto cands = candidateFormats(size);
+        const auto bySize = candidateFormats(size);
+        auto cands = formatsBySamples(path, bySize, &formatLog);
         auto probeCpu = makeCpuSlicer(opt.threads);
         // the capture notes name the field rate: 25 Hz = 625 lines, 30 Hz = 525 lines
         bool want625 = notes.find("@25") != std::string::npos || notes.find("PAL") != std::string::npos ||
@@ -1248,10 +1262,16 @@ bool decodeFile(const std::string& path, const DecodeOptions& opt, DecodeResult&
         }
         bool want525 = notes.find("@30") != std::string::npos || notes.find("@29") != std::string::npos ||
                        notes.find("NTSC") != std::string::npos;
+        // the rows ruled every 625-line layout of the file size out: none of the searches for one below, which NABTS lines
+        // pass by chance (NBC Teletext of October 1983 and CBS ExtraVision of June 1986: "fТ3 headers" on 5-6 lines)
+        auto pal8 = [](const std::vector<VbiFormat>& v) {
+            return std::any_of(v.begin(), v.end(), [](VbiFormat c) { return formatGeometry(c).pal && formatGeometry(c).fmt == 0; });
+        };
+        if (!want625 && pal8(bySize) && !pal8(cands)) want525 = true;
         if (want625 != want525) {
             std::vector<VbiFormat> keep;
             for (VbiFormat c : cands) if (formatGeometry(c).pal == want625) keep.push_back(c);
-            if (!keep.empty()) { cands = keep; formatLog += std::string("capture notes: ") + (want625 ? "625 lines, 25 Hz" : "525 lines, 30 Hz") + "\n"; }
+            if (!keep.empty()) { cands = keep; formatLog += std::string(notes.empty() ? "" : "capture notes: ") + (want625 ? "625 lines, 25 Hz" : "525 lines, 30 Hz") + "\n"; }
         }
         double best = -1, bestPal = -1;
         VbiFormat pal = VbiFormat::Unknown;
@@ -1791,7 +1811,7 @@ bool decodeFile(const std::string& path, const DecodeOptions& opt, DecodeResult&
         note(b);
     }
     // --- 5.7 Mbit/s lines: anything else with a signal is a candidate ------
-    std::vector<FastLineJob> slowJobs;   // lines with teletext at the slower rate (slowwst.h)
+    std::vector<FastLineJob> slowJobs;   // lines with teletext at the slower rate (slowwst.h), and NABTS ones too worn for the first reading
     std::vector<FastJob> fastJobs;
     std::vector<size_t> fastLine; // index into res.lines
     std::vector<int> testLines;   // line indices that carry test signals
@@ -1904,7 +1924,28 @@ bool decodeFile(const std::string& path, const DecodeOptions& opt, DecodeResult&
                 int l = wc.first, lno = 0, fl = 1;
                 lineOf(g, l, lno, fl);
                 auto it = calByLineNo.find(lno);
-                if (it == calByLineNo.end()) continue;
+                if (it == calByLineNo.end()) {
+                    // NBC Teletext of 9, 13 and 14 December 1983: 3, 1 and 3 of the 4 lines were lost here, though the
+                    // second reading finds a good prefix on nine of ten of their packets
+                    if (!fdIsNabts(vf, l)) continue;
+                    testLines.erase(std::remove(testLines.begin(), testLines.end(), l), testLines.end());
+                    FastLineJob j;
+                    j.index = l;
+                    j.lineNo = lno;
+                    j.field = fl;
+                    j.kind = 'N';
+                    slowJobs.push_back(j);
+                    LineInfo li;
+                    li.index = l;
+                    li.lineNo = lno;
+                    li.field = fl;
+                    li.mode = MODE_FAST;
+                    li.detectRate = wc.second;
+                    li.kind = "NABTS";
+                    res.lines.push_back(li);
+                    note(fmt("line %d field %d: NABTS packets when read with a channel for every line", lno, fl));
+                    continue;
+                }
                 // Remove from testLines if it was provisionally added there
                 testLines.erase(std::remove(testLines.begin(), testLines.end(), l), testLines.end());
                 const FastCalib& c = it->second;
@@ -2268,8 +2309,11 @@ bool decodeFile(const std::string& path, const DecodeOptions& opt, DecodeResult&
             // 19/20: the same waveform); real 2D data has ~0.3 such bytes a packet, WST/NABTS bytes with odd parity none
             if (all && (double)fill2d[kv.first] / all >= 8) best = 'T';
             if (best == 'E' || best == '?')
-                for (auto& li : res.lines)
-                    if (li.mode == MODE_FAST && li.lineNo == kv.first.first && li.field == kv.first.second && fdIsWst(vf, li.index)) { best = 'W'; break; }
+                for (auto& li : res.lines) {
+                    if (li.mode != MODE_FAST || li.lineNo != kv.first.first || li.field != kv.first.second) continue;
+                    if (fdIsNabts(vf, li.index)) { best = 'N'; break; }
+                    if (fdIsWst(vf, li.index)) { best = 'W'; break; }
+                }
             auto hand = handLine.find(kv.first);
             if (hand != handLine.end()) best = hand->second;   // set by hand: no vote
             char b[220];
@@ -2294,6 +2338,8 @@ bool decodeFile(const std::string& path, const DecodeOptions& opt, DecodeResult&
         if (before != res.fastPackets.size())
             note("5.7 Mbit/s: " + std::to_string(before - res.fastPackets.size()) + " packets of a kind foreign to their line dropped");
     }
+    for (auto& j : slowJobs)
+        if (j.kind == 'N') lineKind[{j.lineNo, j.field}] = 'N';
     // --- Japanese teletext in a 27 MHz 8-bit capture (GV-USB2, Hauppauge USB-Live2): read by the JTES Decoder
     // receiver (jtesrx.cpp) instead of the general 5.7 Mbit/s reading, which misses most of these packets
     JtesRecRead jtesRx;

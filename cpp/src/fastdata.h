@@ -84,6 +84,11 @@ std::vector<FastPacket> fdSecondPass(VbiFile& vf, const std::vector<FastLineJob>
 // run-in makes the first reading take one for the other: most packets have two good address bytes then.
 bool fdIsWst(VbiFile& vf, int index);
 
+// Is a 525-line line (stored index) NABTS, though the first reading found too few packets on it? That reading has one
+// channel for the whole line position; here every line has its own. By chance one line of a million has the five good
+// words of a prefix, so a share of the lines far below that of a readable tape is enough.
+bool fdIsNabts(VbiFile& vf, int index);
+
 struct FastReport {
     std::vector<std::string> lines;  // human readable summary
     std::vector<std::string> text;   // recovered text messages

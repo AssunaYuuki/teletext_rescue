@@ -328,6 +328,12 @@ bool Capture::openFile(const std::string& path, std::string& err, VbiFormat forc
     }
     if (force == VbiFormat::Unknown && !exists(path + ".info") && confirmedPal18(path))
         force = VbiFormat::Cx23885Pal;
+    if (force == VbiFormat::Unknown && !exists(path + ".info")) {
+        int64_t size = 0;
+        if (FILE* f = fopen(path.c_str(), "rb")) { fseeko(f, 0, SEEK_END); size = ftello(f); fclose(f); }
+        const auto left = formatsBySamples(path, candidateFormats(size));
+        if (!left.empty()) force = left[0];
+    }
     if (!d->vf.open(path, err, force)) return false;
     d->geom = d->vf.geom();
     d->isFile = true;
